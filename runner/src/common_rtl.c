@@ -1947,8 +1947,23 @@ uint8 ReadRegOpenBus(uint16 reg, uint8 open_bus) {
    * beam state. Compiled code reaches here at its own clock, which the
    * beam has not walked to yet. */
   if (g_snes && ((reg >= 0x2100 && reg < 0x2140) || reg == 0x4016 || reg == 0x4017 ||
-                 (reg >= 0x4200 && reg < 0x4220)))
-    snes_sync_master_clock(g_snes, g_cpu.master_cycles);
+                 (reg >= 0x4200 && reg < 0x4220))) {
+    uint64_t sample = g_cpu.master_cycles;
+    if ((reg == 0x4210 || reg == 0x4211) && snes_rdnmi_edge_timing_enabled()) {
+      /* The interpreter leaves master_cycles at the instruction's start.
+       * BSNES samples a read four clocks before its bus cycle ends: the
+       * existing bridge access lead is 26 for LDA abs $4210 in SlowROM.
+       * Keep the high byte of a word read on the same advancing timeline;
+       * reverting $4211 to the start would walk the beam twice. */
+      extern uint32_t interp_bridge_access_lead(uint16_t adr, uint32_t fallback);
+      const uint32_t lead = interp_bridge_access_lead(reg, 0);
+      sample += lead;
+      if (lead && snes_refresh_at_beam() &&
+          snes_next_refresh(g_snes, g_cpu.master_cycles - 1u) <= sample)
+        sample += 40u;
+    }
+    snes_sync_master_clock(g_snes, sample);
+  }
   if (reg >= 0x3000 && reg < 0x3300 && g_snes->cart->type == CART_SUPERFX) {
     cart_sync_coprocessors(g_snes->cart, g_cpu.master_cycles);
     return cart_read(g_snes->cart, 0, reg);
