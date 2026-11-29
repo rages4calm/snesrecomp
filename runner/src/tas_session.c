@@ -20,6 +20,16 @@ bool snes_tas_requested(void) {
   return p && *p;
 }
 bool snes_tas_failed(void) { return s_tas.failed; }
+bool snes_tas_active(void) {
+  return s_tas.active && !s_tas.failed && !s_tas.finished;
+}
+uint16_t snes_tas_pad_policy(uint16_t buttons) {
+  if (!snes_tas_active()) {
+    if ((buttons & 0x30u) == 0x30u) buttons ^= 0x30u;
+    if ((buttons & 0xc0u) == 0xc0u) buttons ^= 0xc0u;
+  }
+  return (uint16_t)(buttons & 0x0fffu);
+}
 
 static bool fail(const char *reason) {
   fprintf(stderr, "[tas] %s\n", reason);

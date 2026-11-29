@@ -25,6 +25,7 @@ def session_exe(tmp_path_factory):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <assert.h>
 static unsigned saves;
 static bool save(const char *path) {
   if (getenv("REFUSE_SAVE")) return false;
@@ -34,11 +35,27 @@ static bool save(const char *path) {
   return fclose(f) == 0;
 }
 int main(int argc, char **argv) {
+  /* Independent expected policy cases outside a session. */
+  assert(snes_tas_pad_policy(0x00f0) == 0);
+  assert(snes_tas_pad_policy(0xffff) == 0x0f0f);
+  assert(snes_tas_pad_policy(0x0025) == 0x0025);
+  assert(snes_tas_pad_policy(0x0080) == 0x0080);
   if (!snes_tas_begin(5, save)) {snes_tas_finish(0, false); return 2;}
+  if (snes_tas_requested()) {
+    assert(snes_tas_active());
+    /* Every digital state, including both opposite-direction pairs, crosses
+     * the actual compiled input policy unchanged after TAS admission. */
+    for (unsigned mask = 0; mask <= 0xfff; ++mask)
+      assert(snes_tas_pad_policy((uint16_t)mask) == mask);
+    assert(snes_tas_pad_policy(0xffff) == 0xfff);
+  } else assert(!snes_tas_active());
   unsigned stop = argc == 2 ? (unsigned)atoi(argv[1]) : 5;
   for (unsigned frame = 1; frame <= stop; ++frame)
     if (!snes_tas_frame(frame)) {snes_tas_finish(frame, false); return 2;}
-  return snes_tas_finish(stop, true) ? 0 : 3;
+  bool success = snes_tas_finish(stop, true);
+  assert(!snes_tas_active());
+  assert(snes_tas_pad_policy(0x00f0) == 0);
+  return success ? 0 : 3;
 }
 ''', encoding="utf-8")
     exe = directory / "session.exe"

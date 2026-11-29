@@ -4133,6 +4133,12 @@ int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **ar
   argc--, argv++;
   const int force_launcher = args.force_launcher;
   const bool tas_mode = snes_tas_requested();
+  const char *tas_multitap = tas_mode ? getenv("SNES_MULTITAP") : NULL;
+  if (tas_multitap && *tas_multitap && strcmp(tas_multitap, "off") &&
+      strcmp(tas_multitap, "none") && strcmp(tas_multitap, "0")) {
+    fprintf(stderr, "[tas] standard digital pads required; multitap override refused\n");
+    return 2;
+  }
   if (tas_mode && (args.script_file || args.resume_state || args.start_paused ||
                    HostGetenv("LUA_PORT") || args.exit_at_frame <= 0)) {
     fprintf(stderr, "[tas] requires a bounded unpaused run without other scripts or one-shot states\n");
@@ -5398,12 +5404,20 @@ error_reading:;
      * than a branch. Never during turbo: speculating about frames that are
      * being skipped costs work for a picture nobody is reading. */
     bool runahead_captured = false;
+    bool frame_completed = true;
     {
       const uint32 word = lua_bridge_frame_start(inputs | GetActiveControllers() | debug_server_get_controller_active_mask());
       if (tas_mode || g_turbo || !snes_runahead_run_frame(word))
-        RtlRunFrame(word);
+        frame_completed = RtlRunFrame(word);
       else
         runahead_captured = true;   /* it rasterised the speculated frame */
+    }
+    if (tas_mode && !frame_completed) {
+      running = false;
+      g_script_failed = true;
+      g_audio_producer_active = false;
+      exit_reason = "TAS guest frame declined or failed";
+      break;
     }
     lua_bridge_frame_end();
     ApplyScriptForcePokes();

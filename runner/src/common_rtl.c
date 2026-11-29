@@ -4,6 +4,7 @@
 #include <unistd.h>
 #endif
 #include "common_rtl.h"
+#include "tas_session.h"
 #include <recomp_persistence/atomic_file.h>
 #include "save_state_slots.h"
 #include "apu_frame_clock.h"
@@ -865,13 +866,10 @@ static void recomp_dspout_capture(void) {
  * host-facing surface plus the launch-time environment override.
  */
 
-/* Opposing directions cannot be held on a real d-pad, and guest code is
- * entitled to assume it. RtlRunFrame has always filtered seats 0 and 1;
- * every other seat gets the same treatment. */
+/* Preserve the existing opposite-direction policy for hardware input. An
+ * admitted TAS session must retain exact recorded digital states instead. */
 static uint16 rtl_filter_dpad(uint16 buttons) {
-  if ((buttons & 0x30u) == 0x30u) buttons ^= 0x30u;   /* up + down */
-  if ((buttons & 0xc0u) == 0xc0u) buttons ^= 0xc0u;   /* left + right */
-  return (uint16)(buttons & 0x0fffu);
+  return snes_tas_pad_policy(buttons);
 }
 
 void RtlSetPadState(int slot, uint16 buttons) {
@@ -942,14 +940,11 @@ bool RtlRunFrame(uint32 inputs) {
     }
   }
 #endif
-  // Avoid up/down and left/right from being pressed at the same time
-  if ((inputs & 0x30) == 0x30) inputs ^= 0x30;
-  if ((inputs & 0xc0) == 0xc0) inputs ^= 0xc0;
-  // Player2
-  if ((inputs & 0x30000) == 0x30000) inputs ^= 0x30000;
-  if ((inputs & 0xc0000) == 0xc0000) inputs ^= 0xc0000;
+  inputs = (inputs & ~0xffffffu) | rtl_filter_dpad((uint16)inputs) |
+           ((uint32)rtl_filter_dpad((uint16)(inputs >> 12)) << 12);
 
   RtlApplyMultitapEnv();
+  if (snes_tas_active() && RtlPlayerCount() > 2) return false;
 
   g_snes->input1_currentState = inputs & 0xfff;
   g_snes->input2_currentState = (inputs >> 12) & 0xfff;
@@ -972,6 +967,7 @@ bool RtlRunFrame(uint32 inputs) {
   if (setjmp(g_watchdog_jmp) == 0) {
     g_rtl_game_info->run_frame();
   }
+  if (snes_tas_active() && (g_watchdog_tripped || g_fail)) return false;
 #ifdef SNES_COSIM
   /* DETERMINISTIC AUDIO CONSUMER (SNES_COSIM_AUDIO=1). Production is paced by the
    * guest frame (rtl_sync_apu_frame_boundary), NOT by the audio device. An

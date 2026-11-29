@@ -10,6 +10,11 @@
  * for snapshot admission. No foreign state conversion occurs here. */
 typedef bool (*SnesTasSave)(const char *path);
 bool snes_tas_requested(void);
+/* Cached after admission, so ordinary frame/input paths do not inspect env. */
+bool snes_tas_active(void);
+/* Existing hardware-input policy outside a TAS session; inside one, retain
+ * all recorded digital bits, including opposing directions allowed by TAS. */
+uint16_t snes_tas_pad_policy(uint16_t buttons);
 bool snes_tas_begin(uint32_t requested_frames, SnesTasSave save);
 bool snes_tas_frame(uint32_t completed_frames);
 bool snes_tas_finish(uint32_t completed_frames, bool success);
