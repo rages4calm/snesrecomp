@@ -5,6 +5,7 @@
 #endif
 #include "common_rtl.h"
 #include "tas_session.h"
+#include "diagnostics/replay_session.h"
 #include <recomp_persistence/atomic_file.h>
 #include "save_state_slots.h"
 #include "apu_frame_clock.h"
@@ -1369,6 +1370,9 @@ bool RtlLoadSnapshotFromMemory(const void *data, size_t size) {
   g_snes->beamMasterLast = g_cpu.master_cycles;
   if(!s_rollback_load) snes_mod_audio_stop_all();
   PpuResetWidescreenOamHistory(g_snes->ppu);
+  /* Every load, rollback corrections included (RtlStateGeneration ignores
+   * rollback): the diagnostics recorder checkpoints the restored machine. */
+  SnesReplaySessionStateLoaded();
   if (g_rtl_game_info && g_rtl_game_info->on_state_loaded)
     g_rtl_game_info->on_state_loaded(hdr[1]);
   ++s_state_generation;
