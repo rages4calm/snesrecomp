@@ -471,22 +471,28 @@ def generate_runs(timeline, cohort, seed, start_frame, frames, hold_frames=30):
     return result
 
 
-def export_script(runs, path):
-    """Write a new shared-host input script; recording frame 0 is host frame 1."""
+def script_lines(runs):
+    """Canonical streaming script encoding, also used to verify replay receipts."""
     ports, count, rows = _runs(runs)
     frame = 1
     previous = [None] * ports
+    yield "# SNES TAS inputs: 1-based local simulated frames\n"
+    for run in rows:
+        for pad, mask in enumerate(run["masks"]):
+            if previous[pad] != mask:
+                buttons = "+".join(name.upper() for name in BUTTONS if mask & BUTTON_BITS[name]) or "-"
+                yield f"{frame} {pad + 1}:{buttons}\n"
+                previous[pad] = mask
+        frame += run["frames"]
+    for pad in range(ports):
+        yield f"{count + 1} {pad + 1}:-\n"
+
+
+def export_script(runs, path):
+    """Write a new shared-host input script; recording frame 0 is host frame 1."""
+    _, count, _ = _runs(runs)
     with Path(path).open("x", encoding="ascii", newline="\n") as stream:
-        stream.write("# SNES TAS inputs: 1-based local simulated frames\n")
-        for run in rows:
-            for pad, mask in enumerate(run["masks"]):
-                if previous[pad] != mask:
-                    buttons = "+".join(name.upper() for name in BUTTONS if mask & BUTTON_BITS[name]) or "-"
-                    stream.write(f"{frame} {pad + 1}:{buttons}\n")
-                    previous[pad] = mask
-            frame += run["frames"]
-        for pad in range(ports):
-            stream.write(f"{count + 1} {pad + 1}:-\n")
+        stream.writelines(script_lines(runs))
     return count
 
 

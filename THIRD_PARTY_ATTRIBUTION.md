@@ -513,3 +513,18 @@ Vendored here for the same reason as the GL loader above: eight repositories
 in this workspace carried byte-identical copies, because the include in
 glsl_shader.c was spelled relative to a game repo's layout and so compiled
 nowhere else.
+
+## TAS discovery design references
+
+The optional recorded-input/checkpoint exploration workflow draws on r043v's
+[deepeel](https://github.com/r043v/deepeel/tree/31528c68dacd4fb5e4fd429a10156f56b2dc8e3b),
+[m0boy](https://github.com/r043v/m0boy/tree/44c5f89012b963b570e81d149caa7e3397979605)
+and the owner's PC Engine toolkit checkpoint replay workflow. The SNES code is
+an original integration of existing runner inputs, snapshots and coverage;
+no code from those r043v projects is copied, vendored or linked.
+
+The importers use format facts from the official
+[BizHawk BK2 specification](https://tasvideos.org/Bizhawk/BK2Format) and the
+[lsnes manual and controller descriptions](https://github.com/rodamaral/lsnes/tree/7d9b3e93ecd478c68726e276a08f38880ca00c84).
+Movie provenance/settings are retained as data. Neither an imported recording
+nor a foreign map changes the native qualification or licensing requirements.

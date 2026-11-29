@@ -1,4 +1,5 @@
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -72,3 +73,18 @@ def test_successful_host_exit_cannot_hide_guest_failure(tmp_path, diagnostic):
     assert report["returncode"] == 0
     assert sum(report["runtime_failures"].values()) == 1
     assert not compare(report, report)["replay_matches"]
+
+
+def test_opt_in_clean_environment_does_not_change_default_cases(tmp_path, monkeypatch):
+    monkeypatch.setenv("SNES_MULTITAP", "both")
+    case = {"command": [sys.executable, "-c", "import os; assert 'SNES_MULTITAP' not in os.environ"],
+            "capture": False, "environment_allowlist": []}
+    assert run_case(case, tmp_path / "run")["returncode"] == 0
+
+
+def test_deadline_is_checked_after_setup_and_before_starting_process(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("A process must not start after its deadline")
+    monkeypatch.setattr("subprocess.run", forbidden)
+    case = {"command": [sys.executable], "capture": False, "process_deadline": time.monotonic() - 1}
+    assert run_case(case, tmp_path / "run")["returncode"] == "timeout"

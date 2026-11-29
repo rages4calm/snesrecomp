@@ -80,7 +80,9 @@ def run_case(case, directory):
         out = local_path(directory, name)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(expand(content), encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SNESRECOMP_")}
+    inherited = case.get("environment_allowlist")
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("SNESRECOMP_") and (inherited is None or k in inherited)}
     env.update({k: expand(v) for k, v in case.get("env", {}).items()})
     capture_enabled = case.get("capture", True)
     env.update(SNESRECOMP_TIER2_CAPTURE="1" if capture_enabled else "0",
@@ -90,9 +92,15 @@ def run_case(case, directory):
     started = time.monotonic()
     with (directory / "run.log").open("wb") as log:
         try:
+            timeout = case.get("timeout", 180)
+            if case.get("process_deadline") is not None:
+                remaining = case["process_deadline"] - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, 0)
+                timeout = min(timeout, remaining)
             completed = subprocess.run(command, cwd=directory, env=env,
                                        stdout=log, stderr=subprocess.STDOUT,
-                                       timeout=case.get("timeout", 180))
+                                       timeout=timeout)
             rc = completed.returncode
         except subprocess.TimeoutExpired:
             rc = "timeout"

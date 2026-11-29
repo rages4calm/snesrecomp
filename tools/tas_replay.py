@@ -22,13 +22,16 @@ if __package__ in (None, ""):
 from tools.coverage_replay import run_case
 from tools.tier2_ingest import audit as coverage_audit
 from tools.tas_inputs import (Timeline, export_script, generate_runs,
-                              load_recording, write_recording)
+                              load_recording, script_lines, write_recording)
 from v2.coverage_profile import load_profiles, row_key
 
 FORMAT = "snes-tas-discovery-1"
 COHORTS = ("random", "recorded_segments", "random_no_menu")
 MAX_JSON = 64 * 1024 * 1024
 MAX_FRAMES = 10_000_000
+BASE_ENVIRONMENT = {"path", "systemroot", "windir", "temp", "tmp", "comspec", "pathext",
+                    "home", "userprofile", "appdata", "localappdata", "lang", "lc_all",
+                    "ld_library_path", "dyld_library_path", "xdg_runtime_dir"}
 
 
 def digest(path):
@@ -157,6 +160,8 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
                   host_kind=host_kind, host_args=list(host_args),
                   dependencies=[file_pin(path) for path in dependencies],
                   host_config=file_pin(host_config) if host_config else None,
+                  launch_environment={key: value for key, value in os.environ.items()
+                                      if key.lower() in BASE_ENVIRONMENT},
                   limits=limits, random_seed=random_seed,
                   verify_checkpoints=bool(verify_checkpoints),
                   controller={name: digest(Path(__file__).with_name(name))
@@ -204,6 +209,10 @@ def observed_keys(profile):
 
 
 def profile_for(root, config, run_path):
+    checkpoint = read_json(run_path / "coverage.json")
+    if (checkpoint.get("schema") != "snesrecomp tier2 coverage v2"
+            or checkpoint.get("checkpoint_complete") is not True):
+        raise ValueError("A complete original v2 coverage checkpoint is required")
     files = [run_path / "coverage.json"]
     journal = run_path / "coverage.jsonl"
     if journal.is_file():
@@ -216,7 +225,7 @@ def profile_for(root, config, run_path):
     return profile
 
 
-def execute_chunk(root, config, name, runs, *, seed=None, checkpoint_every=0, timeout=None):
+def execute_chunk(root, config, name, runs, *, seed=None, checkpoint_every=0, timeout=None, deadline=None):
     """Retain a launch claim before starting; any exception leaves a failed case."""
     bound_inputs(config)
     frames = sum(row["frames"] for row in runs)
@@ -225,7 +234,8 @@ def execute_chunk(root, config, name, runs, *, seed=None, checkpoint_every=0, ti
     export_script(runs, script)
     run_path = root / "runs" / name
     claim = {"name": name, "frames": frames, "input": artifact(root, script),
-             "seed": seed, "checkpoint_every": checkpoint_every}
+             "seed": seed, "checkpoint_every": checkpoint_every,
+             "experiment_sha256": digest(root / "experiment.json")}
     write_json(root / "receipts" / (name + ".claim.json"), claim)
     command = [config["host"]["path"], config["rom"]["path"], *config["host_args"],
                "--input-script", "{run}/input.txt", "--exit-at-frame", str(frames),
@@ -246,14 +256,19 @@ def execute_chunk(root, config, name, runs, *, seed=None, checkpoint_every=0, ti
         seed_path = check_artifact(root, seed)
         copies[str(seed_path)] = "start.sav"
         command += ["--load-state", "{run}/start.sav"]
-    env = {"SNESRECOMP_TAS_DIR": "{run}",
+    env = {**config["launch_environment"], "SNESRECOMP_TAS_DIR": "{run}",
            "SNESRECOMP_TAS_CHECKPOINT_EVERY": str(checkpoint_every),
            "SNESRECOMP_SAVE_ROOT": "{run}/saves", "SDL_AUDIODRIVER": "dummy"}
-    case = dict(command=command, env=env, copies=copies, files=files,
+    case = dict(command=command, env=env, environment_allowlist=[], copies=copies, files=files,
                 rom_sha256=config["rom"]["sha256"], route=name,
-                timeout=timeout or config["limits"]["process_timeout"])
+                timeout=timeout or config["limits"]["process_timeout"], process_deadline=deadline)
     result = run_case(case, run_path)
     errors = list(result["warnings"])
+    try:
+        bound_inputs(config)
+        check_artifact(root, claim["input"])
+    except (ValueError, OSError) as exc:
+        errors.append(str(exc))
     if result["returncode"] != 0:
         errors.append(f"Host failed: {result['returncode']}")
     summary_path = run_path / "tas-session.json"
@@ -298,11 +313,25 @@ def validate_receipt(root, config, name):
     receipt = read_json(root / "receipts" / (name + ".result.json"))
     claim_path = check_artifact(root, receipt["claim"])
     claim = read_json(claim_path)
+    if claim["experiment_sha256"] != digest(root / "experiment.json"):
+        raise ValueError("Experiment configuration changed since original launch")
     check_artifact(root, claim["input"])
     if claim["seed"]:
         check_artifact(root, claim["seed"])
     for pin in receipt["artifacts"]:
         check_artifact(root, pin)
+    run_path = root / "runs" / name
+    actual_files = {path.relative_to(root).as_posix() for path in run_path.rglob("*") if path.is_file()}
+    pinned_files = {pin["path"] for pin in receipt["artifacts"]}
+    if actual_files != pinned_files or not {f"runs/{name}/{file}" for file in
+            ("input.txt", "run.log", "result.json", "tas-session.json", "coverage.json")} <= pinned_files:
+        raise ValueError("Receipt does not cover the complete original run")
+    raw_result = read_json(run_path / "result.json")
+    if (raw_result.get("returncode") != 0 or raw_result.get("warnings")
+            or raw_result.get("seconds") != receipt["process_seconds"]):
+        raise ValueError("Receipt disagrees with original process outcome")
+    if digest(run_path / "input.txt") != claim["input"]["sha256"]:
+        raise ValueError("Host script differs from launch input")
     summary = read_json(root / "runs" / name / "tas-session.json")
     if (claim["name"] != name or receipt["name"] != name or claim["frames"] != receipt["frames"]
             or summary.get("success") is not True or summary.get("completed_frames") != claim["frames"]
@@ -338,6 +367,87 @@ def trial_schedule(baseline, count):
                 yield seed_index, seed, cohort, trial
 
 
+def seed_for(config, name):
+    return int.from_bytes(hashlib.sha256(
+        f"{config['random_seed']}:{name}".encode("ascii")).digest()[:8], "little")
+
+
+def script_digest(runs):
+    result = hashlib.sha256()
+    for line in script_lines(runs):
+        result.update(line.encode("ascii"))
+    return result.hexdigest()
+
+
+def validate_baseline(root, config, timeline, receipt):
+    claim = read_json(root / "receipts/baseline.claim.json")
+    limits = config["limits"]
+    frames = limits["baseline_frames"]
+    cuts = {0, frames, *range(limits["checkpoint_frames"], frames, limits["checkpoint_frames"])}
+    expected = timeline.slice_runs(0, frames)
+    if (claim["frames"] != frames or claim["checkpoint_every"] != limits["checkpoint_frames"]
+            or claim["seed"] is not None or claim["input"]["sha256"] != script_digest(expected)
+            or {row["frame"] for row in receipt["checkpoints"]} != cuts):
+        raise ValueError("Baseline differs from original configuration/timeline/cut schedule")
+
+
+def validate_trial(root, config, timeline, name, seed, cohort, known):
+    """Rederive completed-trial claims from all original launches and captures."""
+    trial = read_json(root / "receipts" / (name + ".json"))
+    claims = sorted((root / "receipts").glob(name + "-*.claim.json"))
+    names = [f"{name}-{index:05d}" for index in range(len(claims))]
+    actual_names = [path.name.removesuffix(".claim.json") for path in claims]
+    if trial.get("chunks") != names or actual_names != names:
+        raise ValueError(f"{name}: trial omits/reorders original launch claims")
+    total = last_new = new_count = 0
+    active = 0.0
+    checkpoint = seed["artifact"]
+    limits = config["limits"]
+    random_seed = seed_for(config, name)
+    for index, chunk in enumerate(names):
+        receipt, profile = validate_receipt(root, config, chunk)
+        claim = read_json(root / "receipts" / (chunk + ".claim.json"))
+        take = min(limits["chunk_frames"], limits["max_frames"] - total)
+        if take < 1:
+            raise ValueError("Trial continued beyond its frame cap")
+        expected = generate_runs(timeline, cohort, random_seed, total, take, limits["hold_frames"])
+        if (claim["frames"] != take or claim["seed"] != checkpoint or claim["checkpoint_every"] != 0
+                or claim["input"]["sha256"] != script_digest(expected)):
+            raise ValueError(f"{name}: chunk differs from original schedule, inputs or seed chain")
+        fresh = observed_keys(profile) - known
+        known.update(fresh)
+        total += take
+        active += receipt["process_seconds"]
+        if fresh:
+            new_count += len(fresh)
+            last_new = total
+        checkpoint = final_checkpoint(receipt)
+        stagnant = (total >= limits["min_frames"] and active >= limits["min_wall_seconds"]
+                    and total - last_new >= limits["stagnation_frames"])
+        if index + 1 < len(names) and (total >= limits["max_frames"] or stagnant):
+            raise ValueError("Trial continued after its stopping condition")
+    wall = trial.get("wall_seconds")
+    if type(wall) not in (int, float) or not math.isfinite(wall) or wall < active:
+        raise ValueError("Invalid retained trial wall time")
+    if total >= limits["max_frames"]:
+        reason = "max_frames"
+    elif wall >= limits["max_wall_seconds"]:
+        reason = "max_wall_seconds"
+    elif (total >= limits["min_frames"] and active >= limits["min_wall_seconds"]
+          and total - last_new >= limits["stagnation_frames"]):
+        reason = "stagnation"
+    else:
+        raise ValueError("Trial has no evidence for a completed stopping condition")
+    expected = dict(name=name, seed_frame=seed["frame"], cohort=cohort,
+                    random_seed=random_seed, frames=total, new_observation_keys=new_count,
+                    stop_reason=reason, process_seconds=active,
+                    minimum_frames_met=total >= limits["min_frames"],
+                    minimum_wall_met=active >= limits["min_wall_seconds"])
+    if any(trial.get(key) != value for key, value in expected.items()):
+        raise ValueError(f"{name}: summary differs from original raw evidence")
+    return trial
+
+
 def run_experiment(root, *, max_trials=None):
     root = Path(root).resolve()
     config, timeline = open_experiment(root)
@@ -345,11 +455,13 @@ def run_experiment(root, *, max_trials=None):
     if max_trials is not None:
         positive(max_trials, "max_trials", 1_000_000, zero=True)
     if (root / "receipts/baseline.result.json").is_file():
+        audit_experiment(root)
         baseline, baseline_profile = validate_receipt(root, config, "baseline")
     else:
         baseline, baseline_profile = execute_chunk(root, config, "baseline",
             timeline.slice_runs(0, limits["baseline_frames"]), checkpoint_every=limits["checkpoint_frames"])
         write_gap_report(root, config, baseline_profile, "baseline")
+    validate_baseline(root, config, timeline, baseline)
     known = observed_keys(baseline_profile)
     # Qualify checkpoint continuation against the actual baseline's next cut.
     # This is an internal same-build test, not foreign-core synchronization.
@@ -370,10 +482,7 @@ def run_experiment(root, *, max_trials=None):
         name = f"trial-{seed_index:05d}-{cohort}-{index:03d}"
         result_path = root / "receipts" / (name + ".json")
         if result_path.is_file():
-            trial = read_json(result_path)
-            for chunk in trial["chunks"]:
-                receipt, profile = validate_receipt(root, config, chunk)
-                known.update(observed_keys(profile))
+            trial = validate_trial(root, config, timeline, name, seed, cohort, known)
             completed.append(trial)
             continue
         if max_trials is not None and launched >= max_trials:
@@ -389,8 +498,7 @@ def run_experiment(root, *, max_trials=None):
         chunks = []
         checkpoint = seed["artifact"]
         start = time.monotonic()
-        trial_seed = int.from_bytes(hashlib.sha256(
-            f"{config['random_seed']}:{name}".encode("ascii")).digest()[:8], "little")
+        trial_seed = seed_for(config, name)
         while True:
             elapsed = time.monotonic() - start
             if elapsed >= limits["max_wall_seconds"]:
@@ -400,7 +508,8 @@ def run_experiment(root, *, max_trials=None):
             runs = generate_runs(timeline, cohort, trial_seed, total, take, limits["hold_frames"])
             chunk_name = name + f"-{len(chunks):05d}"
             receipt, profile = execute_chunk(root, config, chunk_name, runs, seed=checkpoint,
-                timeout=min(limits["process_timeout"], limits["max_wall_seconds"] - elapsed))
+                timeout=min(limits["process_timeout"], limits["max_wall_seconds"] - elapsed),
+                deadline=start + limits["max_wall_seconds"])
             fresh = observed_keys(profile) - known
             known.update(fresh)
             total += take
@@ -442,7 +551,7 @@ def run_experiment(root, *, max_trials=None):
 
 def audit_experiment(root):
     root = Path(root).resolve()
-    config, _ = open_experiment(root)
+    config, timeline = open_experiment(root)
     results = sorted((root / "receipts").glob("*.result.json"))
     admitted = set()
     for path in results:
@@ -453,6 +562,37 @@ def audit_experiment(root):
                if path.name.removesuffix(".claim.json") not in admitted]
     if pending:
         raise RuntimeError("Incomplete launch claims: " + ", ".join(sorted(pending)))
+    baseline, profile = validate_receipt(root, config, "baseline")
+    validate_baseline(root, config, timeline, baseline)
+    known = observed_keys(profile)
+    expected_trials = set()
+    expected_runs = {"baseline"}
+    if config["verify_checkpoints"]:
+        cuts = sorted(baseline["checkpoints"], key=lambda row: row["frame"])
+        for index, (seed, target) in enumerate(zip(cuts, cuts[1:])):
+            name = f"verify-{index:05d}"
+            expected_runs.add(name)
+            if name in admitted:
+                receipt, _ = validate_receipt(root, config, name)
+                claim = read_json(root / "receipts" / (name + ".claim.json"))
+                runs = timeline.slice_runs(seed["frame"], target["frame"] - seed["frame"])
+                if (claim["seed"] != seed["artifact"] or claim["input"]["sha256"] != script_digest(runs)
+                        or final_checkpoint(receipt)["sha256"] != target["artifact"]["sha256"]):
+                    raise ValueError("Checkpoint qualification differs from original baseline route")
+    for seed_index, seed, cohort, index in trial_schedule(baseline, config["limits"]["trials_per_cohort"]):
+        name = f"trial-{seed_index:05d}-{cohort}-{index:03d}"
+        path = root / "receipts" / (name + ".json")
+        expected_trials.add(path.name)
+        if path.is_file():
+            trial = validate_trial(root, config, timeline, name, seed, cohort, known)
+            expected_runs.update(trial["chunks"])
+        elif any((root / "receipts").glob(name + "-*.claim.json")):
+            raise RuntimeError(f"Interrupted {name} has no completed trial receipt")
+    actual_trials = {path.name for path in (root / "receipts").glob("trial-*.json") if "." not in path.stem}
+    if actual_trials - expected_trials:
+        raise ValueError("Unexpected trial summary outside original schedule")
+    if admitted - expected_runs:
+        raise ValueError("Unexpected raw runs outside original schedule")
     return {"ok": True, "validated_runs": len(results), "scope": config["scope"]}
 
 

@@ -69,7 +69,11 @@ controller supplies a separate config/save root, disables autosave and captures
 through dummy/software video. Optional `--host-config` selects an explicitly
 bound config; list relevant external DLLs/data files with repeatable
 `--dependency`. An executable hash alone does not cover its entire package.
-Old release binaries lack these new session hooks.
+Old release binaries lack these new session hooks. The controller retains only
+an explicit, bound set of OS launch environment values; unrelated runtime/title
+overrides such as `SNES_MULTITAP` and Lua ports are not inherited. Native TAS
+preserves opposite-direction button combinations exactly; ordinary input keeps
+its existing filtering policy.
 
 The whole recording is the default baseline. `--baseline-frames` selects a
 prefix. `--process-timeout` must cover the baseline and individual chunks on

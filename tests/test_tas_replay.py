@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import shutil
 import struct
+import os
+import zipfile
 
 import pytest
 
@@ -35,6 +37,8 @@ def init(tmp_path, inputs, **options):
 @pytest.fixture
 def host(monkeypatch):
     calls = []
+    clock = [100.0]
+    monkeypatch.setattr(replay.time, "monotonic", lambda: clock[0])
 
     def run(case, directory):
         calls.append(case)
@@ -90,6 +94,7 @@ def host(monkeypatch):
         (directory / "coverage.json").write_text(json.dumps(coverage))
         (directory / "run.log").write_text("fixture host completed\n")
         result = dict(returncode=0, warnings=[], seconds=0.25)
+        clock[0] += 0.25
         (directory / "result.json").write_text(json.dumps(result))
         return result
 
@@ -151,10 +156,60 @@ def test_interrupted_launch_and_failed_host_never_become_success(tmp_path, exper
     root = init(tmp_path, experiment_inputs)
     replay.run_experiment(root, max_trials=0)
     (root / "receipts/trial-00000-random-000-00000.claim.json").write_text("{}")
-    with pytest.raises(RuntimeError, match="Interrupted"):
+    with pytest.raises(RuntimeError, match="Interrupted|Incomplete launch"):
         replay.run_experiment(root, max_trials=1)
     with pytest.raises(RuntimeError, match="Incomplete launch"):
         replay.audit_experiment(root)
+
+
+@pytest.mark.parametrize("field,value", [("chunks", []), ("frames", 999999), ("new_observation_keys", 999999)])
+def test_trial_summary_is_rederived_from_original_raw_runs(tmp_path, experiment_inputs, host, field, value):
+    root = init(tmp_path, experiment_inputs)
+    replay.run_experiment(root, max_trials=1)
+    path = root / "receipts/trial-00000-random-000.json"
+    data = replay.read_json(path)
+    data[field] = value
+    path.write_text(json.dumps(data))
+    for check in (replay.audit_experiment, lambda root: replay.run_experiment(root, max_trials=0)):
+        with pytest.raises(ValueError, match="omits/reorders|summary differs"):
+            check(root)
+
+
+def test_cost_capture_requires_an_explicit_complete_checkpoint(tmp_path, experiment_inputs, host):
+    root = init(tmp_path, experiment_inputs)
+    replay.run_experiment(root, max_trials=0)
+    path = root / "runs/baseline/coverage.json"
+    data = replay.read_json(path)
+    data["checkpoint_complete"] = False
+    path.write_text(json.dumps(data))
+    config, _ = replay.open_experiment(root)
+    with pytest.raises(ValueError, match="complete original"):
+        replay.profile_for(root, config, path.parent)
+
+
+def test_original_baseline_cannot_be_reinterpreted_under_changed_limits(tmp_path, experiment_inputs, host):
+    root = init(tmp_path, experiment_inputs)
+    replay.run_experiment(root, max_trials=0)
+    config_path = root / "experiment.json"
+    config = replay.read_json(config_path)
+    config["limits"].update(baseline_frames=1, checkpoint_frames=99)
+    config_path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="configuration changed"):
+        replay.audit_experiment(root)
+    with pytest.raises(ValueError, match="configuration changed"):
+        replay.run_experiment(root, max_trials=0)
+
+
+def test_tas_does_not_inherit_other_runtime_or_title_overrides(tmp_path, experiment_inputs, host, monkeypatch):
+    monkeypatch.setenv("SNES_MULTITAP", "both")
+    monkeypatch.setenv("LUA_PORT", "9999")
+    monkeypatch.setenv("SMW_SKIP_INTRO", "1")
+    monkeypatch.setenv("SNESRECOMP_FORCE_FLOOR", "1")
+    root = init(tmp_path, experiment_inputs)
+    replay.run_experiment(root, max_trials=0)
+    for case in host:
+        assert case["environment_allowlist"] == []
+        assert not {"SNES_MULTITAP", "LUA_PORT", "SMW_SKIP_INTRO", "SNESRECOMP_FORCE_FLOOR"} & case["env"].keys()
 
 
 def test_exact_raw_transfer_keys_do_not_collapse_modes_or_processors():
@@ -180,3 +235,39 @@ def test_invalid_limits_reject_before_creating_output(tmp_path, experiment_input
         replay.initialize(tmp_path / "invalid", experiment_inputs[2], experiment_inputs[0],
                           experiment_inputs[1], **options)
     assert not (tmp_path / "invalid").exists()
+
+
+def test_full_bk2_controller_on_actual_65816_reference(tmp_path):
+    from tools.tas_inputs import import_bk2
+    from tests.tas_fixture import make_tas_fixture
+    configured = os.environ.get("SNESRECOMP_TAS_REFERENCE_HOST")
+    if not configured:
+        pytest.skip("set SNESRECOMP_TAS_REFERENCE_HOST to the freshly built reference")
+    host_path = Path(configured).resolve()
+    rom = tmp_path / "authored.sfc"
+    pcs = make_tas_fixture(rom)
+    movie = tmp_path / "authored.bk2"
+    # Independent foreign-column order: the B key is column 9, while its
+    # runner mask is bit zero. Importing bytes must not confuse those orders.
+    names = ("Up", "Down", "Left", "Right", "Select", "Start", "Y", "X", "B", "A", "L", "R")
+    log_key = "LogKey:#Reset|Power|#" + "|".join("P1 " + name for name in names) + "|"
+    rows = ["|..|........B...|"] * 2 + ["|..|............|"] * 4
+    with zipfile.ZipFile(movie, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("Header.txt", "MovieVersion BizHawk v2.0\nPlatform SNES\nSHA1 " +
+                         hashlib.sha1(rom.read_bytes()).hexdigest() + "\n")
+        archive.writestr("Input Log.txt", "[Input]\n" + log_key + "\n" + "\n".join(rows) + "\n[/Input]\n")
+    recording = tmp_path / "recording.json"
+    write_recording(import_bk2(movie, rom), recording)
+    root = tmp_path / "real-experiment"
+    replay.initialize(root, recording, rom, host_path, checkpoint_frames=3,
+                      trials_per_cohort=1, chunk_frames=2, min_frames=2,
+                      stagnation_frames=2, max_frames=4, hold_frames=1)
+    result = replay.run_experiment(root)
+    assert result["completed_trials"] == result["total_trials"] == 9
+    assert result["checkpoint_continuations_checked"]
+    assert replay.audit_experiment(root)["validated_runs"] >= 12
+    baseline = replay.read_json(root / "runs/baseline/coverage.json")
+    hits = {int(row["target_pc24"], 0): row["interpreted_instructions"] for row in baseline["costs"]}
+    assert hits[pcs["counter_pc"]] == 6 and hits[pcs["button_pc"]] == 2
+    assert (root / "runs/baseline/frames/frame_000006.png").is_file()
+    assert replay.run_experiment(root, max_trials=0) == result
