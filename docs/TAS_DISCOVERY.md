@@ -221,6 +221,18 @@ and exact checkpoint continuation. Alternate-input trials exposed additional
 observations, but those are discovery evidence rather than verified native
 promotions.
 
+A precise-timing consumer compiled the observed music-loader entry with
+instruction blocks, region pacing and compiled resume, using the existing
+master-clock APU timeline. Its 681 original-input frames matched the interpreted
+consumer's images and final CPU/master cycle counts. Both builds passed all six
+fresh-process checkpoint continuations and seven-run artifact audits. About 2%
+of its guest CPU cycles executed as compiled code; this is a small hybrid probe.
+Raw states from different tiers retain different private dispatch/cache
+bookkeeping, so cross-tier equality is a separate diagnostic comparison from
+the controller's exact same-build checkpoint requirement. An earlier aggregate-
+timing compiled polling candidate matched images but diverged in CPU/timing;
+that candidate does not qualify the native timing baseline.
+
 The published 681-frame Hard-mode Tic-Tac-Toe movie is **not synchronized**:
 the unchanged input stream still ends at the title screen. Its Start press
 precedes this consumer's first Start poll by roughly 45 frames. A separately
