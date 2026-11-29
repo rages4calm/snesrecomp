@@ -107,6 +107,22 @@ existing two-pad live-read behavior, and the policy is build/host setup rather
 than serialized guest state. Other hosts must drive `joypad_auto_read` at their
 own automatic-read event before opting in.
 
+`SNESRECOMP_TAS_INPUT_BOUNDARY=vblank-edge` (desktop host, TAS sessions only;
+default `host-frame`) delivers each movie row where a bsnes-style recorder
+does. BizHawk 2.6.1 (bsnes compatibility profile) ends a frontend frame at the
+start of the first vblank line, V225/H0 without overscan, and installs the next
+row before the core resumes, so every automatic-read tick of that vblank reads
+the new row. The beam frame driver returns a few clocks later. Without this
+mode, a row whose first automatic-read tick falls in that gap is latched one
+field late. In this mode the host stages row N+1 (the script's next line, or
+its `end+1` lookahead line) before running row N, and the beam installs it at
+the field boundary, ahead of the automatic read. A staged frame must cross
+exactly one non-overscan edge or the session fails; overscan (recorder edge
+V240) is refused rather than approximated. The staged row is empty at every
+frame boundary, so states and rollback digests are unchanged.
+`tas-session.json` records `input_boundary`. This fixes which row is latched;
+it does not model intermediate serial bits while the automatic read is busy.
+
 The whole recording is the default baseline. `--baseline-frames` selects a
 prefix. `--process-timeout` must cover the baseline and individual chunks on
 your host. `--max-trials` bounds new trials in one invocation.
