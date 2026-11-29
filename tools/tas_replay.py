@@ -15,6 +15,7 @@ reference trace is an optional, separately reported qualification.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import hashlib
 import json
 import math
@@ -42,6 +43,14 @@ COHORTS = ("random", "recorded_segments", "random_no_menu", "random_no_start")
 # deepeel CAMP_MOVIE_STALL: movie frames with nothing new before a baseline
 # replay is reported as probably desynced or incompatible (10 min of game time).
 MOVIE_STALL_FRAMES = 36000
+# deepeel's campaign queue (src/explore/campaign.h at 0d81175): a run whose
+# chunk finds DEEP_MIN new keys saves that chunk's end state as a new item
+# (CAMP_DEEP_MIN 32, at most one per chunk); an item whose runs found
+# AGAIN_MIN keys is requeued with other seeds, up to MAX_PLAYS plays
+# (CAMP_RANDOM_AGAIN 64, CAMP_RANDOM_PASSES 12). Keys here are observation
+# keys (fallback entry identities), not ROM bytes as in deepeel.
+DEEP_MIN_KEYS, AGAIN_MIN_KEYS, MAX_PLAYS = 32, 64, 12
+MAX_QUEUE_ITEMS = 20_000
 MAX_JSON = 64 * 1024 * 1024
 MAX_FRAMES = 10_000_000
 BASE_ENVIRONMENT = {"path", "systemroot", "windir", "temp", "tmp", "comspec", "pathext",
@@ -134,6 +143,11 @@ def validate_limits(limits):
         positive(limits["movie_stall_frames"], "movie_stall_frames")
     if limits.get("input_pattern", "block") not in PATTERNS:
         raise ValueError("Invalid input_pattern")
+    for name in ("deep_min_keys", "again_min_keys"):
+        if name in limits:
+            positive(limits[name], name, 1_000_000, zero=True)
+    if "max_plays" in limits:
+        positive(limits["max_plays"], "max_plays", 1000)
 
 
 def bound_inputs(config):
@@ -150,7 +164,8 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
                min_wall_seconds=0, max_wall_seconds=600, process_timeout=120,
                hold_frames=8, input_pattern="deepeel", movie_stall_frames=MOVIE_STALL_FRAMES,
                random_seed=1, verify_checkpoints=True, sync_reference=None,
-               input_boundary="host-frame"):
+               input_boundary="host-frame", deep_min_keys=DEEP_MIN_KEYS,
+               again_min_keys=AGAIN_MIN_KEYS, max_plays=MAX_PLAYS):
     root = Path(root).resolve()
     value = load_recording(recording_path, rom)
     timeline = Timeline(value)
@@ -160,7 +175,8 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
                   stagnation_frames=stagnation_frames, max_frames=max_frames,
                   min_wall_seconds=min_wall_seconds, max_wall_seconds=max_wall_seconds,
                   process_timeout=process_timeout, hold_frames=hold_frames,
-                  input_pattern=input_pattern, movie_stall_frames=movie_stall_frames)
+                  input_pattern=input_pattern, movie_stall_frames=movie_stall_frames,
+                  deep_min_keys=deep_min_keys, again_min_keys=again_min_keys, max_plays=max_plays)
     validate_limits(limits)
     positive(random_seed, "random_seed", (1 << 64) - 1, zero=True)
     if limits["baseline_frames"] > timeline.frame_count:
@@ -499,11 +515,41 @@ def write_once(path, value):
         write_json(path, value)
 
 
-def trial_schedule(baseline, count):
-    for seed_index, seed in enumerate(baseline["checkpoints"]):
+def trial_name(item, cohort, index):
+    base = f"trial-{item['id']:05d}" + (f"-p{item['pass']:02d}" if item["pass"] else "")
+    return f"{base}-{cohort}-{index:03d}"
+
+
+def campaign(config, baseline):
+    """The trial queue, as deepeel's campaign runs it. Yields (name, item,
+    cohort) and takes each finished trial back through send(); the same walk
+    drives a run and its audit, so the queue is rederived from receipts.
+
+    Items start as the baseline's cuts, in order. A trial's snapshots (chunks
+    that found deep_min_keys or more) join the back of the queue as new items;
+    an item whose trials together found again_min_keys or more is queued again
+    with fresh seeds (its next pass), up to max_plays plays. Experiments made
+    before these limits existed keep the old fixed schedule."""
+    limits = config["limits"]
+    again = limits.get("again_min_keys", 0)
+    plays = limits.get("max_plays", 1)
+    queue = deque({"id": index, "pass": 0, "seed": seed, "origin": "baseline"}
+                  for index, seed in enumerate(baseline["checkpoints"]))
+    next_id = len(queue)
+    while queue:
+        item = queue.popleft()
+        found = 0
         for cohort in COHORTS:
-            for trial in range(count):
-                yield seed_index, seed, cohort, trial
+            for index in range(limits["trials_per_cohort"]):
+                name = trial_name(item, cohort, index)
+                trial = yield name, item, cohort
+                found += trial["new_observation_keys"]
+                for snapshot in trial.get("snapshots", ()):
+                    if next_id < MAX_QUEUE_ITEMS:
+                        queue.append({"id": next_id, "pass": 0, "seed": snapshot, "origin": name})
+                        next_id += 1
+        if again and found >= again and item["pass"] + 1 < plays:
+            queue.append({**item, "pass": item["pass"] + 1})
 
 
 def seed_for(config, name):
@@ -542,6 +588,8 @@ def validate_trial(root, config, timeline, name, seed, cohort, known):
     active = 0.0
     checkpoint = seed["artifact"]
     limits = config["limits"]
+    deep = limits.get("deep_min_keys", 0)
+    snapshots = []
     random_seed = seed_for(config, name)
     for index, chunk in enumerate(names):
         receipt, profile = validate_receipt(root, config, chunk)
@@ -563,6 +611,8 @@ def validate_trial(root, config, timeline, name, seed, cohort, known):
             new_count += len(fresh)
             last_new = total
         checkpoint = final_checkpoint(receipt)
+        if deep and len(fresh) >= deep:
+            snapshots.append({"frame": seed["frame"] + total, "artifact": checkpoint})
         stagnant = (total >= limits["min_frames"] and active >= limits["min_wall_seconds"]
                     and total - last_new >= limits["stagnation_frames"])
         if index + 1 < len(names) and (total >= limits["max_frames"] or stagnant):
@@ -586,6 +636,71 @@ def validate_trial(root, config, timeline, name, seed, cohort, known):
                     minimum_wall_met=active >= limits["min_wall_seconds"])
     if any(trial.get(key) != value for key, value in expected.items()):
         raise ValueError(f"{name}: summary differs from original raw evidence")
+    if trial.get("snapshots", []) != snapshots:
+        raise ValueError(f"{name}: snapshots differ from the raw chunk evidence")
+    return trial
+
+
+def run_trial(root, config, timeline, name, item, cohort, known):
+    """One trial from one queue item: chunks until max frames, wall cap or
+    stagnation, saving a snapshot after any chunk that finds deep_min_keys."""
+    limits = config["limits"]
+    seed = item["seed"]
+    deep = limits.get("deep_min_keys", 0)
+    total = 0
+    last_new = 0
+    active = 0.0
+    new_count = 0
+    chunks = []
+    snapshots = []
+    checkpoint = seed["artifact"]
+    start = time.monotonic()
+    trial_seed = seed_for(config, name)
+    while True:
+        elapsed = time.monotonic() - start
+        if elapsed >= limits["max_wall_seconds"]:
+            reason = "max_wall_seconds"
+            break
+        take = min(limits["chunk_frames"], limits["max_frames"] - total)
+        runs = generate_runs(timeline, cohort, trial_seed, total, take, limits["hold_frames"],
+                             limits.get("input_pattern", "block"))
+        chunk_name = name + f"-{len(chunks):05d}"
+        receipt, profile = execute_chunk(root, config, chunk_name, runs, seed=checkpoint,
+            timeout=min(limits["process_timeout"], limits["max_wall_seconds"] - elapsed),
+            deadline=start + limits["max_wall_seconds"],
+            lookahead=trial_lookahead(config, timeline, cohort, trial_seed, total + take))
+        fresh = observed_keys(profile) - known
+        known.update(fresh)
+        total += take
+        active += receipt["process_seconds"]
+        if fresh:
+            new_count += len(fresh)
+            last_new = total
+        chunks.append(chunk_name)
+        checkpoint = final_checkpoint(receipt)
+        if deep and len(fresh) >= deep:
+            snapshots.append({"frame": seed["frame"] + total, "artifact": checkpoint})
+        write_gap_report(root, config, profile, chunk_name)
+        if total >= limits["max_frames"]:
+            reason = "max_frames"
+            break
+        if time.monotonic() - start >= limits["max_wall_seconds"]:
+            reason = "max_wall_seconds"
+            break
+        if (total >= limits["min_frames"] and active >= limits["min_wall_seconds"]
+                and total - last_new >= limits["stagnation_frames"]):
+            reason = "stagnation"
+            break
+    trial = dict(name=name, seed_frame=seed["frame"], cohort=cohort,
+                 random_seed=trial_seed, chunks=chunks, frames=total,
+                 new_observation_keys=new_count, stop_reason=reason,
+                 process_seconds=active, wall_seconds=time.monotonic() - start,
+                 minimum_frames_met=total >= limits["min_frames"],
+                 minimum_wall_met=active >= limits["min_wall_seconds"],
+                 item=item["id"], origin=item["origin"], snapshots=snapshots,
+                 wall_clock_scope="Sum of child process lifetimes, including startup/shutdown; not accelerated guest time.")
+    trial["pass"] = item["pass"]
+    write_json(root / "receipts" / (name + ".json"), trial)
     return trial
 
 
@@ -630,75 +745,36 @@ def run_experiment(root, *, max_trials=None):
     write_once(root / "receipts/baseline.stagnation.json", stagnation)
     completed = []
     launched = 0
-    for seed_index, seed, cohort, index in trial_schedule(baseline, limits["trials_per_cohort"]):
-        name = f"trial-{seed_index:05d}-{cohort}-{index:03d}"
-        result_path = root / "receipts" / (name + ".json")
-        if result_path.is_file():
-            trial = validate_trial(root, config, timeline, name, seed, cohort, known)
-            completed.append(trial)
-            continue
-        if max_trials is not None and launched >= max_trials:
-            break
-        # An interrupted trial is preserved and explicitly refused, never
-        # silently overwritten/relabelled as completed on the next invocation.
-        if any((root / "receipts").glob(name + "-*.claim.json")):
-            raise RuntimeError(f"Interrupted {name}; inspect evidence and start a new experiment")
-        total = 0
-        last_new = 0
-        active = 0.0
-        new_count = 0
-        chunks = []
-        checkpoint = seed["artifact"]
-        start = time.monotonic()
-        trial_seed = seed_for(config, name)
+    walk = campaign(config, baseline)
+    try:
+        name, item, cohort = next(walk)
         while True:
-            elapsed = time.monotonic() - start
-            if elapsed >= limits["max_wall_seconds"]:
-                reason = "max_wall_seconds"
-                break
-            take = min(limits["chunk_frames"], limits["max_frames"] - total)
-            runs = generate_runs(timeline, cohort, trial_seed, total, take, limits["hold_frames"],
-                                 limits.get("input_pattern", "block"))
-            chunk_name = name + f"-{len(chunks):05d}"
-            receipt, profile = execute_chunk(root, config, chunk_name, runs, seed=checkpoint,
-                timeout=min(limits["process_timeout"], limits["max_wall_seconds"] - elapsed),
-                deadline=start + limits["max_wall_seconds"],
-                lookahead=trial_lookahead(config, timeline, cohort, trial_seed, total + take))
-            fresh = observed_keys(profile) - known
-            known.update(fresh)
-            total += take
-            active += receipt["process_seconds"]
-            if fresh:
-                new_count += len(fresh)
-                last_new = total
-            chunks.append(chunk_name)
-            checkpoint = final_checkpoint(receipt)
-            write_gap_report(root, config, profile, chunk_name)
-            if total >= limits["max_frames"]:
-                reason = "max_frames"
-                break
-            if time.monotonic() - start >= limits["max_wall_seconds"]:
-                reason = "max_wall_seconds"
-                break
-            if (total >= limits["min_frames"] and active >= limits["min_wall_seconds"]
-                    and total - last_new >= limits["stagnation_frames"]):
-                reason = "stagnation"
-                break
-        trial = dict(name=name, seed_frame=seed["frame"], cohort=cohort,
-                     random_seed=trial_seed, chunks=chunks, frames=total,
-                     new_observation_keys=new_count, stop_reason=reason,
-                     process_seconds=active, wall_seconds=time.monotonic() - start,
-                     minimum_frames_met=total >= limits["min_frames"],
-                     minimum_wall_met=active >= limits["min_wall_seconds"],
-                     wall_clock_scope="Sum of child process lifetimes, including startup/shutdown; not accelerated guest time.")
-        write_json(result_path, trial)
-        completed.append(trial)
-        launched += 1
-        print(json.dumps({"trial": name, "frames": total, "new_keys": new_count, "stop": reason}), flush=True)
+            seed = item["seed"]
+            result_path = root / "receipts" / (name + ".json")
+            if result_path.is_file():
+                trial = validate_trial(root, config, timeline, name, seed, cohort, known)
+            else:
+                if max_trials is not None and launched >= max_trials:
+                    break
+                # An interrupted trial is preserved and explicitly refused, never
+                # silently overwritten/relabelled as completed on the next invocation.
+                if any((root / "receipts").glob(name + "-*.claim.json")):
+                    raise RuntimeError(f"Interrupted {name}; inspect evidence and start a new experiment")
+                trial = run_trial(root, config, timeline, name, item, cohort, known)
+                launched += 1
+                print(json.dumps({"trial": name, "frames": trial["frames"], "new_keys":
+                                  trial["new_observation_keys"], "snapshots": len(trial["snapshots"]),
+                                  "stop": trial["stop_reason"]}), flush=True)
+            completed.append(trial)
+            name, item, cohort = walk.send(trial)
+        queue_done = False
+    except StopIteration:
+        queue_done = True
     return {"format": FORMAT, "baseline_frames": baseline["frames"],
             "baseline_keys": len(observed_keys(baseline_profile)), "observation_keys": len(known),
-            "completed_trials": len(completed),
-            "total_trials": len(baseline["checkpoints"]) * len(COHORTS) * limits["trials_per_cohort"],
+            "completed_trials": len(completed), "queue_finished": queue_done,
+            "snapshots_queued": sum(len(trial.get("snapshots", ())) for trial in completed),
+            "requeued_trials": sum(1 for trial in completed if trial.get("pass", 0)),
             "checkpoint_continuations_checked": config["verify_checkpoints"],
             "baseline_status": stagnation["status"], "baseline_meaning": stagnation["meaning"],
             "sync": sync["status"] if sync else "not_checked",
@@ -744,15 +820,23 @@ def audit_experiment(root):
                     raise ValueError("Checkpoint qualification differs from original baseline route")
     if complete and (root / "receipts/baseline.stagnation.json").is_file():
         write_once(root / "receipts/baseline.stagnation.json", stagnation_report(config["limits"], segments))
-    for seed_index, seed, cohort, index in trial_schedule(baseline, config["limits"]["trials_per_cohort"]):
-        name = f"trial-{seed_index:05d}-{cohort}-{index:03d}"
-        path = root / "receipts" / (name + ".json")
-        expected_trials.add(path.name)
-        if path.is_file():
-            trial = validate_trial(root, config, timeline, name, seed, cohort, known)
+    # Trials run strictly in queue order, so the walk stops at the first one
+    # not yet run; anything retained beyond it is outside the schedule.
+    walk = campaign(config, baseline)
+    try:
+        name, item, cohort = next(walk)
+        while True:
+            path = root / "receipts" / (name + ".json")
+            if not path.is_file():
+                if any((root / "receipts").glob(name + "-*.claim.json")):
+                    raise RuntimeError(f"Interrupted {name} has no completed trial receipt")
+                break
+            expected_trials.add(path.name)
+            trial = validate_trial(root, config, timeline, name, item["seed"], cohort, known)
             expected_runs.update(trial["chunks"])
-        elif any((root / "receipts").glob(name + "-*.claim.json")):
-            raise RuntimeError(f"Interrupted {name} has no completed trial receipt")
+            name, item, cohort = walk.send(trial)
+    except StopIteration:
+        pass
     actual_trials = {path.name for path in (root / "receipts").glob("trial-*.json") if "." not in path.stem}
     if actual_trials - expected_trials:
         raise ValueError("Unexpected trial summary outside original schedule")
@@ -777,7 +861,8 @@ def main(argv=None):
     for name, default in (("checkpoint-frames", 300), ("trials-per-cohort", 1),
                           ("chunk-frames", 300), ("min-frames", 3600),
                           ("stagnation-frames", 600), ("max-frames", 36000), ("hold-frames", 8),
-                          ("movie-stall-frames", MOVIE_STALL_FRAMES)):
+                          ("movie-stall-frames", MOVIE_STALL_FRAMES), ("deep-min-keys", DEEP_MIN_KEYS),
+                          ("again-min-keys", AGAIN_MIN_KEYS), ("max-plays", MAX_PLAYS)):
         run.add_argument("--" + name, type=int, default=default)
     run.add_argument("--input-pattern", choices=PATTERNS, default="deepeel")
     run.add_argument("--input-boundary", choices=("host-frame", "vblank-edge"), default="host-frame",

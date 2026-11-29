@@ -106,8 +106,8 @@ def test_baseline_cuts_continuations_cohorts_and_resume(tmp_path, experiment_inp
     root = init(tmp_path, experiment_inputs)
     first = replay.run_experiment(root, max_trials=4)
     assert first["baseline_frames"] == 4
-    assert first["total_trials"] == 12  # three seeds, four cohorts (deepeel's 4 runs per cut)
-    assert first["completed_trials"] == 4
+    assert first["completed_trials"] == 4  # one cut's four runs (deepeel's 4 per item)
+    assert first["queue_finished"] is False and first["snapshots_queued"] == 0
     assert first["checkpoint_continuations_checked"]
     # Baseline plus two checked continuations, then one stagnant chunk per trial.
     assert len(host) == 7
@@ -126,6 +126,57 @@ def test_baseline_cuts_continuations_cohorts_and_resume(tmp_path, experiment_inp
     old_calls = len(host)
     final = replay.run_experiment(root, max_trials=0)
     assert final["completed_trials"] == 4 and len(host) == old_calls
+
+
+def test_discovery_snapshots_and_requeue_follow_deepeels_queue(tmp_path, experiment_inputs, host, monkeypatch):
+    # Only the first cut's random run discovers anything: one new key per
+    # chunk. Everything else (baseline, continuations, other trials) is quiet.
+    def fake_profile(root, config, run_path):
+        return run_path.name
+
+    def fake_keys(name):
+        return {name} if name.startswith("trial-00000-random-000-") else set()
+
+    monkeypatch.setattr(replay, "profile_for", fake_profile)
+    monkeypatch.setattr(replay, "observed_keys", fake_keys)
+    monkeypatch.setattr(replay, "write_gap_report", lambda *args: None)
+    root = init(tmp_path, experiment_inputs, deep_min_keys=1, again_min_keys=1, max_plays=2)
+    result = replay.run_experiment(root)
+    trials = {path.stem: replay.read_json(path) for path in (root / "receipts").glob("trial-*.json")
+              if "." not in path.stem}
+    first = trials["trial-00000-random-000"]
+    # Never quiet, so it runs to the 6-frame cap: three chunks, three snapshots.
+    assert first["stop_reason"] == "max_frames" and first["new_observation_keys"] == 3
+    assert [snap["frame"] for snap in first["snapshots"]] == [2, 4, 6]
+    # Cuts 0-2 are items 0-2; the snapshots become items 3-5 in order, each
+    # seeded from that chunk's real end state.
+    assert {name for name in trials if name.startswith(("trial-00003-", "trial-00004-", "trial-00005-"))} == {
+        trial_name for item in (3, 4, 5) for trial_name in
+        (f"trial-{item:05d}-{cohort}-000" for cohort in replay.COHORTS)}
+    assert trials["trial-00003-random-000"]["origin"] == "trial-00000-random-000"
+    # Item 0 found keys, so it is played once more with fresh seeds (pass 1, max_plays 2).
+    again = trials["trial-00000-p01-random-000"]
+    assert again["pass"] == 1 and again["random_seed"] != first["random_seed"]
+    assert "trial-00000-p02-random-000" not in trials
+    assert result["queue_finished"] and result["completed_trials"] == len(trials) == 28
+    assert result["snapshots_queued"] == 3 and result["requeued_trials"] == 4
+    # The audit rebuilds the same queue from receipts alone, and a resume
+    # launches nothing new.
+    calls = len(host)
+    assert replay.audit_experiment(root)["ok"]
+    assert replay.run_experiment(root)["completed_trials"] == 28 and len(host) == calls
+
+
+def test_queue_resumes_in_order_after_max_trials(tmp_path, experiment_inputs, host, monkeypatch):
+    monkeypatch.setattr(replay, "profile_for", lambda root, config, run_path: run_path.name)
+    monkeypatch.setattr(replay, "observed_keys",
+                        lambda name: {name} if name.startswith("trial-00000-random-000-") else set())
+    monkeypatch.setattr(replay, "write_gap_report", lambda *args: None)
+    root = init(tmp_path, experiment_inputs, deep_min_keys=1, again_min_keys=1, max_plays=2)
+    assert replay.run_experiment(root, max_trials=13)["completed_trials"] == 13
+    assert replay.audit_experiment(root)["ok"]
+    assert replay.run_experiment(root)["completed_trials"] == 28
+    assert replay.audit_experiment(root)["ok"]
 
 
 def test_stagnation_report_marks_the_first_quiet_stretch_and_keeps_going():

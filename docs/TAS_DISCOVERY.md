@@ -295,9 +295,20 @@ Defaults against deepeel (`src/explore/campaign.h` at `0d81175`):
 | Hold pattern | 8 frames, 1 in 32 held 0.5-4 s | `CAMP_RANDOM_HOLD 32` | same |
 | Run cap | `--max-frames 36000` | none | a bound on process cost; stagnation still ends most runs first |
 | Movie stagnation | `--movie-stall-frames 36000` | `CAMP_MOVIE_STALL 36000` | reported, never cuts the replay |
-| Snapshot on gain | not yet | `CAMP_DEEP_MIN 32` | needs a dynamic queue the receipt audit can rederive; follow-up |
-| Requeue productive items | not yet | `CAMP_RANDOM_AGAIN 64` / `PASSES 12` | same reason; follow-up |
+| Snapshot on gain | `--deep-min-keys 32` | `CAMP_DEEP_MIN 32` | at most one per chunk; counts observation keys, not ROM bytes |
+| Requeue productive items | `--again-min-keys 64`, `--max-plays 12` | `CAMP_RANDOM_AGAIN 64` / `PASSES 12` | same; keys, not bytes |
 | Post-movie exploration | not yet | `CAMP_POST_ATTRACT_MIN 10800` / `STALL 3600` | the final cut is explored like every other cut |
+
+The cuts are the first items of a queue that runs in order. A run that finds
+`--deep-min-keys` or more new keys in one chunk saves that chunk's end state as
+a new item at the back of the queue, so exploration continues from places the
+movie never went. When an item's four runs together find `--again-min-keys` or
+more, the item is queued again with fresh seeds, up to `--max-plays` plays.
+Pass-0 trials are named `trial-<item>-<cohort>-<n>`, later passes
+`trial-<item>-pNN-<cohort>-<n>`, and snapshot items take the next free item
+number. The audit rebuilds the whole queue from the receipts, and a resume
+continues it in the same order. Set the three values to 0 for the old fixed
+schedule, which is what experiments created before they existed keep.
 
 Frame and wall caps stop with their actual reason, even when minimums were not
 met. Stagnation requires both minimums, then the specified guest-frame interval
