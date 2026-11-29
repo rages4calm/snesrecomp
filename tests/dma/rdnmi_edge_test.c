@@ -21,6 +21,9 @@ int main(void) {
   at_vblank_start(&s,225);
   assert(snes_readReg(&s,0x4210)==0x82);
   assert(snes_readReg(&s,0x4210)==2);
+  s.vPos=261;s.hPos=1360;s.rdnmiPending=true;
+  snes_advance_master_cycles(&s,4);
+  assert(s.vPos==0 && s.hPos==0 && snes_readReg(&s,0x4210)==2);
   snes_set_rdnmi_edge_timing(true);
   for(unsigned nmi=0;nmi<2;++nmi) {
     s.nmiEnabled=nmi;
@@ -44,6 +47,18 @@ int main(void) {
   /* Coarse beam batches must latch even when they cross the entire hold. */
   at_vblank_start(&s,225);snes_advance_master_cycles(&s,200);
   assert(snes_readReg(&s,0x4210)==0x82 && snes_readReg(&s,0x4210)==2);
+  /* vcounter(2) delays the falling edge too: unread latch survives V0/H0
+   * and H1, then expires at H2. A read before expiry still clears normally. */
+  for(unsigned h=0;h<=2;++h) {
+    s.vPos=261;s.hPos=1360;s.rdnmiPending=true;
+    snes_advance_master_cycles(&s,4+h);
+    assert(s.vPos==0 && s.hPos==h);
+    assert(snes_readReg(&s,0x4210)==(h<2 ? 0x82 : 2));
+    assert(!s.rdnmiPending);
+  }
+  s.vPos=261;s.hPos=1360;s.rdnmiPending=true;
+  snes_advance_master_cycles(&s,104);
+  assert(s.vPos==0 && s.hPos==100 && !s.rdnmiPending);
   /* Overscan changes the source vblank line, not the edge phase. */
   ppu.setini=4;
   at_vblank_start(&s,225);snes_advance_master_cycles(&s,6);
@@ -59,6 +74,6 @@ int main(void) {
   s.inNmi=true;
   assert(snes_readReg(&s,0x4210)==0x82 && snes_readReg(&s,0x4210)==2);
   snes_set_rdnmi_beam_enabled(true);snes_set_rdnmi_edge_timing(false);
-  puts("RDNMI opt-in: H2 edge, H2/H4 hold, H6 clear, duplicate poll, batch, overscan, ownership PASS");
+  puts("RDNMI opt-in: H2 rising/falling edges, H2/H4 hold, H6 clear, duplicate poll, batch, overscan, ownership PASS");
   return 0;
 }

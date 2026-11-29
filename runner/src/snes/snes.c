@@ -583,10 +583,12 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
     if (span > clocks) span = clocks;
     /* BSNES 0.87 (BizHawk 2.6.1), cpu/timing/{timing,irq}.cpp:
      * tick by 2, poll when H&2, test vcounter(2). The rising edge is H=2;
-     * nmi_hold lasts until the next poll, H=6. Split at the edge even when
+     * nmi_hold lasts until the next poll, H=6. The falling edge likewise
+     * expires unread RDNMI at V=0/H=2. Split at either edge even when
      * a host advances across it in one batch; never re-latch after a read. */
     uint32_t rdnmi_line = s_rdnmi_edge_timing ? snes_rdnmi_line(snes) : 225u;
-    if (s_rdnmi_edge_timing && v == rdnmi_line && h < 2u && span > 2u - h)
+    if (s_rdnmi_edge_timing && (v == rdnmi_line || v == 0u) &&
+        h < 2u && span > 2u - h)
       span = 2u - h;
     /* Only beam-owned HDMA needs an HBlank boundary. Frame-model hosts walk
      * those tables themselves, so their beam can cross HBlank in one span.
@@ -643,9 +645,10 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
         snes->inIrq = true;
         snes->dbgIrqLatches++;
         snes->dbgLatchedThisField = 1;
-        if (s_rdnmi_edge_timing && !s_rdnmi_beam_off &&
-            v == rdnmi_line && h < 2u && h + upto >= 2u)
-          snes->rdnmiPending = true;
+        if (s_rdnmi_edge_timing && h < 2u && h + upto >= 2u) {
+          if (v == 0u) snes->rdnmiPending = false;
+          else if (!s_rdnmi_beam_off && v == rdnmi_line) snes->rdnmiPending = true;
+        }
         h += upto;
         consumed += upto;
         if (h >= len) {
@@ -655,7 +658,7 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
             if (!s_rdnmi_beam_off && !s_rdnmi_edge_timing) snes->rdnmiPending = true;
             snes_picture_field_boundary(snes);
           }
-          if (v == 0u) snes->rdnmiPending = false;
+          if (v == 0u && !s_rdnmi_edge_timing) snes->rdnmiPending = false;
         }
         snes->hPos = (uint16_t)h;
         snes->vPos = (uint16_t)v;
@@ -677,9 +680,10 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
       }
     }
 
-    if (s_rdnmi_edge_timing && !s_rdnmi_beam_off &&
-        v == rdnmi_line && h < 2u && h + span >= 2u)
-      snes->rdnmiPending = true;
+    if (s_rdnmi_edge_timing && h < 2u && h + span >= 2u) {
+      if (v == 0u) snes->rdnmiPending = false;
+      else if (!s_rdnmi_beam_off && v == rdnmi_line) snes->rdnmiPending = true;
+    }
     h += span;
     clocks -= span;
     consumed += span;
@@ -716,7 +720,7 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
       if (v >= 262u) {
         v = 0;
         parity = !parity;
-        snes->rdnmiPending = false;
+        if (!s_rdnmi_edge_timing) snes->rdnmiPending = false;
         if (check_irq && !snes->hdmaBeamOff) {
           snes->hPos = (uint16_t)h;
           snes->vPos = (uint16_t)v;
