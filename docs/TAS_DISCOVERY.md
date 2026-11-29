@@ -107,21 +107,24 @@ existing two-pad live-read behavior, and the policy is build/host setup rather
 than serialized guest state. Other hosts must drive `joypad_auto_read` at their
 own automatic-read event before opting in.
 
-`SNESRECOMP_TAS_INPUT_BOUNDARY=vblank-edge` (desktop host, TAS sessions only;
-default `host-frame`) delivers each movie row where a bsnes-style recorder
-does. BizHawk 2.6.1 (bsnes compatibility profile) ends a frontend frame at the
-start of the first vblank line, V225/H0 without overscan, and installs the next
-row before the core resumes, so every automatic-read tick of that vblank reads
-the new row. The beam frame driver returns a few clocks later. Without this
-mode, a row whose first automatic-read tick falls in that gap is latched one
-field late. In this mode the host stages row N+1 (the script's next line, or
-its `end+1` lookahead line) before running row N, and the beam installs it at
-the field boundary, ahead of the automatic read. A staged frame must cross
-exactly one non-overscan edge or the session fails; overscan (recorder edge
-V240) is refused rather than approximated. The staged row is empty at every
-frame boundary, so states and rollback digests are unchanged.
-`tas-session.json` records `input_boundary`. This fixes which row is latched;
-it does not model intermediate serial bits while the automatic read is busy.
+`SNESRECOMP_TAS_INPUT_BOUNDARY=vblank-edge` (desktop host; a TAS session, or
+plain `--input-script` playback for a visible replay; default `host-frame`)
+delivers movie rows where a bsnes-style recorder does. BizHawk (bsnes
+compatibility profile) ends every frontend frame at the start of the first
+vblank line, V225/H0 without overscan, and installs the next row before the
+core resumes: exactly one row per field. The beam frame driver returns a few
+clocks after that edge, and a general DMA runs atomically inside its `$420B`
+write, so one host frame can span several fields (Illusion of Gaia's boot DMAs
+cover about three). In this mode the host installs a row source; the beam
+asks it for each field's row at that field's edge and installs it before the
+automatic read latches. A host frame covering k fields completes k TAS frames;
+a requested checkpoint inside such a frame fails the session instead of
+labelling a state that never existed at a host boundary. A frame crossing no
+edge, or overscan (recorder edge V240), is refused rather than approximated.
+The field count is local to the process, so states and rollback digests are
+unchanged. `tas-session.json` records `input_boundary`. This fixes which row is
+latched; it does not model intermediate serial bits while the automatic read
+is busy.
 
 The whole recording is the default baseline. `--baseline-frames` selects a
 prefix. `--process-timeout` must cover the baseline and individual chunks on
@@ -249,10 +252,11 @@ the controller's exact same-build checkpoint requirement. An earlier aggregate-
 timing compiled polling candidate matched images but diverged in CPU/timing;
 that candidate does not qualify the native timing baseline.
 
-The published 681-frame Hard-mode Tic-Tac-Toe movie is **not synchronized**:
-the unchanged input stream still ends at the title screen. Its Start press
-precedes this consumer's first Start poll by roughly 45 frames. A separately
-labeled neutral lead-in and an authored held-input controller probe reach game
-play, but neither qualifies the published TAS route or its ending. Baseline
-timing and interpreted-versus-compiled agreement must be resolved before
-presenting that movie as a successful TAS demonstration.
+The published 681-frame Hard-mode Tic-Tac-Toe movie (BizHawk BSNES core)
+**synchronizes** on that consumer with vblank-edge delivery, the opt-in BSNES087
+APU timing profile and RDNMI edge timing: unchanged inputs reach Hard mode and
+"You win" on the published board. Per-frame picture changes correlate 0.993
+with the submission encode at zero offset (0.27 one frame off). The controller
+run and audit pass on both the hybrid and the all-LLE build, and their
+checkpoints differ only in classified host bookkeeping. Without vblank-edge
+delivery the same build ends in Normal mode.

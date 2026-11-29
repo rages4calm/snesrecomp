@@ -925,12 +925,19 @@ uint16 RtlGetPadState(int slot) { return joypad_get_pad(slot); }
 
 /* See common_rtl.h. The row passes the same pad policy as RtlRunFrame's
  * word, so an admitted TAS session keeps its exact recorded states. */
-static bool s_field_edge_staged;
-void RtlStageFieldEdgeInputs(uint32 next_inputs) {
-  s_field_edge_staged = true;
-  joypad_stage_field_edge_pads(rtl_filter_dpad((uint16)(next_inputs & 0xfff)),
-                               rtl_filter_dpad((uint16)((next_inputs >> 12) & 0xfff)));
+static RtlFieldEdgeInputSource s_field_edge_source;
+static uint32 s_last_frame_field_edges;
+static uint32_t rtl_field_edge_row(void *ctx, uint32_t field) {
+  (void)ctx;
+  const uint32 word = s_field_edge_source(field);
+  return rtl_filter_dpad((uint16)(word & 0xfff)) |
+         ((uint32)rtl_filter_dpad((uint16)((word >> 12) & 0xfff)) << 12);
 }
+void RtlSetFieldEdgeInputSource(RtlFieldEdgeInputSource source) {
+  s_field_edge_source = source;
+  joypad_set_field_edge_source(source ? rtl_field_edge_row : NULL, NULL);
+}
+uint32 RtlLastFrameFieldEdges(void) { return s_last_frame_field_edges; }
 void RtlSetPadConnected(int slot, int connected) {
   joypad_set_connected(slot, connected);
 }
@@ -1013,24 +1020,27 @@ bool RtlRunFrame(uint32 inputs) {
   // here when a frame exceeds 5s, so an infinite loop in recompiled code
   // doesn't freeze the runtime indefinitely. Without this setjmp the
   // longjmp would dereference an uninitialized jmp_buf and crash.
+  const uint32_t field_edges_before = joypad_field_edge_count();
   if (setjmp(g_watchdog_jmp) == 0) {
     g_rtl_game_info->run_frame();
   }
-  /* A frame that staged a field-edge row must have crossed exactly one
-   * V225/H0 edge and installed it. The recorder's edge is V240 with
-   * overscan, which this hook does not model, so refuse that too. */
-  {
-    const bool edge_ok = joypad_field_edge_end_frame() != 0;
-    if (!edge_ok || (s_field_edge_staged && g_snes && g_snes->ppu &&
-                     PPU_overscan(g_snes->ppu))) {
-      s_field_edge_staged = false;
-      if (snes_tas_active()) {
-        fprintf(stderr, "[tas] field-edge input row was not delivered at exactly one "
-                        "non-overscan vblank edge\n");
-        return false;
-      }
-    }
-    s_field_edge_staged = false;
+  /* Field-edge input: one movie row per field, so the host accounts this
+   * frame as the number of V225/H0 edges it crossed (more than one while an
+   * atomic general DMA spans fields). A frame crossing none cannot carry a
+   * row, and the recorder's edge is V240 with overscan, which this hook does
+   * not model: refuse both in a TAS session. */
+  s_last_frame_field_edges = joypad_field_edge_count() - field_edges_before;
+  if (s_field_edge_source && snes_tas_active() &&
+      (s_last_frame_field_edges == 0 ||
+       (g_snes && g_snes->ppu && PPU_overscan(g_snes->ppu)))) {
+    fprintf(stderr, "[tas] field-edge input: frame crossed %u vblank edges "
+                    "(overscan=%d, beam V%u H%u, dma_clocks=%llu)\n",
+            (unsigned)s_last_frame_field_edges,
+            (g_snes && g_snes->ppu) ? (int)PPU_overscan(g_snes->ppu) : -1,
+            g_snes ? (unsigned)g_snes->vPos : 0u,
+            g_snes ? (unsigned)g_snes->hPos : 0u,
+            (unsigned long long)g_snes_dma_charged);
+    return false;
   }
   if (snes_tas_active() && (g_watchdog_tripped || g_fail)) return false;
 #ifdef SNES_COSIM

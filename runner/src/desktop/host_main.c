@@ -4047,6 +4047,11 @@ static void RunInGameLauncher(bool *running, const char **exit_reason) {
  * fixed one-frame cushion rather than driving the host resampler, whose
  * device-clock phase/occupancy servo intentionally resets on a normal load.
  * Only the host output cursor moves: no SPC/DSP clocks or samples are created. */
+static uint32 HostFieldEdgeRow(uint32 field) {
+  /* Field k ends script frame k, so its edge installs script frame k+1. */
+  return HeadlessCapture_PeekInputWord(field + 1);
+}
+
 static void TasDrainNativeAudio(void) {
   RtlApuLock();
   (void)dsp_trimSamples(g_snes->apu->dsp, 534u);
@@ -4932,6 +4937,11 @@ error_reading:;
     HeadlessCapture_Finish();
     return 3;
   }
+  /* Vblank-edge delivery: the beam installs each field's movie row at that
+   * field's V225/H0 edge (see RtlSetFieldEdgeInputSource); the script's end+1
+   * line supplies the one unsimulated lookahead row. */
+  const bool field_edge_input = (tas_mode && snes_tas_field_edge_input()) || script_field_edge;
+  if (field_edge_input) RtlSetFieldEdgeInputSource(HostFieldEdgeRow);
   const char *trace_path = HostGetenv("STATE_TRACE");
   FILE *state_trace = trace_path ? fopen(trace_path, "w") : NULL;
   /* Keep a final-state correctness check without timing a full-WRAM CRC
@@ -5423,11 +5433,6 @@ error_reading:;
      * actions, debug overrides and input-transform mods cannot add a press. */
     if (tas_mode || script_field_edge)
       inputs = (inputs & ~0xffffffu) | HeadlessCapture_InputWord(frameCtr + 1);
-    /* Vblank-edge delivery: the recorder installs row N+1 at this frame's
-     * V225/H0, a few clocks before the frame returns here. The script's
-     * end+1 line carries that one unsimulated lookahead row. */
-    if ((tas_mode && snes_tas_field_edge_input()) || script_field_edge)
-      RtlStageFieldEdgeInputs(HeadlessCapture_PeekInputWord(frameCtr + 2));
     double profile_start = ProfileStart();
     double guest_start = MonotonicSeconds();
     PushExtraSeats(frameCtr + 1);
@@ -5459,6 +5464,17 @@ error_reading:;
     ApplyScriptForcePokes();
     snes_osd_note_frame();
     ProfileEnd(kProfileGuest, profile_start);
+    /* One movie row per field: a frame an atomic DMA stretched across k
+     * vblank edges completes k frames. Only the last can carry a checkpoint. */
+    if (field_edge_input) {
+      for (uint32 field = 1; field < RtlLastFrameFieldEdges(); ++field) {
+        frameCtr++;
+        if (tas_mode && !snes_tas_skip_frame(frameCtr)) {
+          running = false;
+          exit_reason = "TAS checkpoint inside a multi-field frame";
+        }
+      }
+    }
     frameCtr++;
     g_present_frame = frameCtr;
 #if !defined(__ANDROID__) && !SNESRECOMP_SDL_GLES2_ONLY

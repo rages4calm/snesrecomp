@@ -17,6 +17,8 @@ bool snes_tas_active(void);
 uint16_t snes_tas_pad_policy(uint16_t buttons);
 bool snes_tas_begin(uint32_t requested_frames, SnesTasSave save);
 bool snes_tas_frame(uint32_t completed_frames);
+/* Completes a frame inside a multi-field host frame; refuses checkpoint frames. */
+bool snes_tas_skip_frame(uint32_t frame);
 bool snes_tas_finish(uint32_t completed_frames, bool success);
 bool snes_tas_failed(void);
 enum { SNES_TAS_INPUT_HOST_FRAME = 0, SNES_TAS_INPUT_VBLANK_EDGE = 1 };

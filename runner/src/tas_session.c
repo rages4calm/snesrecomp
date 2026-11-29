@@ -101,6 +101,19 @@ bool snes_tas_frame(uint32_t frame) {
   return true;
 }
 
+/* A frame completed inside a host frame that covered several fields (an
+ * atomic general DMA across vblank edges). Its end state never existed at a
+ * host boundary, so it cannot carry a checkpoint. */
+bool snes_tas_skip_frame(uint32_t frame) {
+  if (!s_tas.active) return !s_tas.failed;
+  if (s_tas.failed || frame != s_tas.completed + 1 || frame > s_tas.requested)
+    return fail("nonconsecutive or excess completed frame");
+  if ((s_tas.interval && frame % s_tas.interval == 0) || frame == s_tas.requested)
+    return fail("requested checkpoint falls inside a multi-field host frame");
+  s_tas.completed = frame;
+  return true;
+}
+
 bool snes_tas_finish(uint32_t completed_frames, bool success) {
   if (!s_tas.active) return !s_tas.failed;
   if (s_tas.finished) return fail("session already finalized");

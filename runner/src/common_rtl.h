@@ -494,12 +494,18 @@ void RtlAudioRewindProducer(uint32_t cursor);
 void RtlSetPadState(int slot, uint16 buttons);
 /* Optional field-edge input delivery, for replaying a recorder that installs
  * movie row N+1 at the start of vblank (bsnes/BizHawk: V225/H0) rather than
- * where this host's frame returns. Call before RtlRunFrame(row N) with the
- * packed word of row N+1; the beam installs it at the frame's vblank edge,
- * before the automatic controller read latches. RtlRunFrame returns false in
- * an active TAS session if that frame did not cross exactly one such edge.
- * Hosts that never call this are unchanged. */
-void RtlStageFieldEdgeInputs(uint32 next_inputs);
+ * where this host's frame returns. Install once before the first frame: at
+ * each vblank edge the beam asks `source` for the packed word of that field
+ * (field 1 = the first edge after installation) and installs it before the
+ * automatic controller read latches, so rows stay one per field even when an
+ * atomic general DMA makes one host frame span several fields.
+ * RtlLastFrameFieldEdges reports how many fields the last RtlRunFrame
+ * covered; in an active TAS session RtlRunFrame fails if it covered none or
+ * overscan is on. NULL removes the source. Hosts that never call this are
+ * unchanged. */
+typedef uint32 (*RtlFieldEdgeInputSource)(uint32 field);
+void RtlSetFieldEdgeInputSource(RtlFieldEdgeInputSource source);
+uint32 RtlLastFrameFieldEdges(void);
 uint16 RtlGetPadState(int slot);
 void RtlSetPadConnected(int slot, int connected);
 int  RtlGetPadConnected(int slot);

@@ -33,50 +33,35 @@ void joypad_set_auto_read_latched(int enabled)
 }
 
 /* Field-edge delivery: see joypad.h. Deliberately outside g_jp so the
- * savestate chunk and rollback digest are unchanged; it is empty at every
- * frame boundary by contract. */
-static struct {
-    int armed;          /* a row was staged for this frame */
-    int pending;        /* staged row not yet installed */
-    unsigned edges;     /* vblank edges crossed while armed */
-    uint16_t pad[2];
-} s_edge;
+ * savestate chunk and rollback digest are unchanged: the field count is local
+ * to the process that installed the source, like a TAS session's frames. */
+static JoypadFieldEdgeSource s_edge_source;
+static void *s_edge_ctx;
+static uint32_t s_edge_count;
 
-void joypad_stage_field_edge_pads(uint16_t pad1, uint16_t pad2)
+void joypad_set_field_edge_source(JoypadFieldEdgeSource source, void *ctx)
 {
-    s_edge.armed = 1;
-    s_edge.pending = 1;
-    s_edge.edges = 0;
-    s_edge.pad[0] = (uint16_t)(pad1 & 0x0fffu);
-    s_edge.pad[1] = (uint16_t)(pad2 & 0x0fffu);
+    s_edge_source = source;
+    s_edge_ctx = ctx;
+    s_edge_count = 0;
+}
+
+uint32_t joypad_field_edge_count(void)
+{
+    return s_edge_count;
 }
 
 void joypad_apply_field_edge(Snes *snes)
 {
-    if (!s_edge.armed)
+    if (!s_edge_source || !snes)
         return;
-    s_edge.edges++;
-    if (!s_edge.pending || !snes)
-        return;
-    s_edge.pending = 0;
+    const uint32_t word = s_edge_source(s_edge_ctx, ++s_edge_count);
     /* Same two doors RtlRunFrame writes: the packed fields stay authoritative
      * for the no-tap latch, and the seat table mirrors them. */
-    snes->input1_currentState = s_edge.pad[0];
-    snes->input2_currentState = s_edge.pad[1];
-    g_jp.pad[0] = s_edge.pad[0];
-    g_jp.pad[1] = s_edge.pad[1];
-}
-
-int joypad_field_edge_end_frame(void)
-{
-    int ok = !s_edge.armed || (!s_edge.pending && s_edge.edges == 1);
-    memset(&s_edge, 0, sizeof s_edge);
-    return ok;
-}
-
-void joypad_field_edge_discard(void)
-{
-    memset(&s_edge, 0, sizeof s_edge);
+    snes->input1_currentState = (uint16_t)(word & 0x0fffu);
+    snes->input2_currentState = (uint16_t)((word >> 12) & 0x0fffu);
+    g_jp.pad[0] = snes->input1_currentState;
+    g_jp.pad[1] = snes->input2_currentState;
 }
 
 void joypad_reset_state(void)

@@ -82,50 +82,51 @@ def test_existing_controller_contracts_remain_unchanged(tmp_path, name):
     compile_and_run(tmp_path, (ROOT / "tests/joypad" / name).read_text(encoding="utf-8"))
 
 
-def test_field_edge_row_installs_at_edge_and_requires_exactly_one(tmp_path):
-    # A staged row is invisible until the vblank edge, then becomes the live
-    # pad state the automatic read latches. Nothing staged is a no-op; a
-    # missing or doubled edge is reported, and the state never carries over.
+def test_field_edge_rows_install_one_per_field(tmp_path):
+    # With a source installed, every vblank edge installs that field's row
+    # before the automatic read latches, one row per field even when a single
+    # host frame crosses several edges. Without a source edges change nothing.
     compile_and_run(tmp_path, r'''
 #include <assert.h>
 #include <string.h>
 #include "snes/snes.h"
 #include "snes/joypad.h"
+static uint32_t asked[8];
+static unsigned calls;
+static uint32_t row(void *ctx, uint32_t field) {
+  assert(ctx == (void *)&calls);
+  asked[calls++] = field;
+  /* field 1: Start (0x08); field 2: runner bit 5 on pad 1, A+X on pad 2. */
+  return field == 1 ? 0x08u : (0x20u | (0x300u << 12));
+}
 int main(void) {
   Snes s;
   memset(&s, 0, sizeof(s));
   joypad_reset_state();
   joypad_set_auto_read_latched(1);
-  /* Unused: edges change nothing and every frame passes. */
-  s.input1_currentState = 0x20;
-  joypad_apply_field_edge(&s);
-  assert(s.input1_currentState == 0x20);
-  assert(joypad_field_edge_end_frame());
-  /* Row N is live (runner bit 5 = serial bit 10), row N+1 (Start=0x08)
-   * staged for the edge. */
-  s.input1_currentState = 0x20; s.input2_currentState = 0;
-  joypad_stage_field_edge_pads(0x08, 0x300);
-  joypad_auto_read(&s);                 /* a latch before the edge: row N */
-  assert(joypad_auto_read_reg_addr(&s, 0x4219) == 0x04);
-  joypad_apply_field_edge(&s);
-  assert(s.input1_currentState == 0x08 && s.input2_currentState == 0x300);
-  joypad_auto_read(&s);                 /* the vblank latch: row N+1 */
-  assert(joypad_auto_read_reg_addr(&s, 0x4219) == 0x10);
-  assert(joypad_auto_read_reg_addr(&s, 0x421a) == 0xc0);
-  assert(joypad_field_edge_end_frame());
-  /* Staged but no edge crossed: refused. */
-  joypad_stage_field_edge_pads(0, 0);
-  assert(!joypad_field_edge_end_frame());
-  /* Two edges in one staged frame: refused, second edge changes nothing. */
-  joypad_stage_field_edge_pads(0x80, 0);
-  joypad_apply_field_edge(&s);
+  /* No source: an edge is a no-op. */
   s.input1_currentState = 0x40;
   joypad_apply_field_edge(&s);
-  assert(s.input1_currentState == 0x40);
-  assert(!joypad_field_edge_end_frame());
-  /* Bookkeeping was cleared: an unstaged frame passes again. */
+  assert(s.input1_currentState == 0x40 && joypad_field_edge_count() == 0);
+  joypad_set_field_edge_source(row, &calls);
+  assert(joypad_field_edge_count() == 0);
+  joypad_auto_read(&s);                       /* before the edge: old row */
+  assert(joypad_auto_read_reg_addr(&s, 0x4219) == joypad_auto_read_reg(0x40, 0x4219));
+  assert(joypad_auto_read_reg_addr(&s, 0x4219) != 0);
+  joypad_apply_field_edge(&s);                /* field 1 */
+  joypad_auto_read(&s);
+  assert(joypad_auto_read_reg_addr(&s, 0x4219) == 0x10);
+  joypad_apply_field_edge(&s);                /* field 2 in the same frame */
+  joypad_auto_read(&s);
+  assert(joypad_auto_read_reg_addr(&s, 0x4219) == 0x04);
+  assert(joypad_auto_read_reg_addr(&s, 0x421a) == 0xc0);
+  assert(calls == 2 && asked[0] == 1 && asked[1] == 2);
+  assert(joypad_field_edge_count() == 2);
+  /* Removing the source stops delivery and restarts the local count. */
+  joypad_set_field_edge_source(NULL, NULL);
+  s.input1_currentState = 0;
   joypad_apply_field_edge(&s);
-  assert(joypad_field_edge_end_frame());
+  assert(s.input1_currentState == 0 && calls == 2 && joypad_field_edge_count() == 0);
   return 0;
 }
 ''')
