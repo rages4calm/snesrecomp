@@ -1,0 +1,155 @@
+# Optional TAS replay and checkpoint discovery
+
+TAS discovery is an **additional, opt-in developer method**. Existing static
+analysis, disassembly authority, manual routes, coverage capture, regeneration
+and validation continue to work unchanged. No movie runs, capture starts or
+generation policy changes unless explicitly requested.
+
+A button recording supplies a repeatable route into useful game states. The
+controller saves same-build checkpoints, verifies their continuations, then
+tries alternate controller inputs from those cuts. This can expose missing
+native entry variants, expensive fallback work and reproducible execution errors.
+It does not automatically repair or qualify a native gap.
+
+The approach draws on r043v's [deepeel exploration](https://github.com/r043v/deepeel/blob/31528c68dacd4fb5e4fd429a10156f56b2dc8e3b/src/explore/tas.c),
+[m0boy SNES sweeps](https://github.com/r043v/m0boy/blob/44c5f89012b963b570e81d149caa7e3397979605/tools/snes_sweep.py)
+and the owner's PC Engine checkpoint workflow. This new SNES implementation
+uses the runner's existing inputs, snapshots and coverage contracts. No code
+from the r043v projects is copied or linked.
+
+## Import inputs
+
+Use the original movie file and your own matching ROM. Videos can guide route
+selection and comparisons but do not supply exact controller inputs. The tools
+do not download ROMs.
+
+```sh
+python tools/tas_inputs.py import-bk2 movie.bk2 --rom .local/game.sfc --output .local/recording.json
+python tools/tas_inputs.py import-lsmv movie.lsmv --rom .local/game.sfc --output .local/other-recording.json
+python tools/tas_inputs.py validate .local/recording.json --rom .local/game.sfc
+```
+
+The adapters support NTSC SNES frame-based timelines with one or two standard
+digital pads. Foreign states, saved-RAM starts, reset/power actions, LSMV
+subframes and unsupported peripherals/layouts refuse explicitly. Imports bind
+the exact ROM bytes without trimming copier headers or guessing variants.
+Original movie bytes, headers, LogKey and sync settings are retained and checked
+again on load. Settings are metadata, not installed configuration.
+
+Canonical `snes-input-recording-1` files contain runs with `frames` and controller
+`masks`. Ascending runner bits are B, Y, Select, Start, Up, Down, Left, Right,
+A, X, L, R. Recording offsets start at zero; exported host script frames start
+at one. Lag input rows remain frames rather than being filtered out.
+
+**Import is not TAS synchronization.** Core timing, lag, initialization and
+input latch behavior require a separate comparison with the original emulator
+before claiming the movie route, timing or ending.
+
+## Build and run
+
+The existing game-neutral internal interpreter needs no generated game project:
+
+```sh
+cmake -S cosim -B build/tas-ref -G Ninja -DSNES_COSIM_REF_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/tas-ref --target smw_cosim_ref
+python tools/tas_replay.py run .local/recording.json .local/tas-run --rom .local/game.sfc --host build/tas-ref/smw_cosim_ref --checkpoint-frames 600 --trials-per-cohort 4 --chunk-frames 300 --min-frames 600 --stagnation-frames 600 --max-frames 3600 --max-wall-seconds 300
+```
+
+Use `.exe` on Windows and supply your compiler/dependency prefix to CMake as
+needed. Despite the historical `smw_cosim_ref` name, the target is game-neutral.
+It shares runner devices and uses an instruction-granular reference clock;
+it is **not an independent accuracy oracle** or exact TAS-timing qualification.
+Its existing reference limitations still apply. It reports instruction costs,
+without inventing native boundaries or declaring every interpreted PC a gap in
+a particular generated program.
+
+A freshly rebuilt game using the shared desktop host can instead use
+`--host-kind desktop` to collect actual native/hybrid fallback transfers. The
+controller supplies a separate config/save root, disables autosave and captures
+through dummy/software video. Optional `--host-config` selects an explicitly
+bound config; list relevant external DLLs/data files with repeatable
+`--dependency`. An executable hash alone does not cover its entire package.
+Old release binaries lack these new session hooks.
+
+The whole recording is the default baseline. `--baseline-frames` selects a
+prefix. `--process-timeout` must cover the baseline and individual chunks on
+your host. `--max-trials` bounds new trials in one invocation.
+
+The runtime reuses `--input-script`, `--exit-at-frame` and `--load-state`.
+`SNESRECOMP_TAS_DIR` alone enables new session reports/checkpoints;
+`SNESRECOMP_TAS_CHECKPOINT_EVERY` controls periodic cuts. Initial and final cuts
+are mandatory. Input/report frame numbers are local to each process, including
+after a load. Native snapshots retain the title's `RtlSaveSnapshot` guards;
+unsupported snapshot points refuse. Interpreter states have a separate format.
+States are bound to the exact host/ROM/config/dependencies by the controller;
+they cannot be transferred between native/reference builds or foreign emulators.
+
+By default each baseline cut is restored in a fresh host, and the exact next
+movie segment is replayed. The complete resulting state must match the next
+baseline checkpoint byte for byte. Divergence stops with retained evidence.
+`--skip-checkpoint-verification` explicitly skips and labels this qualification.
+This is internal continuation testing, not foreign-core synchronization.
+
+## Exploration and stopping
+
+Initial, periodic and final cuts each seed three cohorts, with four trials per
+cohort by default:
+
+| Cohort | Ordinary inputs |
+| --- | --- |
+| `random` | Deterministic masks held for bounded intervals |
+| `recorded_segments` | Deterministically selected consecutive movie segments |
+| `random_no_menu` | Random masks with Start and Select removed |
+
+No PC/register/RAM/RNG edits, forced branches or fabricated interrupts are used.
+Random inputs can pause, die or get stuck; removing menu buttons cannot
+guarantee progress. Hash-counter generation preserves inputs across chunk sizes.
+Each chunk starts a fresh process from the previous real checkpoint. This
+isolates failures but incurs startup/snapshot overhead; no speedup is claimed.
+
+Frame and wall caps stop with their actual reason, even when minimums were not
+met. Stagnation requires both minimums, then the specified guest-frame interval
+with no new observation keys, evaluated at completed chunk boundaries.
+`--min-wall-seconds` defaults to zero; accelerated guest time never substitutes
+for wall time. Process wall measurements include startup/shutdown. The hard
+wall cap also includes controller processing. A timed-out chunk stays failed.
+
+Novelty is global across the experiment. Keys retain processor, raw PC, M/X and
+E; transfer keys also retain caller, transfer kind and fallback reason. Existing
+RAM snapshots contribute their historical byte hash. The instruction-cost
+collector does **not** retain historical opcode bytes at every PC, so different
+self-modifying variants can share a novelty key. This is weaker than the PC
+Engine collector's full byte identity, not exhaustive native coverage.
+
+## Evidence and continuation
+
+Experiments retain canonical inputs, launch claims, controller/host/source
+hashes, scripts, captures, final-frame PNGs, states, logs and per-chunk gap audits.
+
+```sh
+python tools/tas_replay.py audit .local/tas-run
+python tools/tas_replay.py resume .local/tas-run --max-trials 12
+```
+
+Resume verifies raw artifacts before continuing completed-trial scheduling.
+Interrupted/failed trials remain preserved and refused. Investigate and create
+a new experiment after fixing their cause; this version does not have the PC
+Engine controller's interrupted-attempt recovery.
+
+`receipts/baseline.gaps.json` and per-chunk `*.gaps.json` use the existing
+[coverage audit](COVERAGE_FEEDBACK.md). Feed useful original captures into the
+normal analysis/regeneration path. Goto landings still need declared boundaries,
+RAM code still needs decoded bytes/guards, and bailed/unsafe modes still require
+investigation. Build and compare exact routes before qualifying native changes.
+
+Keep experiments in ignored `.local/` or another private directory. They can
+contain game code/data/saves and are not distributable test fixtures.
+
+## Visual maps and interchange
+
+The PC Engine visual atlas and interchange format are useful optional follow-up
+designs, not TAS replay dependencies. SNES already has source/build-bound v2
+coverage records and static disassembly authority. A future map should keep
+observed/static/inferred layers separate, leave unknown bytes unknown, and
+model mapper-dependent file coordinates explicitly. A PC or colored byte alone
+does not authorize native emission.

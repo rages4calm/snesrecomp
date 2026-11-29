@@ -339,6 +339,9 @@ ROM into a supported port. Start with one verified stock revision.
 
 Useful technical references:
 
+- [Optional TAS replay and checkpoint discovery](docs/TAS_DISCOVERY.md): use
+  recorded inputs and isolated input trials to collect additional coverage.
+
 - [`docs/FRAME_MODEL_HOSTS.md`](docs/FRAME_MODEL_HOSTS.md) - integration notes
   for hosts that drive their own frame or beam loop.
 

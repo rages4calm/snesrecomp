@@ -1,4 +1,5 @@
 # Compiled output
+/.local/
 build/
 build-cli/
 build-content-packs/

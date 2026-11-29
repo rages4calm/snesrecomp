@@ -23,7 +23,10 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "recompiler"))
 from v2.coverage_profile import load_profiles
-from tier2_ingest import audit
+if __package__:
+    from .tier2_ingest import audit
+else:
+    from tier2_ingest import audit
 
 
 def digest(path):

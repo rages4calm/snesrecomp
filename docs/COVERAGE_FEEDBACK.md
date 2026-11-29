@@ -5,6 +5,11 @@ transfer fell back, and which exact entry variants merit fresh analysis.
 It does not certify that generated code is correct. Promotion requires a
 build and a replay comparison, followed by gameplay validation.
 
+The optional [TAS replay and checkpoint discovery](TAS_DISCOVERY.md) controller
+collects additional captures using recorded inputs and bounded alternate inputs
+from same-build checkpoints. It complements existing methods; movie import and
+exploration do not change promotion policy.
+
 ## Enable capture
 
 The engine-owned mod `snesrecomp.diagnostics.coverage` is hidden and off by
