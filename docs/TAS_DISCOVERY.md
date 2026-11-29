@@ -157,3 +157,22 @@ coverage records and static disassembly authority. A future map should keep
 observed/static/inferred layers separate, leave unknown bytes unknown, and
 model mapper-dependent file coordinates explicitly. A PC or colored byte alone
 does not authorize native emission.
+
+## Current verification scope
+
+ROM-free tests include an original 32 KiB LoROM fixture executed by the actual
+reference CPU and devices. Its six-frame route retires a frame counter six
+times and a held-B branch twice. Exact repeat states match; restoring a periodic
+cut and replaying its suffix reproduces the uninterrupted complete checkpoint
+and final PNG. A separate released-button baseline omits that branch, and
+alternate-input exploration discovers its previously unobserved instruction.
+The full importer/controller/session path, audit and resume are exercised.
+
+```sh
+# After building the target above, set the absolute host path for your shell:
+# SNESRECOMP_TAS_REFERENCE_HOST=/absolute/path/to/smw_cosim_ref
+python -m pytest tests/test_tas_inputs.py tests/test_tas_replay.py tests/test_tas_session.py tests/test_coverage_replay.py
+```
+
+These are authored/internal tests. A real-game movie route, foreign-core sync
+and a rebuilt native title's fallback behavior remain separate qualifications.

@@ -212,6 +212,19 @@ def test_tas_does_not_inherit_other_runtime_or_title_overrides(tmp_path, experim
         assert not {"SNES_MULTITAP", "LUA_PORT", "SMW_SKIP_INTRO", "SNESRECOMP_FORCE_FLOOR"} & case["env"].keys()
 
 
+def test_cli_run_resume_and_audit_options(tmp_path, experiment_inputs, host):
+    rom, host_path, recording = experiment_inputs
+    root = tmp_path / "cli-experiment"
+    assert replay.main(["run", str(recording), str(root), "--rom", str(rom), "--host", str(host_path),
+                        "--checkpoint-frames", "2", "--max-trials", "0",
+                        "--host-arg=--no-render", "--dependency", str(host_path)]) == 0
+    config = replay.read_json(root / "experiment.json")
+    assert config["host_args"] == ["--no-render"]
+    assert len(config["dependencies"]) == 1
+    assert replay.main(["audit", str(root)]) == 0
+    assert replay.main(["resume", str(root), "--max-trials", "0"]) == 0
+
+
 def test_exact_raw_transfer_keys_do_not_collapse_modes_or_processors():
     from v2.coverage_profile import CoverageProfile
     rows = [dict(record_kind="instruction", processor=processor, target_pc24=pc,
@@ -271,3 +284,29 @@ def test_full_bk2_controller_on_actual_65816_reference(tmp_path):
     assert hits[pcs["counter_pc"]] == 6 and hits[pcs["button_pc"]] == 2
     assert (root / "runs/baseline/frames/frame_000006.png").is_file()
     assert replay.run_experiment(root, max_trials=0) == result
+
+
+def test_actual_exploration_discovers_code_absent_from_baseline(tmp_path):
+    from tests.tas_fixture import make_tas_fixture
+    configured = os.environ.get("SNESRECOMP_TAS_REFERENCE_HOST")
+    if not configured:
+        pytest.skip("set SNESRECOMP_TAS_REFERENCE_HOST to the freshly built reference")
+    rom = tmp_path / "authored.sfc"
+    pcs = make_tas_fixture(rom)
+    recording = tmp_path / "released.json"
+    write_recording(make_recording(rom, [{"frames": 2, "masks": [0]}]), recording)
+    root = tmp_path / "novelty-experiment"
+    replay.initialize(root, recording, rom, Path(configured), checkpoint_frames=2,
+                      trials_per_cohort=1, chunk_frames=2, min_frames=2,
+                      stagnation_frames=2, max_frames=4, hold_frames=1)
+    result = replay.run_experiment(root)
+    baseline = replay.read_json(root / "runs/baseline/coverage.json")
+    assert pcs["button_pc"] not in {int(row["target_pc24"], 0) for row in baseline["costs"]}
+    discovered = []
+    for path in (root / "runs").glob("trial-*/coverage.json"):
+        for row in replay.read_json(path)["costs"]:
+            if int(row["target_pc24"], 0) == pcs["button_pc"]:
+                discovered.append(row["interpreted_instructions"])
+    assert sum(discovered) > 0
+    assert result["observation_keys"] > result["baseline_keys"]
+    assert replay.audit_experiment(root)["ok"]

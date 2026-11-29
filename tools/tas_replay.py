@@ -605,8 +605,8 @@ def main(argv=None):
     run.add_argument("--rom", required=True, type=Path)
     run.add_argument("--host", required=True, type=Path)
     run.add_argument("--host-kind", choices=("reference", "desktop"), default="reference")
-    run.add_argument("--host-arg", action="append", default=[])
-    run.add_argument("--dependency", action="append", default=[], type=Path)
+    run.add_argument("--host-arg", dest="host_args", action="append", default=[])
+    run.add_argument("--dependency", dest="dependencies", action="append", default=[], type=Path)
     run.add_argument("--host-config", type=Path)
     run.add_argument("--baseline-frames", type=int)
     for name, default in (("checkpoint-frames", 600), ("trials-per-cohort", 4),
