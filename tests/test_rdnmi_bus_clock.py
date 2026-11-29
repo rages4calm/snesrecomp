@@ -78,6 +78,8 @@ static unsigned s_interp_bus_cycles;
 static int s_interp_bus_timing_active;
 static uint16_t s_access_adr;
 static uint32_t s_access_lead_lo,s_access_lead_hi;
+static void blk_add(unsigned c) {(void)c;}
+static void cyc_add(unsigned c) {(void)c;}
 '''
     for owning_source, signature in [
         (cpu, "uint32_t cpu_region_speed("),
@@ -93,8 +95,8 @@ static uint32_t s_access_lead_lo,s_access_lead_hi;
     source += r'''
 static void lda_bus(int word) {
   s_interp_bus_master=0;s_interp_bus_cycles=0;s_interp_bus_timing_active=1;
-  bridge_timing_bus(0x009f0c);bridge_timing_bus(0x009f0d);bridge_timing_bus(0x009f0e);
-  bridge_timing_bus(0x004210);if(word)bridge_timing_bus(0x004211);
+  bridge_timing_bus(0x009f0c,0);bridge_timing_bus(0x009f0d,0);bridge_timing_bus(0x009f0e,0);
+  bridge_timing_bus(0x004210,0);if(word)bridge_timing_bus(0x004211,0);
   bridge_note_access(0x004210,word);
 }
 static void reset_probe(void) {observed_count=0;g_cpu.master_cycles=1000;beam=1000;}

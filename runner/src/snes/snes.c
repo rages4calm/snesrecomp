@@ -206,6 +206,101 @@ static bool s_rdnmi_edge_timing;
 void snes_set_rdnmi_edge_timing(bool enabled) {
   s_rdnmi_edge_timing = enabled;
 }
+/* What the interpreter knows about the CPU's own cycles (interp_bridge.c
+ * installs it). Without it every exact rule below falls back. */
+static const SnesCpuCycleSource *s_cpu_cycles;
+void snes_set_cpu_cycle_source(const SnesCpuCycleSource *source) {
+  s_cpu_cycles = source;
+}
+static int snes_cycle_edge_after(uint64_t t, uint64_t *edge, unsigned *speed) {
+  return s_cpu_cycles && s_cpu_cycles->cycle_edge_after
+      ? s_cpu_cycles->cycle_edge_after(t, edge, speed) : -1;
+}
+static bool s_hvbjoy_bsnes087;
+void snes_set_hvbjoy_bsnes087(bool enabled) {
+  s_hvbjoy_bsnes087 = enabled;
+}
+/* General DMA start and end from the interpreted instruction that wrote
+ * $420B (see the $420B case). Off: the fixed SNESRECOMP_DMA_LEAD and
+ * SNESRECOMP_DMA_END_SPEED. */
+static bool s_dma_fetch_exact;
+void snes_set_dma_fetch_exact(bool enabled) {
+  s_dma_fetch_exact = enabled;
+}
+/* HDMA overhead on the CPU cycle grid (bsnes 0.87 dma_edge): a run due at
+ * `due` starts at the edge of the cycle after the one that notices it,
+ * waits 8 - (edge & 7), spends 8 + `body`, then pads to that cycle's speed.
+ * Off, or when the interrupted cycles are unknown: the flat 18. */
+static bool s_hdma_cycle_exact;
+void snes_set_hdma_cycle_exact(bool enabled) {
+  s_hdma_cycle_exact = enabled;
+}
+/* An HDMA run whose interrupted CPU cycle is not known yet (a register
+ * access synced the beam mid-instruction, or a frame-boundary walk ran the
+ * line-0 init ahead of the CPU): its transfers happen then, but its time is
+ * charged after the interpreted instruction that reaches it
+ * (snes_hdma_settle), so the cycles that decide it are not displaced. */
+static bool s_hdma_pending;
+static uint64_t s_hdma_pending_due;
+static uint32_t s_hdma_pending_body;
+static uint32_t snes_hdma_charge(uint32_t body, uint64_t edge, unsigned speed, uint64_t due) {
+  const uint32_t n = (8u - (uint32_t)(edge & 7u)) + 8u + body;
+  const uint32_t charge = n + (speed - n % speed);
+  { static int log = -1;
+    if (log < 0) log = getenv("SNESRECOMP_HDMA_LOG") != NULL;
+    if (log) fprintf(stderr, "[hdma] due=%llu edge=%llu speed=%u body=%u charge=%u\n",
+                     (unsigned long long)due, (unsigned long long)edge, speed, body, charge); }
+  return charge;
+}
+static uint32_t snes_hdma_work(uint32_t work, uint64_t due) {
+  if (!s_hdma_cycle_exact || work < 18u) return work;
+  uint64_t edge; unsigned speed;
+  if (snes_cycle_edge_after(due, &edge, &speed) > 0 && speed)
+    return snes_hdma_charge(work - 18u, edge, speed, due);
+  if (s_hdma_pending) return work;
+  s_hdma_pending = true;
+  s_hdma_pending_due = due;
+  s_hdma_pending_body = work - 18u;
+  return 0;
+}
+uint32_t snes_hdma_stall_before(Snes *snes, uint64_t access) {
+  if (!s_hdma_cycle_exact || !snes || !snes->dma || snes->hdmaBeamOff) return 0;
+  if (!s_cpu_cycles || !s_cpu_cycles->cycle_edge_inflight) return 0;
+  if (snes->vPos >= 225u || snes->hPos >= 1104u) return 0;
+  const uint64_t due = snes->beamMasterLast - snes->hPos + 1104u;
+  if (due > access) return 0;
+  uint64_t edge; unsigned speed;
+  if (s_cpu_cycles->cycle_edge_inflight(due, &edge, &speed) <= 0 || !speed) return 0;
+  const uint32_t work = dma_previewHdmaClocks(snes->dma);
+  if (work < 18u) return 0;
+  return snes_hdma_charge(work - 18u, edge, speed, due);
+}
+uint32_t snes_hdma_settle(void) {
+  if (!s_hdma_pending) return 0;
+  uint64_t edge; unsigned speed;
+  const int r = snes_cycle_edge_after(s_hdma_pending_due, &edge, &speed);
+  if (r == 0) return 0;                     /* the CPU has not reached it yet */
+  s_hdma_pending = false;
+  const uint32_t body = s_hdma_pending_body;
+  if (r < 0 || !speed) return body + 18u;   /* cycles unknown: the flat overhead */
+  return snes_hdma_charge(body, edge, speed, s_hdma_pending_due);
+}
+/* The boundary of bsnes 0.87's first automatic-joypad tick of the field that
+ * starts V=225 at master clock `v225`. bsnes adds 256 to its tick phase only
+ * at the end of each CPU add_clocks block and tests vcounter() >= 225 there,
+ * so a boundary a few clocks before V=225 still counts when the CPU block
+ * containing it ends at or after V=225. The interpreter's ordered bus blocks
+ * answer that; without them (compiled code, DMA, parked time) the boundary is
+ * treated as on line 224, which matches bsnes on ~99.5% of fields. */
+uint64_t snes_autojoy_first_tick_bsnes087(uint64_t v225) {
+  const uint64_t last = v225 & ~(uint64_t)255u;
+  if (last == v225) return v225;
+  if (v225 - last <= 12u) {
+    if (s_cpu_cycles && s_cpu_cycles->block_end_in &&
+        s_cpu_cycles->block_end_in(last, v225) == 0) return last;
+  }
+  return last + 256u;
+}
 /* Power-on RAM contents. BizHawk's bsnes (target-libsnes, "Randomized
  * initial state") seeds its LFSR with 0 and fills WRAM, then in
  * SMP::reset APU RAM (with $F4-$F7 cleared) from one continuous stream; the
@@ -737,6 +832,7 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
       snes->hPos = (uint16_t)h;
       snes->vPos = (uint16_t)v;
       uint32_t work = dma_doHdmaWithClocks(snes->dma);
+      work = snes_hdma_work(work, snes->beamMasterLast + consumed);
       if (hdma_clocks) *hdma_clocks += work;
     }
     if (h >= len) {
@@ -755,6 +851,9 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
           snes->hPos = (uint16_t)h;
           snes->vPos = (uint16_t)v;
           uint32_t work = dma_initHdmaWithClocks(snes->dma);
+          /* bsnes 0.87 (CPU v2) notices the init at H = 12 + (line & 7). */
+          const uint64_t line0 = snes->beamMasterLast + consumed;
+          work = snes_hdma_work(work, line0 + 12u + (line0 & 7u));
           if (hdma_clocks) *hdma_clocks += work;
         }
         /* End of field. Armed the whole way round and nothing latched means
@@ -1031,9 +1130,19 @@ static uint8_t snes_readReg_impl(Snes* snes, uint16_t adr) {
         if (vj_exact) {
           bool busy = false;
           if (snes->autoJoyRead && v >= 225 && v <= 230) {
-            const uint64_t from = at - (uint64_t)h - (uint64_t)(v - 225) * 1364u + 3u;
-            const uint64_t start = from + (128u - from % 256u + 256u) % 256u;
-            busy = at >= start && at < start + 4352u;
+            if (s_hvbjoy_bsnes087) {
+              /* BSNES 0.87 (BizHawk 2.6.1) cpu/timing: automatic read ticks
+               * every 256 master clocks of a phase counted from reset; the
+               * first tick of the field sets busy, the seventeenth (4096
+               * clocks later) clears it. */
+              const uint64_t from = at - (uint64_t)h - (uint64_t)(v - 225) * 1364u;
+              const uint64_t start = snes_autojoy_first_tick_bsnes087(from);
+              busy = at >= start && at < start + 4096u;
+            } else {
+              const uint64_t from = at - (uint64_t)h - (uint64_t)(v - 225) * 1364u + 3u;
+              const uint64_t start = from + (128u - from % 256u + 256u) % 256u;
+              busy = at >= start && at < start + 4352u;
+            }
           }
           val = (uint8_t)((val & ~1u) | busy | (v >= 225) << 7);
           return val;
@@ -1283,9 +1392,20 @@ void snes_writeReg(Snes* snes, uint16_t adr, uint8_t val) {
           }
           /* The cycles it waits are the next instruction's own, charged as it
            * runs; only the alignment from the later start differs. */
+          unsigned end_speed = dma_end_speed > 0 ? (unsigned)dma_end_speed : 0;
+          { uint32_t write_end; unsigned fetch_speed, second_speed;
+            if (s_dma_fetch_exact && s_cpu_cycles && s_cpu_cycles->dma_start_info &&
+                s_cpu_cycles->dma_start_info(&write_end, &fetch_speed, &second_speed)) {
+              /* Original BSNES087 dma_edge: the $420B write only marks the
+               * DMA pending; the next cycle edge (the next opcode fetch)
+               * activates it, and it runs at the edge after that, padded to
+               * that second cycle's own speed (status.clock_count). */
+              start = now + write_end + fetch_speed;
+              end_speed = second_speed;
+            } }
           dma_startup = (8 - (start & 7)) + 8;
           uint64_t t = dma_startup + body;
-          if (dma_end_speed > 0) dma_tail = (uint64_t)dma_end_speed - t % (uint64_t)dma_end_speed;
+          if (end_speed > 0) dma_tail = (uint64_t)end_speed - t % (uint64_t)end_speed;
           dma_master = t + dma_tail;
         }
         { static int dma_log = -1;

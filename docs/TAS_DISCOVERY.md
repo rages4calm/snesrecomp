@@ -126,6 +126,37 @@ unchanged. `tas-session.json` records `input_boundary`. This fixes which row is
 latched; it does not model intermediate serial bits while the automatic read
 is busy.
 
+### BizHawk BSNES (bsnes 0.87) recorder profile
+
+A movie recorded on BizHawk's BSNES core replays only when the port also
+reproduces that core's cycle edges. Each switch is opt-in, game-agnostic, and
+set from the title's initialization hook before any state loads:
+
+| Switch | bsnes 0.87 behavior it reproduces |
+|---|---|
+| `RtlApuUseTimingProfile(RTL_APU_TIMING_BSNES_087)`, `RtlApuUseMasterClock(true, 0)` | CPU=21,477,272 / SMP=24,607,104 clock ratio, mid-cycle SMP reads, end-of-cycle SMP writes. An SPC opcode waits only for its port reads; its port writes past the CPU's sync point are staged until the CPU reaches their cycle (a `MOVW` to `$F4/$F5` shows the first byte one cycle early). |
+| `snes_set_rdnmi_edge_timing(true)` | RDNMI rise and expiry at H=2 of V225 and V0. |
+| `snes_set_power_ram_bsnes087(true)` | "Randomized initial state" WRAM and APU RAM (LFSR seed 0). |
+| `snes_set_hvbjoy_bsnes087(true)` | `$4212` bit 0 on the 256-clock automatic-read phase from reset, busy for 4096 clocks; the first tick of a field is decided at the end of the CPU bus block crossing V225. |
+| `snes_set_dma_fetch_exact(true)` | A general DMA runs at the edge after the next opcode fetch and pads to that second cycle's speed (8 in slow banks, 6 after a one-byte opcode). |
+| `snes_set_hdma_cycle_exact(true)` | HDMA init/run cost: 8-clock start alignment, 8 + transfers, then padding to the interrupted cycle's speed, at the cycle after the one that notices it (run at H=1104, init at line 0 H=12+(line&7)); a port read after that point inside the same instruction waits for it. |
+
+The cycle-edge rules use the interpreter's ordered bus cycles (it reports each
+read, write and internal cycle in hardware order). Compiled code and parked
+time fall back to the default timing.
+
+These traces locate a desync against a reference core. Each is inert unless
+set: `SNESRECOMP_NMI_PC_TRACE=<file>` (frame, interrupted PC and master clock
+at every NMI), `SNESRECOMP_INSN_TRACE=<file>` with `_FRAMES=a-b` (every
+interpreted instruction's PC and clock), `SNESRECOMP_BLOCK_TRACE=<file>` with
+`_FRAMES=a-b` (bus-block order), `SNESRECOMP_PORT_LOG=1` and
+`SNESRECOMP_SMPIO_LOG=1` with `SNESRECOMP_PORT_LOG_FRAMES=a-b` (CPU and SPC
+port traffic, SPC timer registers), `SNESRECOMP_DMA_LOG=1`,
+`SNESRECOMP_HDMA_LOG=1`, `SNESRECOMP_JOYPAD_READ_TRACE=<file>` and
+`SNESRECOMP_FRAME_STATE_TRACE=<file>`. Compare NMI traces first: the first
+frame whose NMI lands on a different PC or clock bounds the search, and an
+instruction trace of that frame names the first cycle that differs.
+
 The whole recording is the default baseline. `--baseline-frames` selects a
 prefix. `--process-timeout` must cover the baseline and individual chunks on
 your host. `--max-trials` bounds new trials in one invocation.
@@ -260,3 +291,8 @@ with the submission encode at zero offset (0.27 one frame off). The controller
 run and audit pass on both the hybrid and the all-LLE build, and their
 checkpoints differ only in classified host bookkeeping. Without vblank-edge
 delivery the same build ends in Normal mode.
+
+The published 26-minute Plok! movie (TASVideos 4365M, BizHawk 2.5.2 BSNES core,
+94,999 NMIs) replays to the end credits on an interpreted port with the full
+recorder profile above. Every NMI lands on the same PC at the same master clock
+as a bsnes 0.87 reference build for the whole run.

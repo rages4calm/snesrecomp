@@ -60,6 +60,7 @@ static uint64_t (*s_cpu_access_clock)(uint64_t,uint32_t);
 static uint32_t interp_bridge_access_lead(uint16_t adr,uint32_t fallback) {(void)adr;return access_lead?access_lead:fallback;}
 static bool snes_refresh_at_beam(void) {return false;}
 static uint64_t snes_next_refresh(void *s,uint64_t now) {(void)s;(void)now;return UINT64_MAX;}
+static uint32_t snes_hdma_stall_before(void *s,uint64_t at) {(void)s;(void)at;return 0;}
 static unsigned apu_portQueueDepth(void *a) {(void)a;return apu.queue;}
 '''
     for src,sig in [(apu,'void apu_set_timing_profile('),(apu,'RtlApuTimingProfile apu_timing_profile('),

@@ -204,6 +204,44 @@ void snes_set_rdnmi_beam_enabled(bool enabled);
 void snes_set_rdnmi_edge_timing(bool enabled);
 /* Opt-in: BizHawk bsnes "randomized initial state" WRAM/APU RAM on cold boot. */
 void snes_set_power_ram_bsnes087(bool enabled);
+/* Opt-in: $4212 bit 0 (automatic read busy) on bsnes 0.87's global 256-clock
+ * tick phase from reset, 4096 clocks long, instead of MesenCE's 4352. Takes
+ * effect with the exact HVBJOY read (master-clock APU timeline). */
+void snes_set_hvbjoy_bsnes087(bool enabled);
+/* The interpreter's view of the CPU's own bus cycles, for device rules that
+ * hinge on a cycle edge. Each member may be NULL; see interp_bridge.c. */
+typedef struct SnesCpuCycleSource {
+  /* 1 if a CPU bus block ended in [lo, hi), 0 if provably none, -1 unknown. */
+  int (*block_end_in)(uint64_t lo, uint64_t hi);
+  /* The start and speed of the cycle a DMA-unit event due at `t` runs at:
+   * 1 found, 0 the CPU has not reached `t`, -1 unknown. */
+  int (*cycle_edge_after)(uint64_t t, uint64_t *edge, unsigned *speed);
+  /* During a write: clocks from the instruction start to the write's end,
+   * and the next instruction's fetch and second-cycle speeds. */
+  int (*dma_start_info)(uint32_t *write_end, unsigned *fetch_speed, unsigned *second_speed);
+  /* As cycle_edge_after, inside the instruction in progress: 1 when that
+   * edge is one of its cycles so far (up to the access being made). */
+  int (*cycle_edge_inflight)(uint64_t t, uint64_t *edge, unsigned *speed);
+} SnesCpuCycleSource;
+void snes_set_cpu_cycle_source(const SnesCpuCycleSource *source);
+/* Opt-in: a general DMA started by an interpreted $420B write starts after
+ * the next opcode fetch and ends padded to the speed of the next
+ * instruction's second cycle (bsnes 0.87 dma_edge), instead of the fixed
+ * FastROM lead and 6-clock end. */
+void snes_set_dma_fetch_exact(bool enabled);
+/* Opt-in: HDMA init/run overhead aligned to the interpreted CPU's cycle grid
+ * (8-clock start alignment, end padded to the interrupted cycle's speed, as
+ * bsnes 0.87) instead of the flat 18 clocks. */
+void snes_set_hdma_cycle_exact(bool enabled);
+/* After an interpreted instruction: the time still owed by an HDMA run whose
+ * interrupted CPU cycle it decided (0 if none, or not reached yet). */
+uint32_t snes_hdma_settle(void);
+/* During an interpreted access at `access`: the HDMA stall bsnes 0.87 puts
+ * before that access within the same instruction (0 if none). */
+uint32_t snes_hdma_stall_before(Snes *snes, uint64_t access);
+/* Master clock of the first automatic-joypad tick boundary of the field whose
+ * V=225 starts at `v225`, under the bsnes 0.87 rule (see snes.c). */
+uint64_t snes_autojoy_first_tick_bsnes087(uint64_t v225);
 bool snes_rdnmi_edge_timing_enabled(void);
 bool snes_next_irq_master(const Snes *snes, uint64_t now, uint64_t *out);
 

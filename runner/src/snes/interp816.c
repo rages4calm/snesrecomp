@@ -59,6 +59,9 @@ static uint16_t interp816_readWord(Interp816* cpu, uint32_t adrl, uint32_t adrh)
 static void interp816_writeWord(Interp816* cpu, uint32_t adrl, uint32_t adrh, uint16_t value, bool reversed);
 static void interp816_doInterrupt(Interp816* cpu, bool irq);
 static void interp816_doOpcode(Interp816* cpu, uint8_t opcode);
+/* One internal (I/O) CPU cycle at its hardware position (bsnes 0.87 op_io
+ * order). Observability only: the cycle tables still decide the charge. */
+#define IDLE(cpu) do { if ((cpu)->idle) (cpu)->idle((cpu)->mem); } while (0)
 
 
 // addressing modes and opcode functions not declared, only used after defintions
@@ -428,6 +431,7 @@ static void interp816_setZN(Interp816* cpu, uint16_t value, bool byte) {
 
 static void interp816_doBranch(Interp816* cpu, uint8_t value, bool check) {
   if(check) {
+    IDLE(cpu);
     cpu->cyclesUsed++; // taken branch: 1 extra cycle
     cpu->pc += (int8_t) value;
   }
@@ -517,28 +521,30 @@ static uint32_t interp816_adrImm(Interp816* cpu, uint32_t* low, bool xFlag) {
 
 static uint32_t interp816_adrDp(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { IDLE(cpu); cpu->cyclesUsed++; } // dpr not 0: 1 extra cycle
   *low = (cpu->dp + adr) & 0xffff;
   return (cpu->dp + adr + 1) & 0xffff;
 }
 
 static uint32_t interp816_adrDpx(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { IDLE(cpu); cpu->cyclesUsed++; } // dpr not 0: 1 extra cycle
+  IDLE(cpu); // indexing cycle
   *low = (cpu->dp + adr + cpu->x) & 0xffff;
   return (cpu->dp + adr + cpu->x + 1) & 0xffff;
 }
 
 static uint32_t interp816_adrDpy(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { IDLE(cpu); cpu->cyclesUsed++; } // dpr not 0: 1 extra cycle
+  IDLE(cpu); // indexing cycle
   *low = (cpu->dp + adr + cpu->y) & 0xffff;
   return (cpu->dp + adr + cpu->y + 1) & 0xffff;
 }
 
 static uint32_t interp816_adrIdp(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { IDLE(cpu); cpu->cyclesUsed++; } // dpr not 0: 1 extra cycle
   uint16_t pointer = interp816_readWord(cpu, (cpu->dp + adr) & 0xffff, (cpu->dp + adr + 1) & 0xffff);
   *low = (cpu->db << 16) + pointer;
   return ((cpu->db << 16) + pointer + 1) & 0xffffff;
@@ -546,7 +552,8 @@ static uint32_t interp816_adrIdp(Interp816* cpu, uint32_t* low) {
 
 static uint32_t interp816_adrIdx(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { IDLE(cpu); cpu->cyclesUsed++; } // dpr not 0: 1 extra cycle
+  IDLE(cpu); // indexing cycle
   uint16_t pointer = interp816_readWord(cpu, (cpu->dp + adr + cpu->x) & 0xffff, (cpu->dp + adr + cpu->x + 1) & 0xffff);
   *low = (cpu->db << 16) + pointer;
   return ((cpu->db << 16) + pointer + 1) & 0xffffff;
@@ -554,19 +561,20 @@ static uint32_t interp816_adrIdx(Interp816* cpu, uint32_t* low) {
 
 static uint32_t interp816_adrIdy(Interp816* cpu, uint32_t* low, bool write) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { IDLE(cpu); cpu->cyclesUsed++; } // dpr not 0: 1 extra cycle
   uint16_t pointer = interp816_readWord(cpu, (cpu->dp + adr) & 0xffff, (cpu->dp + adr + 1) & 0xffff);
   bool crossed = (pointer >> 8) != ((pointer + cpu->y) >> 8);
   // W65C816S cycle-table note 4: read penalty for X=0 OR crossing.
   // Store/RMW base cycles already include the unconditional indexing cycle.
-  if(!write && (!cpu->xf || crossed)) cpu->cyclesUsed++;
+  if(write) IDLE(cpu); // store: unconditional indexing cycle
+  else if(!cpu->xf || crossed) { IDLE(cpu); cpu->cyclesUsed++; }
   *low = ((cpu->db << 16) + pointer + cpu->y) & 0xffffff;
   return ((cpu->db << 16) + pointer + cpu->y + 1) & 0xffffff;
 }
 
 static uint32_t interp816_adrIdl(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { IDLE(cpu); cpu->cyclesUsed++; } // dpr not 0: 1 extra cycle
   uint32_t pointer = interp816_readWord(cpu, (cpu->dp + adr) & 0xffff, (cpu->dp + adr + 1) & 0xffff);
   pointer |= interp816_read(cpu, (cpu->dp + adr + 2) & 0xffff) << 16;
   *low = pointer;
@@ -575,7 +583,7 @@ static uint32_t interp816_adrIdl(Interp816* cpu, uint32_t* low) {
 
 static uint32_t interp816_adrIly(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { IDLE(cpu); cpu->cyclesUsed++; } // dpr not 0: 1 extra cycle
   uint32_t pointer = interp816_readWord(cpu, (cpu->dp + adr) & 0xffff, (cpu->dp + adr + 1) & 0xffff);
   pointer |= interp816_read(cpu, (cpu->dp + adr + 2) & 0xffff) << 16;
   *low = (pointer + cpu->y) & 0xffffff;
@@ -584,13 +592,16 @@ static uint32_t interp816_adrIly(Interp816* cpu, uint32_t* low) {
 
 static uint32_t interp816_adrSr(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
+  IDLE(cpu);
   *low = (cpu->sp + adr) & 0xffff;
   return (cpu->sp + adr + 1) & 0xffff;
 }
 
 static uint32_t interp816_adrIsy(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
+  IDLE(cpu);
   uint16_t pointer = interp816_readWord(cpu, (cpu->sp + adr) & 0xffff, (cpu->sp + adr + 1) & 0xffff);
+  IDLE(cpu);
   *low = ((cpu->db << 16) + pointer + cpu->y) & 0xffffff;
   return ((cpu->db << 16) + pointer + cpu->y + 1) & 0xffffff;
 }
@@ -604,7 +615,8 @@ static uint32_t interp816_adrAbs(Interp816* cpu, uint32_t* low) {
 static uint32_t interp816_adrAbx(Interp816* cpu, uint32_t* low, bool write) {
   uint16_t adr = interp816_readOpcodeWord(cpu);
   bool crossed = (adr >> 8) != ((adr + cpu->x) >> 8);
-  if(!write && (!cpu->xf || crossed)) cpu->cyclesUsed++;
+  if(write) IDLE(cpu); // store/RMW: unconditional indexing cycle
+  else if(!cpu->xf || crossed) { IDLE(cpu); cpu->cyclesUsed++; }
   *low = ((cpu->db << 16) + adr + cpu->x) & 0xffffff;
   return ((cpu->db << 16) + adr + cpu->x + 1) & 0xffffff;
 }
@@ -612,7 +624,8 @@ static uint32_t interp816_adrAbx(Interp816* cpu, uint32_t* low, bool write) {
 static uint32_t interp816_adrAby(Interp816* cpu, uint32_t* low, bool write) {
   uint16_t adr = interp816_readOpcodeWord(cpu);
   bool crossed = (adr >> 8) != ((adr + cpu->y) >> 8);
-  if(!write && (!cpu->xf || crossed)) cpu->cyclesUsed++;
+  if(write) IDLE(cpu); // store/RMW: unconditional indexing cycle
+  else if(!cpu->xf || crossed) { IDLE(cpu); cpu->cyclesUsed++; }
   *low = ((cpu->db << 16) + adr + cpu->y) & 0xffffff;
   return ((cpu->db << 16) + adr + cpu->y + 1) & 0xffffff;
 }
@@ -633,6 +646,7 @@ static uint32_t interp816_adrAlx(Interp816* cpu, uint32_t* low) {
 
 static uint16_t interp816_adrIax(Interp816* cpu) {
   uint16_t adr = interp816_readOpcodeWord(cpu);
+  IDLE(cpu); // jmp (abs,x): internal cycle before the pointer
   return interp816_readWord(cpu, (cpu->k << 16) | ((adr + cpu->x) & 0xffff), (cpu->k << 16) | ((adr + cpu->x + 1) & 0xffff));
 }
 
@@ -885,12 +899,14 @@ static void interp816_ror(Interp816* cpu, uint32_t low, uint32_t high) {
     uint8_t value = interp816_read(cpu, low);
     carry = value & 1;
     result = (value >> 1) | (cpu->c << 7);
+    IDLE(cpu);
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     uint16_t value = interp816_readWord(cpu, low, high);
     carry = value & 1;
     result = (value >> 1) | (cpu->c << 15);
+    IDLE(cpu);
     interp816_writeWord(cpu, low, high, result, true);
   }
   interp816_setZN(cpu, result, cpu->mf);
@@ -902,11 +918,13 @@ static void interp816_rol(Interp816* cpu, uint32_t low, uint32_t high) {
   if(cpu->mf) {
     result = (interp816_read(cpu, low) << 1) | cpu->c;
     cpu->c = result & 0x100;
+    IDLE(cpu);
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     result = (interp816_readWord(cpu, low, high) << 1) | cpu->c;
     cpu->c = result & 0x10000;
+    IDLE(cpu);
     interp816_writeWord(cpu, low, high, result, true);
   }
   interp816_setZN(cpu, result, cpu->mf);
@@ -918,12 +936,14 @@ static void interp816_lsr(Interp816* cpu, uint32_t low, uint32_t high) {
     uint8_t value = interp816_read(cpu, low);
     cpu->c = value & 1;
     result = value >> 1;
+    IDLE(cpu);
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     uint16_t value = interp816_readWord(cpu, low, high);
     cpu->c = value & 1;
     result = value >> 1;
+    IDLE(cpu);
     interp816_writeWord(cpu, low, high, result, true);
   }
   interp816_setZN(cpu, result, cpu->mf);
@@ -934,11 +954,13 @@ static void interp816_asl(Interp816* cpu, uint32_t low, uint32_t high) {
   if(cpu->mf) {
     result = interp816_read(cpu, low) << 1;
     cpu->c = result & 0x100;
+    IDLE(cpu);
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     result = interp816_readWord(cpu, low, high) << 1;
     cpu->c = result & 0x10000;
+    IDLE(cpu);
     interp816_writeWord(cpu, low, high, result, true);
   }
   interp816_setZN(cpu, result, cpu->mf);
@@ -948,10 +970,12 @@ static void interp816_inc(Interp816* cpu, uint32_t low, uint32_t high) {
   int result = 0;
   if(cpu->mf) {
     result = interp816_read(cpu, low) + 1;
+    IDLE(cpu);
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     result = interp816_readWord(cpu, low, high) + 1;
+    IDLE(cpu);
     interp816_writeWord(cpu, low, high, result, true);
   }
   interp816_setZN(cpu, result, cpu->mf);
@@ -961,10 +985,12 @@ static void interp816_dec(Interp816* cpu, uint32_t low, uint32_t high) {
   int result = 0;
   if(cpu->mf) {
     result = interp816_read(cpu, low) - 1;
+    IDLE(cpu);
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     result = interp816_readWord(cpu, low, high) - 1;
+    IDLE(cpu);
     interp816_writeWord(cpu, low, high, result, true);
   }
   interp816_setZN(cpu, result, cpu->mf);
@@ -974,11 +1000,13 @@ static void interp816_tsb(Interp816* cpu, uint32_t low, uint32_t high) {
   if(cpu->mf) {
     uint8_t value = interp816_read(cpu, low);
     cpu->z = ((cpu->a & 0xff) & value) == 0;
+    IDLE(cpu);
     interp816_write(cpu, low, value | (cpu->a & 0xff));
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     uint16_t value = interp816_readWord(cpu, low, high);
     cpu->z = (cpu->a & value) == 0;
+    IDLE(cpu);
     interp816_writeWord(cpu, low, high, value | cpu->a, true);
   }
 }
@@ -987,11 +1015,13 @@ static void interp816_trb(Interp816* cpu, uint32_t low, uint32_t high) {
   if(cpu->mf) {
     uint8_t value = interp816_read(cpu, low);
     cpu->z = ((cpu->a & 0xff) & value) == 0;
+    IDLE(cpu);
     interp816_write(cpu, low, value & ~(cpu->a & 0xff));
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     uint16_t value = interp816_readWord(cpu, low, high);
     cpu->z = (cpu->a & value) == 0;
+    IDLE(cpu);
     interp816_writeWord(cpu, low, high, value & ~cpu->a, true);
   }
 }
@@ -1098,6 +1128,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x08: { // php imp
+      IDLE(cpu); // push: internal cycle before the write
       interp816_pushByte(cpu, interp816_getFlags(cpu));
       break;
     }
@@ -1108,6 +1139,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x0a: { // asla imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->mf) {
         cpu->c = cpu->a & 0x80;
         cpu->a = (cpu->a & 0xff00) | ((cpu->a << 1) & 0xff);
@@ -1119,6 +1151,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x0b: { // phd imp
+      IDLE(cpu); // push: internal cycle before the write
       interp816_pushWord(cpu, cpu->dp);
       break;
     }
@@ -1193,6 +1226,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x18: { // clc imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->c = false;
       break;
     }
@@ -1203,6 +1237,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x1a: { // inca imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->mf) {
         cpu->a = (cpu->a & 0xff00) | ((cpu->a + 1) & 0xff);
       } else {
@@ -1212,6 +1247,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x1b: { // tcs imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->sp = cpu->a;
       break;
     }
@@ -1241,6 +1277,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x20: { // jsr abs
       uint16_t value = interp816_readOpcodeWord(cpu);
+      IDLE(cpu); // jsr: internal cycle before the push
       interp816_pushWord(cpu, cpu->pc - 1);
       cpu->pc = value;
       break;
@@ -1252,9 +1289,12 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x22: { // jsl abl
+      /* Hardware order (bsnes op_jsl_long): operand low, high, push K,
+       * internal cycle, bank operand, push return address. */
       uint16_t value = interp816_readOpcodeWord(cpu);
-      uint8_t newK = interp816_readOpcode(cpu);
       interp816_pushByte(cpu, cpu->k);
+      IDLE(cpu);
+      uint8_t newK = interp816_readOpcode(cpu);
       interp816_pushWord(cpu, cpu->pc - 1);
       cpu->pc = value;
       /* Do not mask PB to 7 bits. JSL $9E:xxxx must keep K=$9E so PHK/PLB
@@ -1293,6 +1333,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x28: { // plp imp
+      IDLE(cpu); IDLE(cpu); // pull: two internal cycles
       interp816_setFlags(cpu, interp816_pullByte(cpu));
       break;
     }
@@ -1303,6 +1344,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x2a: { // rola imp
+      IDLE(cpu); // implied: one internal cycle
       int result = (cpu->a << 1) | cpu->c;
       if(cpu->mf) {
         cpu->c = result & 0x100;
@@ -1315,6 +1357,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x2b: { // pld imp
+      IDLE(cpu); IDLE(cpu); // pull: two internal cycles
       cpu->dp = interp816_pullWord(cpu);
       interp816_setZN(cpu, cpu->dp, false);
       break;
@@ -1390,6 +1433,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x38: { // sec imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->c = true;
       break;
     }
@@ -1400,6 +1444,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x3a: { // deca imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->mf) {
         cpu->a = (cpu->a & 0xff00) | ((cpu->a - 1) & 0xff);
       } else {
@@ -1409,6 +1454,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x3b: { // tsc imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->a = cpu->sp;
       interp816_setZN(cpu, cpu->a, false);
       break;
@@ -1438,6 +1484,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x40: { // rti imp
+      IDLE(cpu); IDLE(cpu); // pull: two internal cycles
       interp816_setFlags(cpu, interp816_pullByte(cpu));
       cpu->cyclesUsed++; // native mode: 1 extra cycle
       cpu->pc = interp816_pullWord(cpu);
@@ -1465,6 +1512,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       uint8_t src = interp816_readOpcode(cpu);
       cpu->db = dest;
       interp816_write(cpu, (dest << 16) | cpu->y, interp816_read(cpu, (src << 16) | cpu->x));
+      IDLE(cpu); IDLE(cpu); // block move: two internal cycles per byte
       cpu->a--;
       cpu->x--;
       cpu->y--;
@@ -1496,6 +1544,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x48: { // pha imp
+      IDLE(cpu); // push: internal cycle before the write
       if(cpu->mf) {
         interp816_pushByte(cpu, (uint8_t)cpu->a);
       } else {
@@ -1511,6 +1560,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x4a: { // lsra imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->c = cpu->a & 1;
       if(cpu->mf) {
         cpu->a = (cpu->a & 0xff00) | ((cpu->a >> 1) & 0x7f);
@@ -1521,6 +1571,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x4b: { // phk imp
+      IDLE(cpu); // push: internal cycle before the write
       interp816_pushByte(cpu, cpu->k);
       break;
     }
@@ -1573,6 +1624,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       uint8_t src = interp816_readOpcode(cpu);
       cpu->db = dest;
       interp816_write(cpu, (dest << 16) | cpu->y, interp816_read(cpu, (src << 16) | cpu->x));
+      IDLE(cpu); IDLE(cpu); // block move: two internal cycles per byte
       cpu->a--;
       cpu->x++;
       cpu->y++;
@@ -1604,6 +1656,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x58: { // cli imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->i = false;
       break;
     }
@@ -1614,6 +1667,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x5a: { // phy imp
+      IDLE(cpu); // push: internal cycle before the write
       if(cpu->xf) {
         interp816_pushByte(cpu, (uint8_t)cpu->y);
       } else {
@@ -1623,6 +1677,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x5b: { // tcd imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->dp = cpu->a;
       interp816_setZN(cpu, cpu->dp, false);
       break;
@@ -1653,7 +1708,9 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x60: { // rts imp
+      IDLE(cpu); IDLE(cpu); // pull: two internal cycles
       cpu->pc = interp816_pullWord(cpu) + 1;
+      IDLE(cpu); // rts: internal cycle after the pull
       break;
     }
     case 0x61: { // adc idx
@@ -1664,6 +1721,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x62: { // per rll
       uint16_t value = interp816_readOpcodeWord(cpu);
+      IDLE(cpu); // per: internal cycle before the push
       interp816_pushWord(cpu, cpu->pc + (int16_t) value);
       break;
     }
@@ -1698,6 +1756,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x68: { // pla imp
+      IDLE(cpu); IDLE(cpu); // pull: two internal cycles
       if(cpu->mf) {
         cpu->a = (cpu->a & 0xff00) | interp816_pullByte(cpu);
       } else {
@@ -1714,6 +1773,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x6a: { // rora imp
+      IDLE(cpu); // implied: one internal cycle
       bool carry = cpu->a & 1;
       if(cpu->mf) {
         cpu->a = (cpu->a & 0xff00) | ((cpu->a >> 1) & 0x7f) | (cpu->c << 7);
@@ -1725,6 +1785,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x6b: { // rtl imp
+      IDLE(cpu); IDLE(cpu); // pull: two internal cycles
       cpu->pc = interp816_pullWord(cpu) + 1;
       cpu->k = interp816_pullByte(cpu);
       break;
@@ -1799,6 +1860,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x78: { // sei imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->i = true;
       break;
     }
@@ -1809,6 +1871,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x7a: { // ply imp
+      IDLE(cpu); IDLE(cpu); // pull: two internal cycles
       if(cpu->xf) {
         cpu->y = interp816_pullByte(cpu);
       } else {
@@ -1819,6 +1882,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x7b: { // tdc imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->a = cpu->dp;
       interp816_setZN(cpu, cpu->a, false);
       break;
@@ -1847,6 +1911,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x80: { // bra rel
       uint8_t offset = interp816_readOpcode(cpu);
+      IDLE(cpu); // taken branch
       cpu->pc += (int8_t) offset;
       break;
     }
@@ -1858,6 +1923,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x82: { // brl rll
       uint16_t offset = interp816_readOpcodeWord(cpu);
+      IDLE(cpu); // brl
       cpu->pc += (int16_t) offset;
       break;
     }
@@ -1892,6 +1958,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x88: { // dey imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->xf) {
         cpu->y = (cpu->y - 1) & 0xff;
       } else {
@@ -1914,6 +1981,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x8a: { // txa imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->mf) {
         cpu->a = (cpu->a & 0xff00) | (cpu->x & 0xff);
       } else {
@@ -1923,6 +1991,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x8b: { // phb imp
+      IDLE(cpu); // push: internal cycle before the write
       interp816_pushByte(cpu, cpu->db);
       break;
     }
@@ -1997,6 +2066,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x98: { // tya imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->mf) {
         cpu->a = (cpu->a & 0xff00) | (cpu->y & 0xff);
       } else {
@@ -2012,10 +2082,12 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x9a: { // txs imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->sp = cpu->x;
       break;
     }
     case 0x9b: { // txy imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->xf) {
         cpu->y = cpu->x & 0xff;
       } else {
@@ -2097,6 +2169,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xa8: { // tay imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->xf) {
         cpu->y = cpu->a & 0xff;
       } else {
@@ -2112,6 +2185,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xaa: { // tax imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->xf) {
         cpu->x = cpu->a & 0xff;
       } else {
@@ -2121,6 +2195,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xab: { // plb imp
+      IDLE(cpu); IDLE(cpu); // pull: two internal cycles
       cpu->db = interp816_pullByte(cpu);
       interp816_setZN(cpu, cpu->db, true);
       break;
@@ -2196,6 +2271,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xb8: { // clv imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->v = false;
       break;
     }
@@ -2206,6 +2282,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xba: { // tsx imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->xf) {
         cpu->x = cpu->sp & 0xff;
       } else {
@@ -2215,6 +2292,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xbb: { // tyx imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->xf) {
         cpu->x = cpu->y & 0xff;
       } else {
@@ -2260,7 +2338,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xc2: { // rep imm(s)
-      interp816_setFlags(cpu, interp816_getFlags(cpu) & ~interp816_readOpcode(cpu));
+      { uint8_t rep = interp816_readOpcode(cpu); IDLE(cpu); interp816_setFlags(cpu, interp816_getFlags(cpu) & ~rep); }
       break;
     }
     case 0xc3: { // cmp sr
@@ -2294,6 +2372,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xc8: { // iny imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->xf) {
         cpu->y = (cpu->y + 1) & 0xff;
       } else {
@@ -2309,6 +2388,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xca: { // dex imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->xf) {
         cpu->x = (cpu->x - 1) & 0xff;
       } else {
@@ -2392,6 +2472,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xd8: { // cld imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->d = false;
       break;
     }
@@ -2402,6 +2483,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xda: { // phx imp
+      IDLE(cpu); // push: internal cycle before the write
       if(cpu->xf) {
         interp816_pushByte(cpu, (uint8_t)cpu->x);
       } else {
@@ -2451,7 +2533,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xe2: { // sep imm(s)
-      interp816_setFlags(cpu, interp816_getFlags(cpu) | interp816_readOpcode(cpu));
+      { uint8_t sep = interp816_readOpcode(cpu); IDLE(cpu); interp816_setFlags(cpu, interp816_getFlags(cpu) | sep); }
       break;
     }
     case 0xe3: { // sbc sr
@@ -2485,6 +2567,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xe8: { // inx imp
+      IDLE(cpu); // implied: one internal cycle
       if(cpu->xf) {
         cpu->x = (cpu->x + 1) & 0xff;
       } else {
@@ -2500,10 +2583,12 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xea: { // nop imp
+      IDLE(cpu); // implied: one internal cycle
       // no operation
       break;
     }
     case 0xeb: { // xba imp
+      IDLE(cpu); IDLE(cpu); // xba: two internal cycles
       uint8_t low = cpu->a & 0xff;
       uint8_t high = cpu->a >> 8;
       cpu->a = (low << 8) | high;
@@ -2583,6 +2668,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xf8: { // sed imp
+      IDLE(cpu); // implied: one internal cycle
       cpu->d = true;
       break;
     }
@@ -2593,6 +2679,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xfa: { // plx imp
+      IDLE(cpu); IDLE(cpu); // pull: two internal cycles
       if(cpu->xf) {
         cpu->x = interp816_pullByte(cpu);
       } else {
@@ -2603,6 +2690,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xfb: { // xce imp
+      IDLE(cpu); // implied: one internal cycle
       bool temp = cpu->c;
       cpu->c = cpu->e;
       cpu->e = temp;
@@ -2610,8 +2698,14 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xfc: { // jsr iax
-      uint16_t value = interp816_adrIax(cpu);
-      interp816_pushWord(cpu, cpu->pc - 1);
+      /* Hardware order (bsnes op_jsr_iaddrx): operand low, push the return
+       * address (the operand's high byte), operand high, internal cycle,
+       * pointer. */
+      uint16_t adr = interp816_readOpcode(cpu);
+      interp816_pushWord(cpu, cpu->pc);
+      adr |= interp816_readOpcode(cpu) << 8;
+      IDLE(cpu);
+      uint16_t value = interp816_readWord(cpu, (cpu->k << 16) | ((adr + cpu->x) & 0xffff), (cpu->k << 16) | ((adr + cpu->x + 1) & 0xffff));
       cpu->pc = value;
       break;
     }

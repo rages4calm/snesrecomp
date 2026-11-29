@@ -10,6 +10,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "common_cpu_infra.h"
@@ -251,6 +252,20 @@ static void take_interrupt(uint32_t vector, uint64_t frame_end, bool nmi) {
 }
 
 static void take_nmi(uint64_t frame_end) {
+  /* SNESRECOMP_NMI_PC_TRACE=<file>: frame and interrupted PC at each NMI,
+   * a per-frame view of what the main program was doing. Inert unless set. */
+  {
+    static FILE *trace;
+    static int state;
+    if (!state) {
+      const char *path = getenv("SNESRECOMP_NMI_PC_TRACE");
+      trace = path && *path ? fopen(path, "w") : NULL;
+      state = trace ? 1 : -1;
+    }
+    if (state > 0)
+      fprintf(trace, "%d,%06X,%llu\n", snes_frame_counter, (unsigned)s_resume_pc,
+              (unsigned long long)g_cpu.master_cycles);
+  }
   g_snes->inNmi = true;
   s_wai_halted = false;
   take_interrupt(nmi_vector(), frame_end, true);

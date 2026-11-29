@@ -50,7 +50,12 @@ struct Apu {
   uint8_t outPorts[4];
   Timer timer[3];
   uint8_t cpuCyclesLeft;
-  uint8_t pad[6];
+  /* BSNES087 profile: SPC port writes of the opcode in progress that land
+   * after the CPU's sync point. Value per port, and the write's distance in
+   * cycles before that opcode's end (one nibble per port, 0 = none). These
+   * six bytes replace the old zero padding, so older states load with none. */
+  uint8_t lateOut[4];
+  uint8_t lateBack[2];
   /* Port event state stays after the main [ram,pad+6) region. Canonical
    * timer/DSP advance debt is serialized separately. Callback lead is host state, so the
    * queue and its mapping are deliberately reset rather than serialized. */
@@ -76,12 +81,16 @@ struct Apu {
   uint8_t timerAhead[3];
   /* The same for the per-clock S-DSP (dsp_clock.c), stepped to a $F3 access's cycle. */
   uint8_t dspAhead;
+  /* Late port writes of the opcode now executing, before its length is known:
+   * their access cycles, and which ports. Host state, empty between opcodes. */
+  uint8_t lateCycle[4];
+  uint8_t lateMask;
 };
 
 /*
  * CPU->APU port-write scheduler state, for rollback snapshots.
  *
- * apu_saveload deliberately stops at `pad` and leaves this out: for an
+ * apu_saveload deliberately stops at `lateBack` and leaves this out: for an
  * ordinary savestate the queue is host lead that is better reset than
  * restored. Rollback cannot accept that. The queue schedules guest-visible
  * port writes against `portClock`, a monotonic APU-cycle count that a

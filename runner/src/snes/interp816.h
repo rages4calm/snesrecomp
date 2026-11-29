@@ -53,6 +53,9 @@ struct Interp816 {
   /* optional word bus (NULL => byte-pair behavior, bit-for-bit as before) */
   Interp816ReadWordHandler  read_word;
   Interp816WriteWordHandler write_word;
+  /* optional internal-cycle notification, called at each internal (I/O)
+   * cycle in hardware order; observability only, it charges nothing */
+  void (*idle)(void *mem);
   /* registers (saved block begins at `a`) */
   uint16_t a;
   uint16_t x;

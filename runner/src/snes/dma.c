@@ -451,6 +451,34 @@ void dma_doHdma(Dma* dma) {
   (void)dma_doHdmaWithClocks(dma);
 }
 
+/* The clocks dma_doHdmaWithClocks would charge for this line, without
+ * transferring anything or advancing a table (table bytes are peeked). */
+uint32_t dma_previewHdmaClocks(Dma* dma) {
+  uint32_t clocks = 0;
+  for (int i = 0; i < 8; i++) {
+    const DmaChannel* ch = &dma->channel[i];
+    if (!ch->hdmaActive) continue;
+    if (dma->hdmaPendingInit & (1u << i)) {
+      const uint8_t rep = snes_read(dma->snes, (ch->aBank << 16) | ch->aAdr);
+      clocks += 8u + (ch->indirect && rep ? 16u : 0u);
+      continue;
+    }
+    if (ch->terminated) continue;
+    clocks += 8;
+    uint16_t table = ch->tableAdr;
+    if (ch->doTransfer) {
+      const int len = transferLength[ch->mode & 7];
+      clocks += 8u * (uint32_t)len;
+      if (!ch->indirect) table = (uint16_t)(table + len);
+    }
+    if ((((uint8_t)(ch->repCount - 1u)) & 0x7f) == 0) {
+      const uint8_t rep = snes_read(dma->snes, (ch->aBank << 16) | table);
+      if (ch->indirect && rep) clocks += 16;
+    }
+  }
+  return clocks ? clocks + 18 : 0;
+}
+
 uint32_t dma_doHdmaWithClocks(Dma* dma) {
   uint32_t clocks = 0;
   for (int i = 0; i < 8; i++) {

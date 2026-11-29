@@ -356,6 +356,8 @@ static uint64_t rtl_apu_access_master_clock(void) {
   /* A refresh point from the instruction's start up to its access stalls
    * the access; the clock pays for it at the next charge. */
   if (snes_refresh_at_beam() && snes_next_refresh(g_snes, start - 1u) <= start + lead) m += 40u;
+  /* So does an HDMA run that falls before the access within the instruction. */
+  m += snes_hdma_stall_before(g_snes, m);
   return m;
 }
 static uint64_t rtl_apu_half_ticks(void) {
@@ -1030,6 +1032,32 @@ bool RtlRunFrame(uint32 inputs) {
    * row, and the recorder's edge is V240 with overscan, which this hook does
    * not model: refuse both in a TAS session. */
   s_last_frame_field_edges = joypad_field_edge_count() - field_edges_before;
+  /* SNESRECOMP_FRAME_STATE_TRACE=<file>: frame, master clock and WRAM FNV-1a
+   * at each frame's end, for diffing a replay against a reference core that
+   * logs the same at its frame boundary. Inert unless set. */
+  {
+    static FILE *trace;
+    static int state;
+    if (!state) {
+      const char *path = getenv("SNESRECOMP_FRAME_STATE_TRACE");
+      trace = path && *path ? fopen(path, "w") : NULL;
+      state = trace ? 1 : -1;
+    }
+    if (state > 0 && g_snes) {
+      uint32_t h = 2166136261u;
+      for (unsigned i = 0; i < 0x20000u; i++) { h ^= g_snes->ram[i]; h *= 16777619u; }
+      /* With the beam just past V=225: this field's V=225 clock and the
+       * bsnes-rule first automatic-joypad tick boundary. */
+      unsigned long long v225 = 0, tick0 = 0;
+      if (g_snes->vPos >= 225 && g_snes->vPos <= 230) {
+        v225 = (unsigned long long)(g_snes->beamMasterLast - g_snes->hPos -
+                                    (uint64_t)(g_snes->vPos - 225) * 1364u);
+        tick0 = (unsigned long long)snes_autojoy_first_tick_bsnes087(v225);
+      }
+      fprintf(trace, "%d,%llu,%08x,%llu,%llu\n", snes_frame_counter,
+              (unsigned long long)g_cpu.master_cycles, h, v225, tick0);
+    }
+  }
   if (s_field_edge_source && snes_tas_active() &&
       (s_last_frame_field_edges == 0 ||
        (g_snes && g_snes->ppu && PPU_overscan(g_snes->ppu)))) {
@@ -2304,7 +2332,8 @@ double apuw_prof_ms = 0.0;
 void rtl_port_log_cpu(uint16 adr, char rw, uint8 v) {
   extern int g_apu_port_log;
   if (g_apu_port_log < 0) g_apu_port_log = getenv("SNESRECOMP_PORT_LOG") != NULL;
-  if (g_apu_port_log && (adr & 0x3f) < 4) {
+  extern int apu_log_frame_ok(void);
+  if (g_apu_port_log && (adr & 0x3f) < 4 && apu_log_frame_ok()) {
     const Apu *a = g_snes->apu;
     uint64_t spc = rtl_apu_master_clock() ? (rw == 'W' ? a->portLastTarget : a->holdTarget)
         : !g_apu_frame_time_valid ? a->portClock

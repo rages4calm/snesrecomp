@@ -143,7 +143,7 @@ static int s_spc_trace_on = -1;
 /* A store's write is its last cycle (the read before it, if any, is the
  * hardware's dummy read), a word store's two writes its last two: the n-th of
  * N writes lands on cycle cycles - N + n. Reads land on their access number. */
-int spc_probePortCycle(Spc* spc) {
+int spc_probePortCycle(Spc* spc, bool reads_only) {
   if (spc->stopped) return -1;
   Spc saved = *spc;
   spc->dry = true;
@@ -159,7 +159,7 @@ int spc_probePortCycle(Spc* spc) {
   int last = spc->dryLastPort;
   int cycles = spc->cyclesUsed;
   if (last >= cycles) last = cycles - 1;
-  for (int i = 0; i < spc->dryPortWrites; i++) {
+  for (int i = 0; !reads_only && i < spc->dryPortWrites; i++) {
     int c = cycles - spc->dryWrites + spc->dryPortWrite[i];
     if (c > last) last = c;
   }

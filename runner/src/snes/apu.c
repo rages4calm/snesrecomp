@@ -76,15 +76,36 @@ static void apu_dspTo(Apu* apu, uint8_t k) {
 }
 /* SNESRECOMP_PORT_LOG=1: every SPC access to $F4 on stderr, "[pl] S<R|W> <val> <spc cycle>". */
 int g_apu_port_log = -1;
+/* SNESRECOMP_PORT_LOG_FRAMES=lo-hi limits the port and timer logs to those
+ * frames (default: all). */
+int apu_log_frame_ok(void) {
+  static long lo = -2, hi = 0;
+  if (lo == -2) {
+    const char *e = getenv("SNESRECOMP_PORT_LOG_FRAMES");
+    lo = -1;
+    if (e) sscanf(e, "%ld-%ld", &lo, &hi);
+  }
+  extern int snes_frame_counter;
+  return lo < 0 || (snes_frame_counter >= lo && snes_frame_counter <= hi);
+}
 /* SNESRECOMP_DSP_LOG=1: every SPC access to $F3, "[pl] SD|SE <val> <spc cycle> <dsp reg>". */
 static int s_dsp_log = -1;
 static int apu_dspLog(void) { if (s_dsp_log < 0) s_dsp_log = getenv("SNESRECOMP_DSP_LOG") != NULL; return s_dsp_log; }
 static void apu_portLog(Apu* apu, char rw, uint8_t v, unsigned port) {
   if (g_apu_port_log < 0) g_apu_port_log = getenv("SNESRECOMP_PORT_LOG") != NULL;
-  if (g_apu_port_log)
+  if (g_apu_port_log && apu_log_frame_ok())
     fprintf(stderr, "[pl] S%c %02X %llu %04X %02X %u %u\n", rw, v,
             (unsigned long long)(apu->portClock + apu->spc->accessCycle),
             apu->spc->opPc, apu->spc->op, apu->spc->accessCycle, port);
+}
+/* SNESRECOMP_SMPIO_LOG=1: SPC timer traffic on stderr, "[smpio] <R|W>,<reg>,<val>,<spc cycle>"
+ * (timer output reads; TEST, CONTROL and target writes). */
+static void apu_smpioLog(Apu* apu, char rw, uint16_t adr, uint8_t v) {
+  static int on = -1;
+  if (on < 0) on = getenv("SNESRECOMP_SMPIO_LOG") != NULL;
+  if (on && apu_log_frame_ok())
+    fprintf(stderr, "[smpio] %c,%02X,%02X,%llu\n", rw, (unsigned)adr, (unsigned)v,
+            (unsigned long long)(apu->portClock + apu->spc->accessCycle));
 }
 static int s_read_bias, s_write_bias;
 static int apu_accessCycles(void) {
@@ -99,12 +120,48 @@ static int apu_accessCycles(void) {
   return s_access_cycles;
 }
 
+/* Original BSNES087 lands an SMP port write at the end of its own cycle
+ * (smp/memory.cpp: add_clocks(24), synchronize_cpu, port_write), so a CPU
+ * read can see the first byte of a MOVW while the second is still to come.
+ * The SPC core runs an opcode whole: under that profile a port write that
+ * falls after the CPU's sync point is kept back until the CPU reaches it. */
+static bool apu_stagesLateWrites(const Apu* apu) {
+  return apu->holdActive && s_timing_profile == RTL_APU_TIMING_BSNES_087;
+}
+/* Publish staged port writes whose cycle is at or before `last`. Such a
+ * write belongs to the opcode in progress, whose end is portClock +
+ * cpuCyclesLeft; once that opcode is done every staged write is due. */
+static void apu_lateCommit(Apu* apu, uint64_t last) {
+  for (unsigned p = 0; p < 4; p++) {
+    const unsigned back = (apu->lateBack[p >> 1] >> ((p & 1) * 4)) & 15u;
+    if (!back) continue;
+    const uint64_t at = apu->portClock + apu->cpuCyclesLeft - back;
+    if (at > last) continue;
+    apu->outPorts[p] = apu->lateOut[p];
+    apu->lateBack[p >> 1] &= (uint8_t)~(15u << ((p & 1) * 4));
+  }
+}
+/* An opcode of `cycles` clocks just ran: record its staged writes' distance
+ * from its end. */
+static void apu_lateArm(Apu* apu, unsigned cycles) {
+  for (unsigned p = 0; p < 4; p++) {
+    if (!(apu->lateMask & (1u << p))) continue;
+    unsigned back = cycles > apu->lateCycle[p] ? cycles - apu->lateCycle[p] : 1u;
+    if (back > 15u) back = 15u;
+    apu->lateBack[p >> 1] = (uint8_t)((apu->lateBack[p >> 1] & ~(15u << ((p & 1) * 4))) |
+                                      (back << ((p & 1) * 4)));
+  }
+  apu->lateMask = 0;
+}
+
 /* Before an opcode starts at portClock: true if it must wait, because one of
  * its port accesses lands after the clock the CPU has reached. */
 static bool apu_holdOpcode(Apu* apu) {
   if (!apu->holdActive) return false;
   if (apu->portClock + 16u <= apu->holdTarget) return false;  /* fits whole */
-  int c = spc_probePortCycle(apu->spc);
+  /* BSNES087: only a port read must wait for the CPU; a later port write is
+   * staged until the CPU reaches its cycle (apu_lateCommit). */
+  int c = spc_probePortCycle(apu->spc, apu_stagesLateWrites(apu));
   if (c < 0) return false;
   int bias = s_read_bias > s_write_bias ? s_read_bias : s_write_bias;
   int64_t at = (int64_t)apu->portClock + c + bias;
@@ -134,6 +191,9 @@ void apu_reset(Apu* apu) {
   apu->cycles = 0;
   memset(apu->inPorts, 0, sizeof(apu->inPorts));
   memset(apu->outPorts, 0, sizeof(apu->outPorts));
+  memset(apu->lateOut, 0, sizeof(apu->lateOut));
+  memset(apu->lateBack, 0, sizeof(apu->lateBack));
+  apu->lateMask = 0;
   /* MesenCE's prescaler toggles every half period and clocks the stage-2
    * counter on the falling edge: a timer ticks on the last cycle of each
    * 128 (16) cycle period from power-on, not on the first. */
@@ -293,6 +353,7 @@ bool apu_runToGuestCycle(Apu* apu, uint64_t guest_cycle,
     apu_runCycles(apu, span);
     max_cycles -= span;
   }
+  apu_lateCommit(apu, target);
   apu->holdActive = false;
   apu->held = false;
   return true;
@@ -333,6 +394,7 @@ bool apu_runThroughCycle(Apu* apu, uint64_t last, uint32_t max_cycles) {
     apu_runCycles(apu, span);
     max_cycles -= span;
   }
+  apu_lateCommit(apu, last);
   apu->holdActive = false;
   apu->held = false;
   return done;
@@ -395,7 +457,7 @@ void apu_port_sched_restore(Apu *apu, const ApuPortSched *in) {
 }
 
 void apu_saveload(Apu *apu, SaveLoadInfo *sli) {
-  sli->func(sli, apu->ram, offsetof(Apu, pad) + 6 - offsetof(Apu, ram));
+  sli->func(sli, apu->ram, offsetof(Apu, lateBack) + sizeof(apu->lateBack) - offsetof(Apu, ram));
   sli->func(sli, apu->timerAhead, sizeof(apu->timerAhead));
   sli->func(sli, &apu->dspAhead, sizeof(apu->dspAhead));
   dsp_saveload(apu->dsp, sli);
@@ -425,7 +487,9 @@ void apu_cycle(Apu* apu) {
     g_spc_pc_histogram[apu->spc->pc]++;
     if (apu->spc->pc > g_spc_pc_max_seen) g_spc_pc_max_seen = apu->spc->pc;
 #endif
+    apu_lateCommit(apu, UINT64_MAX);
     apu->cpuCyclesLeft = spc_runOpcode(apu->spc);
+    if (apu->lateMask) apu_lateArm(apu, apu->cpuCyclesLeft);
   }
   apu->cpuCyclesLeft--;
 
@@ -532,6 +596,7 @@ uint8_t apu_cpuRead(Apu* apu, uint16_t adr) {
       apu_timersTo(apu, apu->spc->accessCycle);
       uint8_t ret = apu->timer[adr - 0xfd].counter;
       apu->timer[adr - 0xfd].counter = 0;
+      apu_smpioLog(apu, 'R', adr, ret);
       return ret;
     }
   }
@@ -577,6 +642,7 @@ void apu_cpuWrite(Apu* apu, uint16_t adr, uint8_t val) {
     g_spc_recent_outport_writes[i].val = val;
   }
 #endif
+  if (adr == 0xf0 || adr == 0xf1 || (adr >= 0xfa && adr <= 0xfc)) apu_smpioLog(apu, 'W', adr, val);
   switch(adr) {
     case 0xf0: {
       break; // test register
@@ -619,6 +685,13 @@ void apu_cpuWrite(Apu* apu, uint16_t adr, uint8_t val) {
     case 0xf7: {
       apu_portLog(apu, 'W', val, adr - 0xf4u);
       audio_trace_on_spc_port_write((uint8_t)(adr - 0xf4), val);
+      if (apu_stagesLateWrites(apu) &&
+          apu->portClock + apu->spc->accessCycle > apu->holdTarget) {
+        apu->lateOut[adr - 0xf4] = val;
+        apu->lateCycle[adr - 0xf4] = apu->spc->accessCycle;
+        apu->lateMask |= (uint8_t)(1u << (adr - 0xf4));
+        break;
+      }
       apu->outPorts[adr - 0xf4] = val;
       break;
     }

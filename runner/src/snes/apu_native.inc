@@ -50,7 +50,17 @@ static void apu_runCycles_native(Apu *apu, uint32_t clocks) {
       if (apu->spc->pc > g_spc_pc_max_seen)
         g_spc_pc_max_seen = apu->spc->pc;
 #endif
+      /* SNESRECOMP_SPC_EXEC_LOG=lo-hi: SPC PC at each instruction start in
+       * that portClock range (same output as the per-cycle path). */
+      { static long long lo = -2, hi = 0;
+        if (lo == -2) { const char *e = getenv("SNESRECOMP_SPC_EXEC_LOG"); lo = -1; if (e) sscanf(e, "%lld-%lld", &lo, &hi); }
+        if (lo >= 0 && (long long)apu->portClock >= lo && (long long)apu->portClock <= hi)
+          fprintf(stderr, "[sx] %04X %llu %02X %02X %02X a=%02X y=%02X\n", apu->spc->pc, (unsigned long long)apu->portClock,
+                  apu->ram[apu->spc->pc], apu->ram[(uint16_t)(apu->spc->pc + 1)], apu->ram[(uint16_t)(apu->spc->pc + 2)],
+                  apu->spc->a, apu->spc->y); }
+      apu_lateCommit(apu, UINT64_MAX);
       apu->cpuCyclesLeft = spc_runOpcode(apu->spc);
+      if (apu->lateMask) apu_lateArm(apu, apu->cpuCyclesLeft);
     }
     uint32_t span = apu->cpuCyclesLeft;
     if (!per_clock) {

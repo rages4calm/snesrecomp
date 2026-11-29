@@ -91,6 +91,7 @@ void dma_doHdma(Dma* dma);
  * Legacy render-owned callers above intentionally discard these clocks. */
 uint32_t dma_initHdmaWithClocks(Dma* dma);
 uint32_t dma_doHdmaWithClocks(Dma* dma);
+uint32_t dma_previewHdmaClocks(Dma* dma);
 void dma_primeHdmaFirstLine(Dma* dma);
 uint64_t dma_hdmaMasterEstimate(Dma* dma);
 /* Per-scanline HDMA. A frame-model host owns these edges: call dma_initHdma()

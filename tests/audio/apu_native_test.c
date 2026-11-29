@@ -33,7 +33,7 @@ static void equal(const void *a, const void *b, size_t n, const char *what) {
 
 static void same(Apu *reference, Apu *native) {
   equal(reference->ram, native->ram,
-      offsetof(Apu, pad) + 6u - offsetof(Apu, ram), "APU RAM/ports/timers");
+      offsetof(Apu, lateBack) + sizeof(((Apu *)0)->lateBack) - offsetof(Apu, ram), "APU RAM/ports/timers");
   equal(&reference->spc->a, &native->spc->a,
       sizeof(Spc) - offsetof(Spc, a), "SPC execution");
   equal(reference->dsp->ram, native->dsp->ram,

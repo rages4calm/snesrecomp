@@ -53,7 +53,7 @@ void spc_reset(Spc* spc);
 int spc_runOpcode(Spc* spc);
 /* Dry-run the next opcode without side effects: the last cycle (from the
  * opcode's first) on which it reads or writes $F4-$F7, or -1 if it does not. */
-int spc_probePortCycle(Spc* spc);
+int spc_probePortCycle(Spc* spc, bool reads_only);
 void spc_saveload(Spc *spc, SaveLoadInfo *sli);
 
 #endif

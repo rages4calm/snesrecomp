@@ -78,7 +78,7 @@ static void crc_sli_init(CrcSli *c)
  * canonical timing-model state. Include the debt in the stream offset so
  * excluding the ring cannot also exclude the final simulation fields.
  */
-#define APU_REGS_BYTES (offsetof(Apu, pad) + 6u - offsetof(Apu, ram) \
+#define APU_REGS_BYTES (offsetof(Apu, lateBack) + sizeof(((Apu *)0)->lateBack) - offsetof(Apu, ram) \
                         + sizeof(((Apu *)0)->timerAhead) \
                         + sizeof(((Apu *)0)->dspAhead))
 #define DSP_REGION_BYTES (sizeof(Dsp) - offsetof(Dsp, ram))
