@@ -202,6 +202,8 @@ void snes_set_rdnmi_beam_enabled(bool enabled);
  * supply the actual bus-read clock, rather than the instruction start.
  * Default false preserves frame/HLE host behavior. Host policy, not state. */
 void snes_set_rdnmi_edge_timing(bool enabled);
+/* Opt-in: BizHawk bsnes "randomized initial state" WRAM/APU RAM on cold boot. */
+void snes_set_power_ram_bsnes087(bool enabled);
 bool snes_rdnmi_edge_timing_enabled(void);
 bool snes_next_irq_master(const Snes *snes, uint64_t now, uint64_t *out);
 

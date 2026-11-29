@@ -206,6 +206,30 @@ static bool s_rdnmi_edge_timing;
 void snes_set_rdnmi_edge_timing(bool enabled) {
   s_rdnmi_edge_timing = enabled;
 }
+/* Power-on RAM contents. BizHawk's bsnes (target-libsnes, "Randomized
+ * initial state") seeds its LFSR with 0 and fills WRAM, then in
+ * SMP::reset APU RAM (with $F4-$F7 cleared) from one continuous stream; the
+ * compatibility PPU and the DSP draw nothing from it in between. Opt-in for
+ * replaying movies recorded that way; the default stays all-zero. */
+static bool s_power_ram_bsnes087;
+void snes_set_power_ram_bsnes087(bool enabled) {
+  s_power_ram_bsnes087 = enabled;
+}
+static void snes_fill_power_ram_bsnes087(Snes *snes) {
+  uint32_t iter = 0;
+  for (uint32_t i = 0; i < 0x20000u; ++i) {
+    iter = (iter >> 1) ^ ((iter & 1u) ? 0u : 0xedb88320u);
+    snes->ram[i] = (uint8_t)iter;
+  }
+  if (!snes->apu)
+    return;
+  for (uint32_t i = 0; i < 0x10000u; ++i) {
+    iter = (iter >> 1) ^ ((iter & 1u) ? 0u : 0xedb88320u);
+    snes->apu->ram[i] = (uint8_t)iter;
+  }
+  snes->apu->ram[0xf4] = snes->apu->ram[0xf5] = 0;
+  snes->apu->ram[0xf6] = snes->apu->ram[0xf7] = 0;
+}
 bool snes_rdnmi_edge_timing_enabled(void) {
   return s_rdnmi_edge_timing;
 }
@@ -380,6 +404,8 @@ void snes_reset(Snes* snes, bool hard) {
   ppu_rasterReset();   /* the previous machine's fields are not this one's */
   if (hard)
     memset(snes->ram, 0, 0x20000);
+  if (hard && s_power_ram_bsnes087)
+    snes_fill_power_ram_bsnes087(snes);
   snes->ramAdr = 0;
   snes->hPos = 0;
   snes->vPos = 0;
@@ -893,7 +919,35 @@ static void snes_charge_dma_slot(Snes *snes, uint32_t clocks) {
   else snes_sync_master_clock(snes, snes->beamMasterLast + clocks);
 }
 
+static uint8_t snes_readReg_impl(Snes* snes, uint16_t adr);
+
+/* SNESRECOMP_JOYPAD_READ_TRACE=<file>: one line per read of a controller or
+ * HVBJOY register -- frame, beam line/dot at the read's own clock, address,
+ * value. A diagnostic for movie replays: shows when a title polls input
+ * relative to the automatic read. Inert unless set. */
 uint8_t snes_readReg(Snes* snes, uint16_t adr) {
+  const uint8_t val = snes_readReg_impl(snes, adr);
+  if (adr == 0x4016 || adr == 0x4017 || adr == 0x4212 || (adr >= 0x4218 && adr <= 0x421f)) {
+    static FILE *trace;
+    static int state;
+    if (!state) {
+      const char *path = getenv("SNESRECOMP_JOYPAD_READ_TRACE");
+      trace = path && *path ? fopen(path, "w") : NULL;
+      state = trace ? 1 : -1;
+    }
+    if (state > 0) {
+      extern uint64_t rtl_cpu_master_now(void);
+      extern uint32_t interp_bridge_access_lead(uint16_t adr, uint32_t fallback);
+      int64_t h = 0;
+      int v = 0;
+      snes_beam_at_clock(snes, rtl_cpu_master_now() + interp_bridge_access_lead(adr, 20), &h, &v, NULL);
+      fprintf(trace, "%d,%d,%lld,%04x,%02x\n", snes_frame_counter, v, (long long)h, adr, val);
+    }
+  }
+  return val;
+}
+
+static uint8_t snes_readReg_impl(Snes* snes, uint16_t adr) {
   switch(adr) {
     case 0x4210: {
       uint8_t val = 0x2; // CPU version (4 bit)

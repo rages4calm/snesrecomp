@@ -26,6 +26,11 @@ typedef struct SnesJoypads {
 
 static SnesJoypads g_jp;
 static int s_auto_read_latched;
+/* Seats explicitly unplugged by the host. Separate from `connected`, which a
+ * module that was never reset reads as zero: an empty standard port reads 0
+ * only when someone actually unplugged it. Reset re-plugs, like `connected`.
+ * Host setup, not guest state. */
+static uint8_t s_unplugged[SNES_MAX_PLAYERS];
 
 void joypad_set_auto_read_latched(int enabled)
 {
@@ -77,6 +82,7 @@ void joypad_reset_state(void)
     g_jp.tap[1] = tap1;
     for (i = 0; i < joypad_player_count(); i++)
         g_jp.connected[i] = 1;
+    memset(s_unplugged, 0, sizeof s_unplugged);
 }
 
 /* ── seat mapping ────────────────────────────────────────────────────── */
@@ -154,6 +160,7 @@ void joypad_set_connected(int slot, int connected)
     if (slot < 0 || slot >= SNES_MAX_PLAYERS)
         return;
     g_jp.connected[slot] = connected ? 1u : 0u;
+    s_unplugged[slot] = connected ? 0u : 1u;
 }
 
 int joypad_get_connected(int slot)
@@ -280,6 +287,11 @@ static uint8_t read_line(Snes *snes, unsigned port, int line, uint8_t idx)
 
     if (seat < 0)
         return 0; /* nothing drives Data2 of a port with no tap */
+    /* An empty standard port drives nothing: every serial bit reads 0, where
+     * a plugged pad reports 1 after its sixteen buttons (bsnes: a port with
+     * no device returns 0). Seats default to connected. */
+    if (!g_jp.tap[port] && s_unplugged[seat])
+        return 0;
 
     if (snes->joypadStrobe) {
         /* While the latch is held the tap identifies itself: 0 on Data1 and
