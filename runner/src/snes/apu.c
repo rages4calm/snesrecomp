@@ -28,6 +28,10 @@
 #error SNESRECOMP_APU_NATIVE must be 0 or 1
 #endif
 
+static RtlApuTimingProfile s_timing_profile;
+void apu_set_timing_profile(RtlApuTimingProfile profile) { s_timing_profile = profile; }
+RtlApuTimingProfile apu_timing_profile(void) { return s_timing_profile; }
+
 static const uint8_t bootRom[0x40] = {
   0xcd, 0xef, 0xbd, 0xe8, 0x00, 0xc6, 0x1d, 0xd0, 0xfc, 0x8f, 0xaa, 0xf4, 0x8f, 0xbb, 0xf5, 0x78,
   0xcc, 0xf4, 0xd0, 0xfb, 0x2f, 0x19, 0xeb, 0xf4, 0xd0, 0xfc, 0x7e, 0xf4, 0xd0, 0x0b, 0xe4, 0xf5,
@@ -144,7 +148,15 @@ void apu_reset(Apu* apu) {
   }
   /* Access-exact timing: the IPL's first $F4 access lands on SPC cycle 2400
    * from power-on (MesenCE), which a 3-cycle reset gives this core. */
-  apu->cpuCyclesLeft = apu_accessCycles() ? 3 : 7;
+  if (s_timing_profile == RTL_APU_TIMING_BSNES_087) {
+    /* Original BSNES087 SMP::reset starts FFC0 at clock zero with P=02,
+     * SP=EF, and no Mesen-specific reset idle prefix. */
+    apu->cpuCyclesLeft = 0;
+    apu->spc->sp = 0xef;
+    apu->spc->z = true;
+  } else {
+    apu->cpuCyclesLeft = apu_accessCycles() ? 3 : 7;
+  }
   apu->portClock = 0;
   apu->holdActive = false;
   apu->held = false;

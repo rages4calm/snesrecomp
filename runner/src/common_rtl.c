@@ -330,6 +330,15 @@ void RtlApuUseMasterClock(bool on, uint32_t lead) {
   s_apu_master = on;
   if (!getenv("SNESRECOMP_APU_LEAD")) s_apu_lead = lead;
 }
+bool RtlApuUseTimingProfile(RtlApuTimingProfile profile) {
+  if (profile != RTL_APU_TIMING_DEFAULT && profile != RTL_APU_TIMING_BSNES_087)
+    return false;
+  if (g_snes && g_snes->apu &&
+      (g_snes->apu->portClock || apu_portQueueDepth(g_snes->apu))) return false;
+  apu_set_timing_profile(profile);
+  s_apu_spc_offset = 0;
+  return true;
+}
 static RtlCpuAccessClockHook s_cpu_access_clock;
 void RtlSetCpuAccessClockHook(RtlCpuAccessClockHook hook) { s_cpu_access_clock = hook; }
 /* The port the access in progress touches ($2140-$2143), 0 for a sync with no
@@ -337,7 +346,7 @@ void RtlSetCpuAccessClockHook(RtlCpuAccessClockHook hook) { s_cpu_access_clock =
  * access's own cycle; anything else uses the instruction-wide lead. */
 static uint16_t s_apu_access_adr;
 static bool s_apu_access_write;
-static uint64_t rtl_apu_half_ticks(void) {
+static uint64_t rtl_apu_access_master_clock(void) {
   extern uint32_t interp_bridge_access_lead(uint16_t adr, uint32_t fallback);
   uint32_t lead = s_apu_access_adr ? interp_bridge_access_lead(s_apu_access_adr, s_apu_lead) : s_apu_lead;
   /* A write lands at the end of its 6-clock bus cycle, 4 after the sample point. */
@@ -347,8 +356,21 @@ static uint64_t rtl_apu_half_ticks(void) {
   /* A refresh point from the instruction's start up to its access stalls
    * the access; the clock pays for it at the next charge. */
   if (snes_refresh_at_beam() && snes_next_refresh(g_snes, start - 1u) <= start + lead) m += 40u;
+  return m;
+}
+static uint64_t rtl_apu_half_ticks(void) {
+  const uint64_t m = rtl_apu_access_master_clock();
   return (m / RTL_MASTER_PER_SEC) * RTL_SMP_HALF_PER_SEC +
          (m % RTL_MASTER_PER_SEC) * RTL_SMP_HALF_PER_SEC / RTL_MASTER_PER_SEC;
+}
+/* Original BSNES087 config/config.cpp: NTSC CPU=21477272 and SMP=24607104
+ * oscillator clocks/s (24 oscillator clocks per SPC cycle). Keep the
+ * rational remainder: exact CPU/SMP ties have a defined ordering. */
+static uint64_t rtl_apu_b87_cycles(uint64_t master, uint64_t *remainder) {
+  const uint64_t cpu_rate = 21477272u, spc_rate = 1025296u;
+  const uint64_t part = (master % cpu_rate) * spc_rate;
+  *remainder = part % cpu_rate;
+  return (master / cpu_rate) * spc_rate + part / cpu_rate;
 }
 /* SPC cycle c starts at half-cycle 2c. A state load or reset leaves portClock
  * elsewhere: re-anchor when the two are far apart. */
@@ -363,11 +385,29 @@ static int64_t rtl_apu_spc_cycle(int64_t half) {
 }
 /* A write at half-cycle h is seen by SPC accesses from half-cycle h + 2 on. */
 static uint64_t rtl_apu_write_target(void) {
+  if (apu_timing_profile() == RTL_APU_TIMING_BSNES_087) {
+    uint64_t remainder;
+    uint64_t cycle = rtl_apu_b87_cycles(rtl_apu_access_master_clock(), &remainder);
+    /* CPU owns a tie. An SMP read samples halfway through cycle `cycle`:
+     * the first read seeing this CPU write is ceil(T_spc - 0.5). */
+    cycle += remainder > 21477272u / 2u;
+    int64_t c = rtl_apu_spc_cycle((int64_t)(cycle * 2u));
+    return c < 0 ? 0 : (uint64_t)c;
+  }
   int64_t c = rtl_apu_spc_cycle((int64_t)rtl_apu_half_ticks() + 3 + s_apu_kr);
   return c < 0 ? 0 : (uint64_t)c;
 }
 /* A read at half-cycle h sees SPC writes made by half-cycle h. */
 static uint64_t rtl_apu_read_last(void) {
+  if (apu_timing_profile() == RTL_APU_TIMING_BSNES_087) {
+    uint64_t remainder;
+    const uint64_t cycle = rtl_apu_b87_cycles(rtl_apu_access_master_clock(), &remainder);
+    /* SMP writes land at the end of their cycle; CPU reads win a tie.
+     * A write at index i is visible only when i+1 < T_spc. */
+    int64_t last = (int64_t)cycle + (remainder != 0) - 2;
+    int64_t c = rtl_apu_spc_cycle(last * 2);
+    return c < 0 ? 0 : (uint64_t)c;
+  }
   int64_t c = rtl_apu_spc_cycle((int64_t)rtl_apu_half_ticks() - s_apu_kw);
   return c < 0 ? 0 : (uint64_t)c;
 }

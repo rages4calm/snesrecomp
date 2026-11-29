@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include "types.h"
 #include "snes/snes_regs.h"
+#include "snes/apu_timing.h"
 #include "debug_server.h"
 #include <string.h>
 #include <stdio.h>
@@ -503,6 +504,12 @@ int  RtlPlayerCount(void);
 /* Master-clock APU timeline (see common_rtl.c); lead: master clocks from an
  * instruction's start to its port access. */
 void RtlApuUseMasterClock(bool on, uint32_t lead);
+/* Optional original BSNES087 NTSC source profile: exact CPU/SMP ratio,
+ * power-on SMP state and CPU/SMP port visibility. Select before the first
+ * APU cycle (normally initialize), also enable the master-clock timeline.
+ * Host policy is not serialized: configure every peer identically before
+ * loading states. Returns false for invalid/late selection. */
+bool RtlApuUseTimingProfile(RtlApuTimingProfile profile);
 /* The master clock of a port access by the instruction starting at `start`,
  * `lead` clocks in: a host that places stalls (DRAM refresh) adds those that
  * fall before the access. */

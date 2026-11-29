@@ -1,5 +1,6 @@
 #ifndef APU_H
 #define APU_H
+#include "apu_timing.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +9,9 @@
 #include <stdbool.h>
 
 typedef struct Apu Apu;
+/* Runtime owner calls this before the first APU cycle. Not guest state. */
+void apu_set_timing_profile(RtlApuTimingProfile profile);
+RtlApuTimingProfile apu_timing_profile(void);
 
 #include "snes.h"
 #include "spc.h"
