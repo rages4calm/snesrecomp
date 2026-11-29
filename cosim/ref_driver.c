@@ -463,11 +463,11 @@ static bool ref_state(const char *path, bool writing) {
     FILE *f = fopen(path, writing ? "wb" : "rb");
     if (!f) return false;
     RefStateStream stream = {{ref_state_bytes, NULL}, f, writing, false};
-    uint32_t header[3] = {0x31534154u, 1, 12}; /* TAS1, reference version, device version */
+    uint32_t header[3] = {0x31534154u, 2, 12}; /* TAS1, reference version, device version */
     uint8_t digest[32]; memcpy(digest, s_rom_digest, sizeof digest);
     ref_state_bytes(&stream.sli, header, sizeof header);
     ref_state_bytes(&stream.sli, digest, sizeof digest);
-    if (stream.failed || header[0] != 0x31534154u || header[1] != 1 || header[2] != 12 ||
+    if (stream.failed || header[0] != 0x31534154u || header[1] != 2 || header[2] != 12 ||
         memcmp(digest, s_rom_digest, sizeof digest)) {
         fclose(f); return false;
     }
@@ -484,6 +484,15 @@ static bool ref_state(const char *path, bool writing) {
     ref_state_bytes(&stream.sli, &g_ref_master_cycles, sizeof g_ref_master_cycles);
     ref_state_bytes(&stream.sli, &g_ref_cycles, sizeof g_ref_cycles);
     ref_state_bytes(&stream.sli, &g_snes->beamMasterLast, sizeof g_snes->beamMasterLast);
+    /* The ordinary PPU device blob excludes live video-memory port cursors
+     * and write/read latches. A whole-program cut can occur midway through
+     * an upload, so restoring VRAM without those ports changes subsequent
+     * writes. Use the existing pointer-free whole-program residue contract.
+     * Version 1 lacked these bytes and must not be reinterpreted as complete. */
+    PpuRollbackResidue ports;
+    if (writing) ppu_rb_residue_get(g_ppu, &ports);
+    ref_state_bytes(&stream.sli, &ports, sizeof ports);
+    if (!writing && !stream.failed) ppu_rb_residue_set(g_ppu, &ports);
     snes_saveload_set_version(previous);
     if (!writing && fgetc(f) != EOF) stream.failed = true;
     bool ok = !stream.failed && !ferror(f);

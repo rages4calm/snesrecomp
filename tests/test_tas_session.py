@@ -182,3 +182,32 @@ def test_reference_refuses_foreign_and_wrong_rom_states(reference_host, tmp_path
         result = run_reference(reference_host, out, rom, 2, "1 1:-\n", candidate)
         assert result.returncode != 0
         assert not (out / "tas-session.json").exists()
+
+
+def test_reference_continuation_preserves_live_vram_upload_ports(reference_host, tmp_path):
+    rom = tmp_path / "stream.sfc"
+    make_tas_fixture(rom, vram_stream=True)
+    baseline = tmp_path / "baseline-stream"
+    assert run_reference(reference_host, baseline, rom, 6, "1 1:-\n", interval=3).returncode == 0
+    suffix = tmp_path / "suffix-stream"
+    assert run_reference(reference_host, suffix, rom, 3, "1 1:-\n",
+                         baseline / "checkpoint_000000003.sav").returncode == 0
+    final = (baseline / "checkpoint_000000006.sav").read_bytes()
+    assert final == (suffix / "checkpoint_000000003.sav").read_bytes()
+    # Independently expected guest writes: $2118/$2119 publish A5:counter
+    # words starting at VRAM word $0010, incrementing on the high write.
+    # PPU0 describes 0x40 register bytes then CGRAM/OAM/highOAM/VRAM.
+    marker = b"PPU0" + (0x40 + 0x10420).to_bytes(4, "little")
+    assert final.count(marker) == 1
+    vram = final.index(marker) + 8 + 0x40 + 0x420
+    words = [int.from_bytes(final[vram + 2 * address:vram + 2 * address + 2], "little")
+             for address in range(0x10, 0x17)]
+    assert words == [0xA501, 0xA502, 0xA503, 0xA504, 0xA505, 0xA506, 0]
+    # Old reference snapshots omitted these ports; changing the version tag
+    # cannot supply the missing historical cursor/latches.
+    old = bytearray((baseline / "checkpoint_000000003.sav").read_bytes())
+    old[4:8] = (1).to_bytes(4, "little")
+    path = tmp_path / "old-incomplete-reference.sav"
+    path.write_bytes(old)
+    result = run_reference(reference_host, tmp_path / "old-refused", rom, 3, "1 1:-\n", path)
+    assert result.returncode != 0

@@ -7,7 +7,7 @@ therefore retire the two INC sites six and two times respectively.
 from pathlib import Path
 
 
-def make_tas_fixture(path):
+def make_tas_fixture(path, *, vram_stream=False):
     code = bytearray()
 
     def emit(*values):
@@ -17,6 +17,11 @@ def make_tas_fixture(path):
         emit(opcode, (target - (len(code) + 2)) & 255)
 
     emit(0x78, 0xD8, 0xA9, 0x0F, 0x8D, 0x00, 0x21, 0x9C, 0x00, 0x42)
+    if vram_stream:
+        # One VRAM word per vblank. Set the cursor only once, so its state
+        # must survive a checkpoint rather than being recreated every frame.
+        emit(0xA9, 0x80, 0x8D, 0x15, 0x21, 0xA9, 0x10, 0x8D, 0x16, 0x21,
+             0x9C, 0x17, 0x21)
     loop = len(code)
     emit(0xAD, 0x12, 0x42)
     branch(0x30, loop)
@@ -30,6 +35,8 @@ def make_tas_fixture(path):
     button_pc = len(code) + 0x8000
     emit(0xEE, 0x01, 0x00)
     emit(0x9C, 0x21, 0x21, 0xAD, 0x01, 0x00, 0x8D, 0x22, 0x21, 0x9C, 0x22, 0x21)
+    if vram_stream:
+        emit(0xAD, 0x00, 0x00, 0x8D, 0x18, 0x21, 0xA9, 0xA5, 0x8D, 0x19, 0x21)
     branch(0x80, loop)
     image = bytearray(32768)
     image[:len(code)] = code
