@@ -15,7 +15,6 @@
 #include "cart.h"
 #include "joypad.h"
 #include "sdd1.h"
-#include "variables.h"
 #include "../common_rtl.h"
 #include "../debug_server.h"
 #include "../audio_trace.h"

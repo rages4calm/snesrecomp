@@ -33,6 +33,13 @@
 #include "snes/interp816.h"
 #include "types.h"
 #include "cosim.h"
+#include "host_args.h"
+#include "desktop/headless_capture.h"
+#include "tas_session.h"
+#include "sha256.h"
+#include "snes/tier2_capture.h"
+#include "snes/joypad.h"
+#include "snes/cpu.h"
 
 /* ── globals the runner device layer + cosim_state (REF) reference ────────── */
 uint8_t    g_ram[0x20000];
@@ -71,6 +78,9 @@ void debug_on_wram_write_word(uint32_t a, uint16_t o, uint16_t n) { (void)a;(voi
 /* Globals the device sources reference (normally owned by main.c / infra). */
 bool g_fail = false;
 uint8 g_snesrecomp_last_hdmaen;
+/* This driver advances the beam/APU itself. Status reads must not also add
+ * the recomp host's synthetic catch-up clocks. */
+int g_interp_apu_driving = 1;
 
 /* Observability / enhancement hooks the device sources call — no-ops in the ref
  * (not linking ppu_dma_trace.c / dsp_shadow.c / interp_bridge.c). */
@@ -129,6 +139,8 @@ static const double kApuCyclesPerMaster = (32040.0 * 32.0) / (1364.0 * 262.0 * 6
 
 /* ── accurate H/V position driver (ported from LakeSnes handle_pos_stuff) ── */
 static uint64_t s_frames;   /* completed frames (ref has no snes->frames) */
+static uint64_t s_initial_frames;
+static uint8_t s_rom_digest[32];
 static uint64_t s_cpu_insns;
 static bool s_render_video;
 static uint32_t s_pc_ring[32];
@@ -325,6 +337,13 @@ static void apply_frame_input(void) {
         previous = input;
     }
     g_snes->input1_currentState = input;
+    if (HeadlessCapture_HasInput()) {
+        uint32_t word = HeadlessCapture_InputWord((uint32_t)(s_frames - s_initial_frames + 1));
+        g_snes->input1_currentState = word & 0xfff;
+        g_snes->input2_currentState = (word >> 12) & 0xfff;
+        joypad_set_pad(0, g_snes->input1_currentState);
+        joypad_set_pad(1, g_snes->input2_currentState);
+    }
 }
 
 static void handle_pos_stuff(Snes *snes) {
@@ -391,7 +410,14 @@ static bool run_one_frame(void) {
         cosim_insn(((uint32_t)cpu->k << 16) | (uint32_t)cpu->pc);
         s_pc_ring[s_pc_seq++ & 31u] =
             ((uint32_t)cpu->k << 16) | (uint32_t)cpu->pc;
+        const uint32_t pc = ((uint32_t)cpu->k << 16) | cpu->pc;
+        const uint8_t mx = (cpu->mf ? 2 : 0) | (cpu->xf ? 1 : 0);
+        const uint8_t emulation = cpu->e;
+        const uint64_t before = interp816_insns_total();
         int cyc = interp816_runOpcode(cpu);         /* CPU bus cycles */
+        /* IRQ entry, WAI idle and STP idle are not retired instructions. */
+        if (g_tier2_capture_active && interp816_insns_total() != before)
+            tier2_capture_instruction(pc, mx, emulation, (unsigned)cyc);
         s_cpu_insns++;
         if (cyc <= 0) cyc = 1;
         int master = cyc * 8;                        /* slowROM approx (6/8/12); */
@@ -417,15 +443,99 @@ static uint8_t *read_file(const char *path, uint32_t *size_out) {
     return b;
 }
 
+/* This is a private reference-driver checkpoint, not a native RTLS or foreign
+ * emulator state. Device serializers own their bytes; pointers/callbacks are
+ * reconstructed by the new process. Root tooling binds the entire file to the
+ * exact executable and source ROM before allowing a continuation. */
+typedef struct RefStateStream {
+    SaveLoadInfo sli;
+    FILE *file;
+    bool writing, failed;
+} RefStateStream;
+static void ref_state_bytes(SaveLoadInfo *sli, void *data, size_t size) {
+    RefStateStream *s = (RefStateStream *)sli;
+    if (s->failed) return;
+    size_t count = s->writing ? fwrite(data, 1, size, s->file)
+                             : fread(data, 1, size, s->file);
+    if (count != size) s->failed = true;
+}
+static bool ref_state(const char *path, bool writing) {
+    FILE *f = fopen(path, writing ? "wb" : "rb");
+    if (!f) return false;
+    RefStateStream stream = {{ref_state_bytes, NULL}, f, writing, false};
+    uint32_t header[3] = {0x31534154u, 1, 12}; /* TAS1, reference version, device version */
+    uint8_t digest[32]; memcpy(digest, s_rom_digest, sizeof digest);
+    ref_state_bytes(&stream.sli, header, sizeof header);
+    ref_state_bytes(&stream.sli, digest, sizeof digest);
+    if (stream.failed || header[0] != 0x31534154u || header[1] != 1 || header[2] != 12 ||
+        memcmp(digest, s_rom_digest, sizeof digest)) {
+        fclose(f); return false;
+    }
+    uint32_t previous = snes_saveload_get_version();
+    snes_saveload_set_version(header[2]);
+    /* snes_saveload normalizes a legacy shadow flag even on saves. It is not
+     * the live interpreter flag; preserve it so snapshots are observational. */
+    bool shadow_e = g_snes->cpu->e;
+    if (writing) g_snes->cpu->e = false;
+    snes_saveload(g_snes, &stream.sli);
+    if (writing) g_snes->cpu->e = shadow_e;
+    interp816_saveload(g_ref_cpu, &stream.sli);
+    ref_state_bytes(&stream.sli, &s_frames, sizeof s_frames);
+    ref_state_bytes(&stream.sli, &g_ref_master_cycles, sizeof g_ref_master_cycles);
+    ref_state_bytes(&stream.sli, &g_ref_cycles, sizeof g_ref_cycles);
+    ref_state_bytes(&stream.sli, &g_snes->beamMasterLast, sizeof g_snes->beamMasterLast);
+    snes_saveload_set_version(previous);
+    if (!writing && fgetc(f) != EOF) stream.failed = true;
+    bool ok = !stream.failed && !ferror(f);
+    if (fclose(f)) ok = false;
+    return ok;
+}
+static bool ref_save(const char *path) { return ref_state(path, true); }
+
+static const char *ref_mapper(void) {
+    switch (g_snes->cart->type) {
+        case CART_LOROM: return "lorom";
+        case CART_HIROM: return "hirom";
+        case CART_SUPERFX: return "superfx";
+        case CART_CX4: return "cx4";
+        case CART_DSP1: return "dsp1";
+        case CART_DSP1_HIROM: return "hirom";
+        case CART_SA1: return "sa1";
+        case CART_SDD1: return "sdd1";
+        default: return "unknown";
+    }
+}
+
 int main(int argc, char **argv) {
     const char *rom = (argc > 1) ? argv[1] : "smw.sfc";
     const char *frame_dump = NULL;
     const char *final_frame_dump = NULL;
     bool no_render = false;
+    const char *load_state = NULL;
+    SnesrecompHostArgs capture_args = {0};
+    capture_args.capture_from = capture_args.capture_to = -1;
+    capture_args.exit_at_frame = -1;
+    capture_args.capture_every = 1;
     uint64_t standalone_frames = 0;
     for (int i = 2; i < argc; i++) {
-        if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
+        if ((!strcmp(argv[i], "--frames") || !strcmp(argv[i], "--exit-at-frame")) && i + 1 < argc) {
             standalone_frames = strtoull(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--input-script") && i + 1 < argc) {
+            capture_args.input_script = argv[++i];
+        } else if (!strcmp(argv[i], "--load-state") && i + 1 < argc) {
+            load_state = argv[++i];
+        } else if (!strcmp(argv[i], "--capture-out") && i + 1 < argc) {
+            capture_args.capture_out = argv[++i];
+        } else if (!strcmp(argv[i], "--capture-size") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%dx%d", &capture_args.capture_width, &capture_args.capture_height) != 2 ||
+                capture_args.capture_width < 16 || capture_args.capture_width > 4096 ||
+                capture_args.capture_height < 16 || capture_args.capture_height > 4096) return 2;
+        } else if (!strcmp(argv[i], "--capture-from") && i + 1 < argc) {
+            capture_args.capture_from = strtol(argv[++i], NULL, 10);
+        } else if (!strcmp(argv[i], "--capture-to") && i + 1 < argc) {
+            capture_args.capture_to = strtol(argv[++i], NULL, 10);
+        } else if (!strcmp(argv[i], "--capture-every") && i + 1 < argc) {
+            capture_args.capture_every = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--frame-dump") && i + 1 < argc) {
             frame_dump = argv[++i];
         } else if (!strcmp(argv[i], "--final-frame-dump") && i + 1 < argc) {
@@ -446,10 +556,15 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    s_render_video = standalone_frames != 0 && !no_render;
+    if (standalone_frames > UINT32_MAX || (snes_tas_requested() && !standalone_frames)) return 2;
+    capture_args.exit_at_frame = (long)standalone_frames;
+    HeadlessCapture_Configure(&capture_args);
+    if (HeadlessCapture_Failed()) return 2;
+    s_render_video = standalone_frames != 0 && (!no_render || capture_args.capture_out);
     uint32_t size = 0;
     uint8_t *data = read_file(rom, &size);
     if (!data) { fprintf(stderr, "ref: cannot read ROM '%s'\n", rom); return 1; }
+    sha256_compute(data, size, s_rom_digest);
 
     g_snes = snes_init(g_ram);
     cart_set_master_clock_source(g_snes->cart, &g_ref_master_cycles);
@@ -462,6 +577,15 @@ int main(int argc, char **argv) {
     /* interp816 drives the bus; reset reads the reset vector via bus_read. */
     g_ref_cpu = interp816_init(NULL, bus_read, bus_write);
     interp816_reset(g_ref_cpu);
+    if (load_state && !ref_state(load_state, false)) {
+        fprintf(stderr, "[tas] reference state refused or incomplete\n"); return 3;
+    }
+    s_initial_frames = s_frames;
+    char rom_hex[65];
+    for (unsigned i = 0; i < 32; ++i) sprintf(rom_hex + i * 2, "%02x", s_rom_digest[i]);
+    tier2_capture_set_identity(rom_hex, "reference", "", ref_mapper());
+    tier2_capture_enabled();
+    if (!snes_tas_begin((uint32_t)standalone_frames, ref_save)) return 3;
 
     fprintf(stderr, "ref: interp816 + runner devices, headless attract\n");
     if (!standalone_frames)
@@ -507,8 +631,16 @@ int main(int argc, char **argv) {
                 s_stats.audio_underruns++;
             }
         }
+        const uint32_t local_frame = (uint32_t)(s_frames - s_initial_frames);
+        if (s_render_video)
+            HeadlessCapture_Present(s_video_pixels, kVideoPitch, kVideoWidth, kVideoHeight,
+                                    0, 0, kVideoWidth, kVideoHeight, local_frame);
+        if (!snes_tas_frame(local_frame) || HeadlessCapture_Failed()) {
+            snes_tas_finish(local_frame, false);
+            return 3;
+        }
         if (standalone_frames) {
-            if (s_frames >= standalone_frames) break;
+            if (s_frames - s_initial_frames >= standalone_frames) break;
         } else {
             cosim_frame();
         }
@@ -545,7 +677,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (standalone_frames >= 120) {
+    if (standalone_frames >= 120 && !snes_tas_requested()) {
         if (!s_stats.logic_changes) {
             fprintf(stderr, "ref: logic did not progress across frames\n");
             return 1;
@@ -619,7 +751,12 @@ int main(int argc, char **argv) {
                 ? dsp1_host_reads(g_snes->cart->dsp1) : 0),
             (unsigned long long)(g_snes->cart->dsp1
                 ? dsp1_host_writes(g_snes->cart->dsp1) : 0));
-    return 0;
+    HeadlessCapture_Finish();
+    bool capture_ok = tier2_capture_write_cost_checkpoint("reference");
+    tier2_capture_close();
+    bool session_ok = snes_tas_finish((uint32_t)(s_frames - s_initial_frames),
+                                      capture_ok && !HeadlessCapture_Failed());
+    return capture_ok && session_ok && !HeadlessCapture_Failed() ? 0 : 3;
 }
 
 #endif /* SNES_COSIM */

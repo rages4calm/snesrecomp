@@ -9,7 +9,7 @@
 #     -DCMAKE_BUILD_TYPE=RelWithDebInfo
 #   cmake --build build
 cmake_minimum_required(VERSION 3.16)
-project(smw_cosim C)
+project(smw_cosim C CXX)
 set(CMAKE_C_STANDARD 11)
 option(SNES_COSIM_REF_ONLY
     "Configure only the game-neutral interpreter reference target" OFF)
@@ -95,6 +95,9 @@ add_executable(smw_cosim_ref
     ${RUNSNES}/audio_trace.c
     ${RUNSNES}/crc32.c
     ${RUNSNES}/sha256.c
+    ${RUNSNES}/tas_session.c
+    ${RUNSNES}/desktop/headless_capture.c
+    ${RUNSNES}/snes/tier2_capture.c
     ${RUNSNES}/util.c
     ${RUNSNES}/snes/apu.c
     ${RUNSNES}/snes/cart.c
@@ -115,13 +118,16 @@ add_executable(smw_cosim_ref
     ${RUNSNES}/snes/ws_shadow.c
     ${RUNSNES}/snes/interp816.c
     ${RUNSNES}/snes/color_lut.c
+    ${RUNSNES}/snes/sa1.c
+    ${RUNSNES}/snes/sdd1.c
+    ${RUNSNES}/snes/hd_jobs.c
 )
 target_include_directories(smw_cosim_ref PRIVATE ${RUNSNES} ${RUNSNES}/snes ${SMW_ROOT} ${SMW_ROOT}/src)
 target_compile_definitions(smw_cosim_ref PRIVATE SNES_COSIM SNES_COSIM_REF SNESRECOMP_TRACE=0 SDL_MAIN_HANDLED)
 if(NOT MSVC)
     target_compile_options(smw_cosim_ref PRIVATE -w -Wno-implicit-function-declaration)
 endif()
-target_link_libraries(smw_cosim_ref PRIVATE m)
+target_link_libraries(smw_cosim_ref PRIVATE m recomp-mod-core::core)
 if(WIN32)
     target_link_libraries(smw_cosim_ref PRIVATE ws2_32)
 endif()

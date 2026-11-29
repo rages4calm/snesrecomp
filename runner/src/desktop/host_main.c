@@ -21,6 +21,7 @@
 #include <signal.h>
 
 #include "debug_server.h"
+#include "tas_session.h"
 #include "lua_bridge.h"
 #include "desktop/sdl_compat.h"
 #ifdef _WIN32
@@ -4131,6 +4132,16 @@ int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **ar
     return 2;
   argc--, argv++;
   const int force_launcher = args.force_launcher;
+  const bool tas_mode = snes_tas_requested();
+  if (tas_mode && (args.script_file || args.resume_state || args.start_paused ||
+                   HostGetenv("LUA_PORT") || args.exit_at_frame <= 0)) {
+    fprintf(stderr, "[tas] requires a bounded unpaused run without other scripts or one-shot states\n");
+    return 2;
+  }
+  if (tas_mode && !args.capture_out && !args.capture_wav) {
+    args.capture_out = getenv("SNESRECOMP_TAS_DIR");
+    args.capture_from = args.capture_to = args.exit_at_frame;
+  }
   /* Prepare unattended outputs before SDL and skip the launcher. */
   const bool capture_mode = HeadlessCapture_Configure(&args);
   if (HeadlessCapture_Failed()) {
@@ -4531,6 +4542,7 @@ int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **ar
   SDL_SetMainReady();
   if (capture_mode) {
     RendererApply(RendererChoice());
+    if (tas_mode) g_config.output_method = kOutputMethod_SDLSoftware;
     const bool capture_gl = g_config.output_method == kOutputMethod_OpenGL;
     HeadlessCapture_SelectVideoDriver(capture_gl);
     if (!capture_gl) g_config.output_method = kOutputMethod_SDLSoftware;
@@ -4808,12 +4820,12 @@ error_reading:;
   PreparePpuFrame();
 
   MkDir("saves");
-  if (!g_netplay_session) RtlReadSram();
+  if (!g_netplay_session && !tas_mode) RtlReadSram();
 
   OverlaySelftestPadAttach();
   OpenAllGamepads();
 
-  if (g_config.autosave && !g_netplay_session)
+  if (g_config.autosave && !g_netplay_session && !tas_mode)
     HandleCommand(kKeys_Load + 0, true);
 
   /* --resume-state: the in-game launcher restarted this game to apply a
@@ -4878,6 +4890,12 @@ error_reading:;
   const char *run_frames_env = HostGetenv("RUN_FRAMES");
   unsigned run_frames = run_frames_env ? (unsigned)strtoul(run_frames_env, NULL, 10) : 0;
   if (HeadlessCapture_ExitFrame()) run_frames = HeadlessCapture_ExitFrame();
+  if (tas_mode && (g_netplay_session || RtlPlayerCount() > 2 ||
+                   !snes_tas_begin(run_frames, RtlSaveSnapshot))) {
+    fprintf(stderr, "[tas] session admission failed\n");
+    HeadlessCapture_Finish();
+    return 3;
+  }
   const char *trace_path = HostGetenv("STATE_TRACE");
   FILE *state_trace = trace_path ? fopen(trace_path, "w") : NULL;
   /* Keep a final-state correctness check without timing a full-WRAM CRC
@@ -5365,6 +5383,9 @@ error_reading:;
 #if SNESRECOMP_ENABLE_MODS
     inputs = ModTransformInputs(inputs);
 #endif
+    /* TAS owns both ordinary digital pad words. Physical devices, title
+     * actions, debug overrides and input-transform mods cannot add a press. */
+    if (tas_mode) inputs = (inputs & ~0xffffffu) | HeadlessCapture_InputWord(frameCtr + 1);
     double profile_start = ProfileStart();
     double guest_start = MonotonicSeconds();
     PushExtraSeats(frameCtr + 1);
@@ -5379,7 +5400,7 @@ error_reading:;
     bool runahead_captured = false;
     {
       const uint32 word = lua_bridge_frame_start(inputs | GetActiveControllers() | debug_server_get_controller_active_mask());
-      if (g_turbo || !snes_runahead_run_frame(word))
+      if (tas_mode || g_turbo || !snes_runahead_run_frame(word))
         RtlRunFrame(word);
       else
         runahead_captured = true;   /* it rasterised the speculated frame */
@@ -5463,6 +5484,10 @@ error_reading:;
       ++presentations;
       snes_host_clock_presentation_done(&video_clock, presented_at);
     }
+    if (tas_mode && !snes_tas_frame(frameCtr)) {
+      running = false;
+      exit_reason = "TAS checkpoint failed";
+    }
     if (review_refresh) { review_refresh = 0; g_paused = true; }
     if (run_frames && frameCtr >= run_frames) {
       running = false;
@@ -5493,6 +5518,7 @@ error_reading:;
   }
   lua_bridge_shutdown();
   HeadlessCapture_Finish();
+  if (tas_mode) snes_tas_finish(frameCtr, !g_script_failed && !HeadlessCapture_Failed());
   host_report_breadcrumb("exit: %s after %u frames", exit_reason, frameCtr);
   host_report_breadcrumb("video totals: simulations=%u presentations=%llu seconds=%.3f",
                          frameCtr, (unsigned long long)presentations,
@@ -5517,7 +5543,7 @@ error_reading:;
           g_timings[i].maximum * 1000, g_timings[i].maximum_frame);
   }
 
-  if (g_config.autosave && !g_netplay_session)
+  if (g_config.autosave && !g_netplay_session && !tas_mode)
     HandleCommand(kKeys_Save + 0, true);
   /* A live config change made in-game -- a hotkey, a snesrecomp_set_* helper,
    * or a dependent game's own menu -- survives the session, like the
@@ -5525,7 +5551,7 @@ error_reading:;
   if (g_config_dirty)
     WriteConfigFile(g_active_config_file);
 
-  if (!g_netplay_session) RtlWriteSram();
+  if (!g_netplay_session && !tas_mode) RtlWriteSram();
 #if defined(SNES_HAS_LOBBY_CLIENT)
   /* Reopen the launcher from a clean process. No match state is resumed and
    * offline mod selections are already the durable on-disk plan. */
@@ -5590,7 +5616,7 @@ error_reading:;
     }
     host_report_breadcrumb("in-game launcher: restarted");
   }
-  return (g_script_failed || HeadlessCapture_Failed()) ? 3 : g_selftest_pad_failed ? 4 : 0;
+  return (g_script_failed || HeadlessCapture_Failed() || snes_tas_failed()) ? 3 : g_selftest_pad_failed ? 4 : 0;
 }
 
 /* ── Input plumbing ───────────────────────────────────────────────────────── */
