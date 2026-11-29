@@ -297,7 +297,15 @@ Defaults against deepeel (`src/explore/campaign.h` at `0d81175`):
 | Movie stagnation | `--movie-stall-frames 36000` | `CAMP_MOVIE_STALL 36000` | reported, never cuts the replay |
 | Snapshot on gain | `--deep-min-keys 32` | `CAMP_DEEP_MIN 32` | at most one per chunk; counts observation keys, not ROM bytes |
 | Requeue productive items | `--again-min-keys 64`, `--max-plays 12` | `CAMP_RANDOM_AGAIN 64` / `PASSES 12` | same; keys, not bytes |
-| Post-movie exploration | not yet | `CAMP_POST_ATTRACT_MIN 10800` / `STALL 3600` | the final cut is explored like every other cut |
+| Post-movie run | `--post-min-frames 10800`, `--post-stall-frames 3600`, `--post-max-frames 216000` | `CAMP_POST_ATTRACT_MIN 10800` / `STALL 3600` | the cap is deepeel's boot-attract `CAMP_ATTRACT_MAX`; 0 turns it off |
+
+When the baseline is the whole movie, the game then keeps running from the
+movie's end state with every pad released, as deepeel does: at least
+`--post-min-frames`, then until `--post-stall-frames` pass with nothing new, so
+the ending and credits play out. This `post-movie` run comes before any random
+run. Snapshot-on-discovery applies to it like any run (deepeel's source does
+not say whether it does there), so its snapshots join the queue right after
+the cuts.
 
 The cuts are the first items of a queue that runs in order. A run that finds
 `--deep-min-keys` or more new keys in one chunk saves that chunk's end state as

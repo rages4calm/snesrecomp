@@ -25,6 +25,13 @@ def experiment_inputs(tmp_path):
     return rom, host, recording
 
 
+@pytest.fixture(autouse=True)
+def no_post_movie_by_default(monkeypatch):
+    # The fixture movies are 4 frames; deepeel's 216000-frame post-movie cap
+    # would dominate every test. The post-movie test turns it on explicitly.
+    monkeypatch.setattr(replay, "POST_MAX_FRAMES", 0)
+
+
 def init(tmp_path, inputs, **options):
     rom, host, recording = inputs
     root = tmp_path / "experiment"
@@ -165,6 +172,43 @@ def test_discovery_snapshots_and_requeue_follow_deepeels_queue(tmp_path, experim
     calls = len(host)
     assert replay.audit_experiment(root)["ok"]
     assert replay.run_experiment(root)["completed_trials"] == 28 and len(host) == calls
+
+
+def test_post_movie_run_idles_from_the_movie_end_then_seeds_the_queue(tmp_path, experiment_inputs, host,
+                                                                       monkeypatch):
+    # deepeel: from the movie's end state, no input, at least POST_MIN frames,
+    # then stop after POST_STALL with nothing new. Here its first two chunks
+    # find something, so it stops at 4 + 2 quiet frames = 6.
+    monkeypatch.setattr(replay, "profile_for", lambda root, config, run_path: run_path.name)
+    monkeypatch.setattr(replay, "observed_keys",
+                        lambda name: {name} if name in ("post-movie-00000", "post-movie-00001") else set())
+    monkeypatch.setattr(replay, "write_gap_report", lambda *args: None)
+    root = init(tmp_path, experiment_inputs, deep_min_keys=1, again_min_keys=0,
+                post_min_frames=4, post_stall_frames=2, post_max_frames=20)
+    assert replay.run_experiment(root, max_trials=0)["post_movie"] == "not_run"
+    result = replay.run_experiment(root, max_trials=4)
+    post = replay.read_json(root / "receipts/post-movie.json")
+    assert post["cohort"] == "post_movie" and post["seed_frame"] == 4  # the baseline's last frame
+    assert post["stop_reason"] == "stagnation" and post["frames"] == 6
+    assert [snap["frame"] for snap in post["snapshots"]] == [6, 8]
+    assert result["post_movie"]["snapshots"] == 2
+    # It starts from the baseline's final checkpoint and holds every pad released.
+    first_chunk = host[3]
+    assert first_chunk["copies"] and (root / "inputs/post-movie-00000.txt").read_text().splitlines()[1:] == [
+        "1 1:-", "3 1:-"]
+    # Cuts 0-2 are items 0-2; the post-movie snapshots follow as items 3-4.
+    assert replay.run_experiment(root)["queue_finished"]
+    names = {path.stem for path in (root / "receipts").glob("trial-*.json") if "." not in path.stem}
+    assert {f"trial-00003-{cohort}-000" for cohort in replay.COHORTS} <= names
+    assert replay.read_json(root / "receipts/trial-00004-random-000.json")["origin"] == "post-movie"
+    assert replay.audit_experiment(root)["ok"]
+    # A shortened baseline has no movie end, so no post-movie run.
+    short = tmp_path / "short"
+    rom, host_path, recording = experiment_inputs
+    replay.initialize(short, recording, rom, host_path, baseline_frames=2, checkpoint_frames=2,
+                      trials_per_cohort=1, chunk_frames=2, min_frames=2, stagnation_frames=2, max_frames=2,
+                      hold_frames=1, post_min_frames=4, post_stall_frames=2, post_max_frames=20)
+    assert replay.run_experiment(short, max_trials=1)["post_movie"] == "not_run"
 
 
 def test_queue_resumes_in_order_after_max_trials(tmp_path, experiment_inputs, host, monkeypatch):
