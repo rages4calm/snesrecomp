@@ -4043,6 +4043,16 @@ static void RunInGameLauncher(bool *running, const char **exit_reason) {
 #endif
 }
 
+/* TAS discovery has no audio playback or WAV sink. Retire native samples to a
+ * fixed one-frame cushion rather than driving the host resampler, whose
+ * device-clock phase/occupancy servo intentionally resets on a normal load.
+ * Only the host output cursor moves: no SPC/DSP clocks or samples are created. */
+static void TasDrainNativeAudio(void) {
+  RtlApuLock();
+  (void)dsp_trimSamples(g_snes->apu->dsp, 534u);
+  RtlApuUnlock();
+}
+
 int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **argv) {
   if (!game || !game->game_info || !game->display_name) {
     fprintf(stderr, "snesrecomp_desktop_main: descriptor needs display_name and game_info\n");
@@ -4133,6 +4143,11 @@ int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **ar
   argc--, argv++;
   const int force_launcher = args.force_launcher;
   const bool tas_mode = snes_tas_requested();
+  const char *tas_wav = args.capture_wav ? args.capture_wav : getenv("SNESRECOMP_CAPTURE_WAV");
+  if (tas_mode && tas_wav && *tas_wav) {
+    fprintf(stderr, "[tas] WAV capture requires host resampler state preservation and is not supported\n");
+    return 2;
+  }
   const char *tas_multitap = tas_mode ? getenv("SNES_MULTITAP") : NULL;
   if (tas_multitap && *tas_multitap && strcmp(tas_multitap, "off") &&
       strcmp(tas_multitap, "none") && strcmp(tas_multitap, "0")) {
@@ -4755,8 +4770,11 @@ error_reading:;
     g_audio_channels = 2;
     RtlSetAudioOutputRate(HeadlessCapture_AudioRate());
     audio_output_rate = HeadlessCapture_AudioRate();
-    host_report_breadcrumb("capture mode: audio mixed per frame at %d Hz",
-                           audio_output_rate);
+    if (tas_mode)
+      host_report_breadcrumb("capture mode: TAS native audio drain; no playback or WAV output");
+    else
+      host_report_breadcrumb("capture mode: audio mixed per frame at %d Hz",
+                             audio_output_rate);
   } else if (g_config.enable_audio) {
     /* Enumerate output devices into the breadcrumb ring: which device
      * SDL picks (and what else was available) is exactly the per-machine
@@ -5429,7 +5447,9 @@ error_reading:;
     if (capture_mode && g_config.output_method == kOutputMethod_OpenGL)
       snesrecomp_opengl_capture_frame(frameCtr);
 #endif
-    if (capture_mode && HeadlessCapture_AudioEnabled()) {
+    if (tas_mode) {
+      TasDrainNativeAudio();
+    } else if (capture_mode && HeadlessCapture_AudioEnabled()) {
       static int16 capture_audio[4096 * 2];
       int n = HeadlessCapture_AudioFramesFor(frameCtr);
       if (n > 4096) n = 4096;
