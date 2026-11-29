@@ -202,6 +202,16 @@ void snes_set_ppu_beam_enabled(Snes *snes, bool enabled) {
 
 static bool s_raster_irq_beam_off;
 static bool s_rdnmi_beam_off;
+static bool s_rdnmi_edge_timing;
+void snes_set_rdnmi_edge_timing(bool enabled) {
+  s_rdnmi_edge_timing = enabled;
+}
+bool snes_rdnmi_edge_timing_enabled(void) {
+  return s_rdnmi_edge_timing;
+}
+static uint32_t snes_rdnmi_line(const Snes *snes) {
+  return snes->ppu && PPU_overscan(snes->ppu) ? 240u : 225u;
+}
 void snes_set_rdnmi_beam_enabled(bool enabled) {
   s_rdnmi_beam_off = !enabled;
 }
@@ -571,6 +581,13 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
   while (clocks) {
     uint32_t span = len - h;
     if (span > clocks) span = clocks;
+    /* BSNES 0.87 (BizHawk 2.6.1), cpu/timing/{timing,irq}.cpp:
+     * tick by 2, poll when H&2, test vcounter(2). The rising edge is H=2;
+     * nmi_hold lasts until the next poll, H=6. Split at the edge even when
+     * a host advances across it in one batch; never re-latch after a read. */
+    uint32_t rdnmi_line = s_rdnmi_edge_timing ? snes_rdnmi_line(snes) : 225u;
+    if (s_rdnmi_edge_timing && v == rdnmi_line && h < 2u && span > 2u - h)
+      span = 2u - h;
     /* Only beam-owned HDMA needs an HBlank boundary. Frame-model hosts walk
      * those tables themselves, so their beam can cross HBlank in one span.
      * Keep the original split with an active automatic-read timer: an IRQ
@@ -626,13 +643,16 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
         snes->inIrq = true;
         snes->dbgIrqLatches++;
         snes->dbgLatchedThisField = 1;
+        if (s_rdnmi_edge_timing && !s_rdnmi_beam_off &&
+            v == rdnmi_line && h < 2u && h + upto >= 2u)
+          snes->rdnmiPending = true;
         h += upto;
         consumed += upto;
         if (h >= len) {
           h = 0; v++; if (v >= 262u) { v = 0; parity = !parity; }
           len = snes_line_clocks(snes, v, parity);
           if (v == 225u) {
-            if (!s_rdnmi_beam_off) snes->rdnmiPending = true;
+            if (!s_rdnmi_beam_off && !s_rdnmi_edge_timing) snes->rdnmiPending = true;
             snes_picture_field_boundary(snes);
           }
           if (v == 0u) snes->rdnmiPending = false;
@@ -657,6 +677,9 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
       }
     }
 
+    if (s_rdnmi_edge_timing && !s_rdnmi_beam_off &&
+        v == rdnmi_line && h < 2u && h + span >= 2u)
+      snes->rdnmiPending = true;
     h += span;
     clocks -= span;
     consumed += span;
@@ -687,7 +710,7 @@ static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,
       h = 0;
       v++;
       if (v == 225u) {
-        if (!s_rdnmi_beam_off) snes->rdnmiPending = true;
+        if (!s_rdnmi_beam_off && !s_rdnmi_edge_timing) snes->rdnmiPending = true;
         snes_picture_field_boundary(snes);
       }
       if (v >= 262u) {
@@ -876,7 +899,13 @@ uint8_t snes_readReg(Snes* snes, uint16_t adr) {
       // value, but a hardware-correct read-clear costs one store and
       // is the right contract for game #2.)
       snes->inNmi = false;
-      snes->rdnmiPending = false;
+      /* The first read inside the edge hold returns 1 WITHOUT clearing.
+       * A subsequent read after H=6 returns 1 again, then clears normally.
+       * Omitting this can lengthen tight polling waits by many fields. */
+      bool held = s_rdnmi_edge_timing && !s_rdnmi_beam_off &&
+          snes->vPos == snes_rdnmi_line(snes) &&
+          snes->hPos >= 2u && snes->hPos < 6u;
+      if (!held) snes->rdnmiPending = false;
       return val;
     }
     case 0x4211: {
