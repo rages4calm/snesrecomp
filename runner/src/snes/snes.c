@@ -560,6 +560,10 @@ static void snes_picture_field_boundary(Snes *snes) {
     ppu_handleVblank(snes->ppu);
   }
   ppu_rasterFieldBoundary();
+  /* Optional field-edge input delivery: a staged next row becomes live here,
+   * at V225/H0, before the automatic read below latches. No-op unless a
+   * host staged one (see joypad.h). */
+  joypad_apply_field_edge(snes);
 }
 
 static uint32_t snes_advance_beam(Snes *snes, uint32_t clocks, bool check_irq,

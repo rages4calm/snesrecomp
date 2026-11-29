@@ -63,6 +63,9 @@ int HeadlessCapture_AudioFramesFor(uint32_t frame);
 /* Held-button word for the frame: pad 1 in bits 0..11, pad 2 in bits 12..23
  * (the runner's input word). */
 uint32_t HeadlessCapture_InputWord(uint32_t frame);
+/* The same word for a later frame, without consuming the schedule. `frame`
+ * must not precede the last frame passed to InputWord/Pad. */
+uint32_t HeadlessCapture_PeekInputWord(uint32_t frame);
 
 /* One seat's buttons (runner bit layout), seats 0..3: `<frame> [1..4:]BUTTONS`.
  * Frames must be requested in non-decreasing order. */

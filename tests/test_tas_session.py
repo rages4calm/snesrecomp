@@ -77,6 +77,7 @@ def test_initial_periodic_final_and_existing_evidence(session_exe, tmp_path):
     report = json.loads((tmp_path / "tas-session.json").read_text())
     assert report == {"schema": "snesrecomp tas session v1", "completed_frames": 5,
                       "requested_frames": 5, "success": True,
+                      "input_boundary": "host-frame",
                       "checkpoints": [{"frame": frame, "path": f"checkpoint_{frame:09d}.sav"}
                                       for frame in (0, 2, 4, 5)]}
     previous = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
@@ -211,3 +212,21 @@ def test_reference_continuation_preserves_live_vram_upload_ports(reference_host,
     path.write_bytes(old)
     result = run_reference(reference_host, tmp_path / "old-refused", rom, 3, "1 1:-\n", path)
     assert result.returncode != 0
+
+
+@pytest.mark.parametrize("mode,expected", [("host-frame", "host-frame"),
+                                           ("vblank-edge", "vblank-edge")])
+def test_input_boundary_is_acknowledged(session_exe, tmp_path, mode, expected):
+    env = environment(tmp_path)
+    env["SNESRECOMP_TAS_INPUT_BOUNDARY"] = mode
+    subprocess.run([session_exe], env=env, check=True)
+    report = json.loads((tmp_path / "tas-session.json").read_text())
+    assert report["success"] is True and report["input_boundary"] == expected
+
+
+def test_unknown_input_boundary_refuses(session_exe, tmp_path):
+    env = environment(tmp_path)
+    env["SNESRECOMP_TAS_INPUT_BOUNDARY"] = "vblank_edge"
+    assert subprocess.run([session_exe], env=env).returncode != 0
+    report = json.loads((tmp_path / "tas-session.json").read_text())
+    assert report["success"] is False

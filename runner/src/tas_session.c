@@ -8,7 +8,7 @@
 #define TAS_PATH_MAX 2048
 #define TAS_MAX_CUTS 100000u
 static struct {
-  bool active, failed, finished;
+  bool active, failed, finished, field_edge;
   uint32_t requested, completed, interval, count;
   uint32_t *cuts;
   char directory[TAS_PATH_MAX];
@@ -20,6 +20,16 @@ bool snes_tas_requested(void) {
   return p && *p;
 }
 bool snes_tas_failed(void) { return s_tas.failed; }
+
+/* SNESRECOMP_TAS_INPUT_BOUNDARY: host-frame (default) or vblank-edge. Parsed
+ * before the session begins so the host can refuse an unknown mode early. */
+int snes_tas_input_boundary(void) {
+  const char *m = getenv("SNESRECOMP_TAS_INPUT_BOUNDARY");
+  if (!m || !*m || !strcmp(m, "host-frame")) return SNES_TAS_INPUT_HOST_FRAME;
+  if (!strcmp(m, "vblank-edge")) return SNES_TAS_INPUT_VBLANK_EDGE;
+  return -1;
+}
+bool snes_tas_field_edge_input(void) { return snes_tas_active() && s_tas.field_edge; }
 bool snes_tas_active(void) {
   return s_tas.active && !s_tas.failed && !s_tas.finished;
 }
@@ -63,6 +73,9 @@ bool snes_tas_begin(uint32_t requested_frames, SnesTasSave save) {
   if (!requested_frames || !save || strlen(directory) >= sizeof s_tas.directory)
     return fail("bounded frame count, snapshot callback and output directory required");
   memcpy(s_tas.directory, directory, strlen(directory) + 1);
+  const int boundary = snes_tas_input_boundary();
+  if (boundary < 0) return fail("unknown SNESRECOMP_TAS_INPUT_BOUNDARY");
+  s_tas.field_edge = boundary == SNES_TAS_INPUT_VBLANK_EDGE;
   const char *every = getenv("SNESRECOMP_TAS_CHECKPOINT_EVERY");
   if (every && *every) {
     char *end;
@@ -102,8 +115,10 @@ bool snes_tas_finish(uint32_t completed_frames, bool success) {
   FILE *f = fopen(path, "wbx");
   if (!f) return fail("session report already exists or cannot be created");
   fprintf(f, "{\"schema\":\"snesrecomp tas session v1\",\"completed_frames\":%u,"
-          "\"requested_frames\":%u,\"success\":%s,\"checkpoints\":[",
-          completed_frames, s_tas.requested, success ? "true" : "false");
+          "\"requested_frames\":%u,\"success\":%s,\"input_boundary\":\"%s\","
+          "\"checkpoints\":[",
+          completed_frames, s_tas.requested, success ? "true" : "false",
+          s_tas.field_edge ? "vblank-edge" : "host-frame");
   for (uint32_t i = 0; i < s_tas.count; ++i)
     fprintf(f, "%s{\"frame\":%u,\"path\":\"checkpoint_%09u.sav\"}",
             i ? "," : "", s_tas.cuts[i], s_tas.cuts[i]);

@@ -922,6 +922,15 @@ void RtlSetPadState(int slot, uint16 buttons) {
 }
 
 uint16 RtlGetPadState(int slot) { return joypad_get_pad(slot); }
+
+/* See common_rtl.h. The row passes the same pad policy as RtlRunFrame's
+ * word, so an admitted TAS session keeps its exact recorded states. */
+static bool s_field_edge_staged;
+void RtlStageFieldEdgeInputs(uint32 next_inputs) {
+  s_field_edge_staged = true;
+  joypad_stage_field_edge_pads(rtl_filter_dpad((uint16)(next_inputs & 0xfff)),
+                               rtl_filter_dpad((uint16)((next_inputs >> 12) & 0xfff)));
+}
 void RtlSetPadConnected(int slot, int connected) {
   joypad_set_connected(slot, connected);
 }
@@ -1006,6 +1015,22 @@ bool RtlRunFrame(uint32 inputs) {
   // longjmp would dereference an uninitialized jmp_buf and crash.
   if (setjmp(g_watchdog_jmp) == 0) {
     g_rtl_game_info->run_frame();
+  }
+  /* A frame that staged a field-edge row must have crossed exactly one
+   * V225/H0 edge and installed it. The recorder's edge is V240 with
+   * overscan, which this hook does not model, so refuse that too. */
+  {
+    const bool edge_ok = joypad_field_edge_end_frame() != 0;
+    if (!edge_ok || (s_field_edge_staged && g_snes && g_snes->ppu &&
+                     PPU_overscan(g_snes->ppu))) {
+      s_field_edge_staged = false;
+      if (snes_tas_active()) {
+        fprintf(stderr, "[tas] field-edge input row was not delivered at exactly one "
+                        "non-overscan vblank edge\n");
+        return false;
+      }
+    }
+    s_field_edge_staged = false;
   }
   if (snes_tas_active() && (g_watchdog_tripped || g_fail)) return false;
 #ifdef SNES_COSIM

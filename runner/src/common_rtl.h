@@ -492,6 +492,14 @@ void RtlAudioRewindProducer(uint32_t cursor);
 #define RTL_MAX_PLAYERS 8
 
 void RtlSetPadState(int slot, uint16 buttons);
+/* Optional field-edge input delivery, for replaying a recorder that installs
+ * movie row N+1 at the start of vblank (bsnes/BizHawk: V225/H0) rather than
+ * where this host's frame returns. Call before RtlRunFrame(row N) with the
+ * packed word of row N+1; the beam installs it at the frame's vblank edge,
+ * before the automatic controller read latches. RtlRunFrame returns false in
+ * an active TAS session if that frame did not cross exactly one such edge.
+ * Hosts that never call this are unchanged. */
+void RtlStageFieldEdgeInputs(uint32 next_inputs);
 uint16 RtlGetPadState(int slot);
 void RtlSetPadConnected(int slot, int connected);
 int  RtlGetPadConnected(int slot);

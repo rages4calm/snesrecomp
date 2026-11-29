@@ -143,6 +143,7 @@ uint8_t joypad_read_port(struct Snes *snes, unsigned port) {
     (void)snes; (void)port; return 0;
 }
 void joypad_auto_read(struct Snes *snes) { (void)snes; }
+void joypad_apply_field_edge(struct Snes *snes) { (void)snes; }
 uint8_t joypad_auto_read_reg_addr(struct Snes *snes, uint16_t reg) {
     (void)snes; (void)reg; return 0;
 }

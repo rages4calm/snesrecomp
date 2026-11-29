@@ -92,6 +92,28 @@ void joypad_set_auto_read_latched(int enabled);
 /* $4218-$421F. reg is the register address. */
 uint8_t joypad_auto_read_reg_addr(struct Snes *snes, uint16_t reg);
 
+/*
+ * Opt-in field-edge input delivery (TAS replay). A recorder such as
+ * BizHawk/bsnes exits its frame at the start of the first vblank line
+ * (V225/H0 without overscan) and installs the next movie row before the core
+ * resumes, so every automatic-read tick of that vblank sees the new row. A
+ * host whose frame returns a few clocks after that edge stages the next row
+ * here; the beam walk installs it exactly at V225/H0, before the automatic
+ * read latches. Unused (nothing staged) leaves existing behaviour unchanged.
+ *
+ * The staged row is host delivery state, not machine state: a frame that
+ * stages must cross exactly one edge, so nothing is pending at any frame
+ * boundary (and therefore at any checkpoint). joypad_field_edge_end_frame
+ * reports a violation instead of letting it carry silently.
+ */
+void joypad_stage_field_edge_pads(uint16_t pad1, uint16_t pad2);
+/* Called by the beam walk at the vblank-start edge. */
+void joypad_apply_field_edge(struct Snes *snes);
+/* Returns 1 when the frame that staged crossed exactly one edge and consumed
+ * the staged row; 0 otherwise. Clears the per-frame bookkeeping either way. */
+int joypad_field_edge_end_frame(void);
+void joypad_field_edge_discard(void);
+
 /* Savestate chunk (format v8+). */
 void joypad_saveload(struct SaveLoadInfo *sli);
 /* Raw state for the netplay rollback digest — guest-visible shift/latch

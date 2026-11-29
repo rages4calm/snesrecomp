@@ -406,6 +406,15 @@ uint32_t HeadlessCapture_InputWord(uint32_t frame) {
   return (uint32_t)g_hc.held[0] | ((uint32_t)g_hc.held[1] << 12);
 }
 
+uint32_t HeadlessCapture_PeekInputWord(uint32_t frame) {
+  uint16_t held[4];
+  memcpy(held, g_hc.held, sizeof held);
+  for (int i = g_hc.next_step;
+       i < g_hc.step_count && g_hc.steps[i].frame <= (long)frame; i++)
+    held[g_hc.steps[i].pad] = g_hc.steps[i].buttons;
+  return (uint32_t)held[0] | ((uint32_t)held[1] << 12);
+}
+
 uint32_t HeadlessCapture_ExitFrame(void) {
   return g_hc.exit_frame > 0 ? (uint32_t)g_hc.exit_frame : 0;
 }

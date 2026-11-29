@@ -19,5 +19,10 @@ bool snes_tas_begin(uint32_t requested_frames, SnesTasSave save);
 bool snes_tas_frame(uint32_t completed_frames);
 bool snes_tas_finish(uint32_t completed_frames, bool success);
 bool snes_tas_failed(void);
+enum { SNES_TAS_INPUT_HOST_FRAME = 0, SNES_TAS_INPUT_VBLANK_EDGE = 1 };
+/* -1 for an unrecognised SNESRECOMP_TAS_INPUT_BOUNDARY value. */
+int snes_tas_input_boundary(void);
+/* True in an active session that delivers each next row at the vblank edge. */
+bool snes_tas_field_edge_input(void);
 
 #endif

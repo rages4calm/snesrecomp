@@ -4159,6 +4159,12 @@ int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **ar
     fprintf(stderr, "[tas] requires a bounded unpaused run without other scripts or one-shot states\n");
     return 2;
   }
+  if (snes_tas_input_boundary() < 0 ||
+      (!tas_mode && snes_tas_input_boundary() != SNES_TAS_INPUT_HOST_FRAME)) {
+    fprintf(stderr, "[tas] SNESRECOMP_TAS_INPUT_BOUNDARY must be host-frame or "
+                    "vblank-edge, and vblank-edge requires a TAS session\n");
+    return 2;
+  }
   if (tas_mode && !args.capture_out && !args.capture_wav) {
     args.capture_out = getenv("SNESRECOMP_TAS_DIR");
     args.capture_from = args.capture_to = args.exit_at_frame;
@@ -5410,6 +5416,11 @@ error_reading:;
     /* TAS owns both ordinary digital pad words. Physical devices, title
      * actions, debug overrides and input-transform mods cannot add a press. */
     if (tas_mode) inputs = (inputs & ~0xffffffu) | HeadlessCapture_InputWord(frameCtr + 1);
+    /* Vblank-edge delivery: the recorder installs row N+1 at this frame's
+     * V225/H0, a few clocks before the frame returns here. The script's
+     * end+1 line carries that one unsimulated lookahead row. */
+    if (tas_mode && snes_tas_field_edge_input())
+      RtlStageFieldEdgeInputs(HeadlessCapture_PeekInputWord(frameCtr + 2));
     double profile_start = ProfileStart();
     double guest_start = MonotonicSeconds();
     PushExtraSeats(frameCtr + 1);
