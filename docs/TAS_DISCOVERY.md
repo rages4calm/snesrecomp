@@ -226,6 +226,16 @@ is r043v/deepeel's position (its replays rarely stay in sync either), and it
 means discovery works on any port and with any recorder's movie, including
 ones snesrecomp cannot reproduce exactly.
 
+Sync still matters for what comes next. Every cut of the baseline seeds the
+random runs, and only a replay that stays on route gives cuts deep in the game,
+states random input would never reach on its own. Plok shows both sides. Its
+synced replay reached the credits with 23,359 observation keys and cuts along
+the whole route. With the wrong input boundary it left the route at frame 433:
+it still kept 11,882 keys, but every later cut was the game paused in stage
+one. A speedrun is also made to finish fast, not to visit everything, so it
+skips content that only the random runs from its cuts, or further movies (a
+100% run beside an any% run), will reach.
+
 Two reports describe the baseline replay; neither gates coverage:
 
 - `receipts/baseline.stagnation.json` measures novelty per checkpoint segment
