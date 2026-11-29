@@ -4159,10 +4159,16 @@ int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **ar
     fprintf(stderr, "[tas] requires a bounded unpaused run without other scripts or one-shot states\n");
     return 2;
   }
+  /* Vblank-edge delivery runs in a TAS session, or for plain --input-script
+   * playback (a visible, audible replay of a qualified movie). The latter
+   * has no session report or checkpoints; the script then owns both pads. */
+  const bool script_field_edge = !tas_mode &&
+      snes_tas_input_boundary() == SNES_TAS_INPUT_VBLANK_EDGE;
   if (snes_tas_input_boundary() < 0 ||
-      (!tas_mode && snes_tas_input_boundary() != SNES_TAS_INPUT_HOST_FRAME)) {
+      (script_field_edge && !(args.input_script && *args.input_script))) {
     fprintf(stderr, "[tas] SNESRECOMP_TAS_INPUT_BOUNDARY must be host-frame or "
-                    "vblank-edge, and vblank-edge requires a TAS session\n");
+                    "vblank-edge, and vblank-edge requires a TAS session or "
+                    "--input-script\n");
     return 2;
   }
   if (tas_mode && !args.capture_out && !args.capture_wav) {
@@ -5415,11 +5421,12 @@ error_reading:;
 #endif
     /* TAS owns both ordinary digital pad words. Physical devices, title
      * actions, debug overrides and input-transform mods cannot add a press. */
-    if (tas_mode) inputs = (inputs & ~0xffffffu) | HeadlessCapture_InputWord(frameCtr + 1);
+    if (tas_mode || script_field_edge)
+      inputs = (inputs & ~0xffffffu) | HeadlessCapture_InputWord(frameCtr + 1);
     /* Vblank-edge delivery: the recorder installs row N+1 at this frame's
      * V225/H0, a few clocks before the frame returns here. The script's
      * end+1 line carries that one unsimulated lookahead row. */
-    if (tas_mode && snes_tas_field_edge_input())
+    if ((tas_mode && snes_tas_field_edge_input()) || script_field_edge)
       RtlStageFieldEdgeInputs(HeadlessCapture_PeekInputWord(frameCtr + 2));
     double profile_start = ProfileStart();
     double guest_start = MonotonicSeconds();
@@ -5436,7 +5443,7 @@ error_reading:;
     bool frame_completed = true;
     {
       const uint32 word = lua_bridge_frame_start(inputs | GetActiveControllers() | debug_server_get_controller_active_mask());
-      if (tas_mode || g_turbo || !snes_runahead_run_frame(word))
+      if (tas_mode || script_field_edge || g_turbo || !snes_runahead_run_frame(word))
         frame_completed = RtlRunFrame(word);
       else
         runahead_captured = true;   /* it rasterised the speculated frame */
