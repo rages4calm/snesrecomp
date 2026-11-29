@@ -17,6 +17,17 @@ and the owner's PC Engine checkpoint workflow. This new SNES implementation
 uses the runner's existing inputs, snapshots and coverage contracts. No code
 from the r043v projects is copied or linked.
 
+The reviewed deepeel revision has no SNES backend. Its
+[movie compatibility settings](https://github.com/r043v/deepeel/blob/31528c68dacd4fb5e4fd429a10156f56b2dc8e3b/docs/m0boy-fidelite.fr.md#r%C3%A9glages-de-synchronisation-de-film--dans-deepeel-pas-dans-m0boy)
+are recorder/backend specific, and its
+[desync comparator](https://github.com/r043v/deepeel/blob/31528c68dacd4fb5e4fd429a10156f56b2dc8e3b/src/core/desync.c)
+locates the first differing frame and state block. These are useful design
+references, not a ready-made SNES timing profile. m0boy's SNES sweep separately
+requires native/interpreted run hashes **and cycles** to agree. The visual map
+consumes coverage evidence; it is not a replay-timing dependency. SNESRecomp's
+existing co-simulation and coverage facilities should supply the corresponding
+evidence before adding another representation.
+
 ## Import inputs
 
 Use the original movie file and your own matching ROM. Videos can guide route
@@ -42,8 +53,18 @@ A, X, L, R. Recording offsets start at zero; exported host script frames start
 at one. Lag input rows remain frames rather than being filtered out.
 
 **Import is not TAS synchronization.** Core timing, lag, initialization and
-input latch behavior require a separate comparison with the original emulator
-before claiming the movie route, timing or ending.
+input latch behavior require separate qualification against the original
+movie's reference evidence before claiming its route, timing or ending.
+The discovery controller does not execute an external emulator.
+
+Before presenting a successful TAS demonstration, keep the original input
+timeline unchanged and check its observable milestones and ending against the
+published reference. Compare the same route on SNESRecomp's interpreted and
+compiled paths, then verify checkpoint continuations within each build.
+Matching continuations prove repeatability within a build; they cannot detect
+an error shared by both executions. A playable board or a retimed recording
+does not establish synchronization with the original TAS. Preserve any derived
+diagnostic recording separately and label its transformation.
 
 ## Build and run
 
@@ -75,6 +96,17 @@ overrides such as `SNES_MULTITAP` and Lua ports are not inherited. Native TAS
 preserves opposite-direction button combinations exactly; ordinary input keeps
 its existing filtering policy.
 
+Whole-program ports which enable automatic controller reads can opt into
+retained `$4218–$421F` results by calling `joypad_set_auto_read_latched(1)` from
+their initialization hook. Configure this identically for every peer before
+loading states. The beam driver performs the automatic read; the API selects
+how its results are read. It preserves the last automatic result after host
+input changes, including a one-frame button release. It does not implement
+intermediate serial shifts during the busy interval. The default retains the
+existing two-pad live-read behavior, and the policy is build/host setup rather
+than serialized guest state. Other hosts must drive `joypad_auto_read` at their
+own automatic-read event before opting in.
+
 The whole recording is the default baseline. `--baseline-frames` selects a
 prefix. `--process-timeout` must cover the baseline and individual chunks on
 your host. `--max-trials` bounds new trials in one invocation.
@@ -87,6 +119,15 @@ after a load. Native snapshots retain the title's `RtlSaveSnapshot` guards;
 unsupported snapshot points refuse. Interpreter states have a separate format.
 States are bound to the exact host/ROM/config/dependencies by the controller;
 they cannot be transferred between native/reference builds or foreign emulators.
+
+Reference TAS states use version 2 to retain live PPU port/write latches in
+addition to the rendered picture state. The beam host uses a separate TAS-only
+`beam-frame-tas-state-v2` contract which also retains live raster generation
+epochs. Ordinary `beam-frame-state-v1` snapshots keep their existing layout and
+behavior; incompatible contracts refuse before loading. Native TAS discovery
+drains the DSP output ring deterministically without the device-clock host
+resampler. TAS WAV capture refuses until resampler continuation is supported;
+ordinary playback and non-TAS WAV capture keep their existing paths.
 
 By default each baseline cut is restored in a fresh host, and the exact next
 movie segment is replayed. The complete resulting state must match the next
@@ -174,5 +215,16 @@ The full importer/controller/session path, audit and resume are exercised.
 python -m pytest tests/test_tas_inputs.py tests/test_tas_replay.py tests/test_tas_session.py tests/test_coverage_replay.py
 ```
 
-These are authored/internal tests. A real-game movie route, foreign-core sync
-and a rebuilt native title's fallback behavior remain separate qualifications.
+These are authored/internal tests. Private Tic-Tac-Toe consumer tests have also
+exercised real compiled execution, fallback capture, retained controller results
+and exact checkpoint continuation. Alternate-input trials exposed additional
+observations, but those are discovery evidence rather than verified native
+promotions.
+
+The published 681-frame Hard-mode Tic-Tac-Toe movie is **not synchronized**:
+the unchanged input stream still ends at the title screen. Its Start press
+precedes this consumer's first Start poll by roughly 45 frames. A separately
+labeled neutral lead-in and an authored held-input controller probe reach game
+play, but neither qualifies the published TAS route or its ending. Baseline
+timing and interpreted-versus-compiled agreement must be resolved before
+presenting that movie as a successful TAS demonstration.

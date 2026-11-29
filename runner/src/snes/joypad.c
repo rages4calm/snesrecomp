@@ -25,6 +25,12 @@ typedef struct SnesJoypads {
 } SnesJoypads;
 
 static SnesJoypads g_jp;
+static int s_auto_read_latched;
+
+void joypad_set_auto_read_latched(int enabled)
+{
+    s_auto_read_latched = enabled != 0;
+}
 
 void joypad_reset_state(void)
 {
@@ -350,14 +356,14 @@ uint8_t joypad_auto_read_reg_addr(Snes *snes, uint16_t reg)
     slot = (int)((reg - 0x4218u) >> 1);
 
     /*
-     * With no multitap anywhere, answer exactly as the pre-multitap runner
-     * did: straight from the live pad state, with no dependence on whether
-     * the automatic-read handshake has run yet. Every shipping two-player
-     * port is on this path, and it must not acquire a new failure mode
+     * Unless a host opts into retained results, with no multitap answer as
+     * the pre-multitap runner did: straight from live pad state, independent
+     * of whether the automatic-read handshake has run yet. Existing ports
+     * stay on this path and must not acquire a new failure mode
      * (a game that reads $4218 without enabling automatic read used to get
      * live data and would otherwise start getting zeroes).
      */
-    if (!g_jp.tap[0] && !g_jp.tap[1]) {
+    if (!s_auto_read_latched && !g_jp.tap[0] && !g_jp.tap[1]) {
         switch (slot) {
         case 0:
             return joypad_auto_read_reg(

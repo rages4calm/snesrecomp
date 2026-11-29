@@ -258,7 +258,8 @@ def execute_chunk(root, config, name, runs, *, seed=None, checkpoint_every=0, ti
         command += ["--load-state", "{run}/start.sav"]
     env = {**config["launch_environment"], "SNESRECOMP_TAS_DIR": "{run}",
            "SNESRECOMP_TAS_CHECKPOINT_EVERY": str(checkpoint_every),
-           "SNESRECOMP_SAVE_ROOT": "{run}/saves", "SDL_AUDIODRIVER": "dummy"}
+           "SNESRECOMP_SAVE_ROOT": "{run}/saves", "SDL_AUDIODRIVER": "dummy",
+           "SDL_VIDEODRIVER": "dummy"}
     case = dict(command=command, env=env, environment_allowlist=[], copies=copies, files=files,
                 rom_sha256=config["rom"]["sha256"], route=name,
                 timeout=timeout or config["limits"]["process_timeout"], process_deadline=deadline)

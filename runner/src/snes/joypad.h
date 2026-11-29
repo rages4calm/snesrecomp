@@ -83,6 +83,12 @@ uint8_t joypad_read_port(struct Snes *snes, unsigned port);
  * the automatic read completes.
  */
 void joypad_auto_read(struct Snes *snes);
+/* Opt-in result-latch policy for whole-program hosts. Configure at startup,
+ * identically for every peer. The default preserves existing two-pad live
+ * reads. Enabled reads retain the most recent automatic-read result even
+ * after the host releases a button. This does not model the intermediate
+ * serial bits while automatic read is busy. Host policy is not saved state. */
+void joypad_set_auto_read_latched(int enabled);
 /* $4218-$421F. reg is the register address. */
 uint8_t joypad_auto_read_reg_addr(struct Snes *snes, uint16_t reg);
 
