@@ -36,6 +36,16 @@
 
 #include "beam_frame_driver.h"
 
+/* snesrecomp-tas-profile:begin -- tools/tas_setup.py apply writes a
+ * published movie's recorder profile here; keep the markers. */
+static void GameTasProfile(void) {}
+/* snesrecomp-tas-profile:end */
+
+static void GameInitialize(void)
+{
+    GameTasProfile();
+}
+
 void GameRunOneFrame(void)
 {
     snes_beam_frame_driver_run_frame();
@@ -57,7 +67,7 @@ void GameSessionReset(void)
 
 const RtlGameInfo kGameInfo = {
     .title = "@CATALOG_SLUG@",
-    .initialize = NULL,
+    .initialize = &GameInitialize,
     .run_frame = &GameRunOneFrame,
     .draw_ppu_frame = &GameDrawPpuFrame,
     .save_name_prefix = "save",

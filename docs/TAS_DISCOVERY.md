@@ -141,6 +141,22 @@ set from the title's initialization hook before any state loads:
 | `snes_set_dma_fetch_exact(true)` | A general DMA runs at the edge after the next opcode fetch and pads to that second cycle's speed (8 in slow banks, 6 after a one-byte opcode). |
 | `snes_set_hdma_cycle_exact(true)` | HDMA init/run cost: 8-clock start alignment, 8 + transfers, then padding to the interrupted cycle's speed, at the cycle after the one that notices it (run at H=1104, init at line 0 H=12+(line&7)); a port read after that point inside the same instruction waits for it. |
 
+`tools/tas_setup.py` applies this from the movie itself. It reads the
+imported recording's core and sync settings, then refuses any recorder other
+than BizHawk's libsnes BSNES core (a later bsnes, Snes9x, Faust or lsnes movie
+would desync for reasons unrelated to the port):
+
+```sh
+python tools/tas_setup.py profile .local/recording.json          # print the switches
+python tools/tas_setup.py apply .local/recording.json --project . # write them
+```
+
+`apply` fills the `snesrecomp-tas-profile` block that new projects' scaffolded
+`src/game_rtl.c` carries (an older port adds the printed block and calls
+`GameTasProfile()` from its `.initialize` hook). It covers power-on RAM and an
+empty second port from the movie's settings. Run with
+`SNESRECOMP_TAS_INPUT_BOUNDARY=vblank-edge`.
+
 The cycle-edge rules use the interpreter's ordered bus cycles (it reports each
 read, write and internal cycle in hardware order). Compiled code and parked
 time fall back to the default timing.
@@ -156,6 +172,16 @@ port traffic, SPC timer registers), `SNESRECOMP_DMA_LOG=1`,
 `SNESRECOMP_FRAME_STATE_TRACE=<file>`. Compare NMI traces first: the first
 frame whose NMI lands on a different PC or clock bounds the search, and an
 instruction trace of that frame names the first cycle that differs.
+
+`python tools/tas_setup.py locate nmi --reference ref.csv --ours ours.csv` reports
+the first NMI that differs, and the instruction-trace frames to capture next.
+`locate frames --reference DIR --ours DIR` compares scene cuts (to and from
+black) between two frame captures, for example a reference encode's frames.
+This is coarser, and needs Pillow. `python tools/tas_setup.py watch RUN_DIR`
+reports a running replay's frame and checkpoint progress. It exits 0 when the
+log records a clean exit, 1 on any other exit, and 2 with the last log lines
+when nothing in the run directory changes for `--stall-seconds` (default 120).
+That way a paused or hung replay is noticed before the window closes.
 
 The whole recording is the default baseline. `--baseline-frames` selects a
 prefix. `--process-timeout` must cover the baseline and individual chunks on
