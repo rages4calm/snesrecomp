@@ -209,6 +209,7 @@ void snes_catchupApu(Snes *snes) { (void)snes; ++g_relative_syncs; }
 /* No HDMA in these fixtures: nothing is ever owed. */
 uint32_t snes_hdma_settle(void) { return 0; }
 void snes_set_cpu_cycle_source(const SnesCpuCycleSource *source) { (void)source; }
+bool snes_cycle_edge_near(const Snes *snes, uint64_t from, uint64_t to) { (void)snes; (void)from; (void)to; return false; }
 void snes_sync_master_clock(Snes *snes, uint64_t master_clock) {
     if (g_test_irq_master && master_clock >= g_test_irq_master)
         snes->inIrq = true;

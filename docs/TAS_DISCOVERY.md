@@ -158,8 +158,12 @@ empty second port from the movie's settings. Run with
 `SNESRECOMP_TAS_INPUT_BOUNDARY=vblank-edge`.
 
 The cycle-edge rules use the interpreter's ordered bus cycles (it reports each
-read, write and internal cycle in hardware order). Compiled code and parked
-time fall back to the default timing.
+read, write and internal cycle in hardware order). A region-paced compiled
+instruction that one of those edges falls inside is replayed once by the
+interpreter without side effects (reads from a scratch CPU copy, writes
+dropped) to recover the same cycle order, and the beam is synced at its end.
+Compiled instructions never touch MMIO, which stays interpreted. Aggregate
+compiled code and parked time fall back to the default timing.
 
 These traces locate a desync against a reference core. Each is inert unless
 set: `SNESRECOMP_NMI_PC_TRACE=<file>` (frame, interrupted PC and master clock
@@ -321,4 +325,6 @@ delivery the same build ends in Normal mode.
 The published 26-minute Plok! movie (TASVideos 4365M, BizHawk 2.5.2 BSNES core,
 94,999 NMIs) replays to the end credits on an interpreted port with the full
 recorder profile above. Every NMI lands on the same PC at the same master clock
-as a bsnes 0.87 reference build for the whole run.
+as a bsnes 0.87 reference build for the whole run. Hybrid builds generated
+with region pacing from static analysis plus a coverage capture hold the same
+lockstep for all 94,866 frames.

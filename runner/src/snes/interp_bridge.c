@@ -962,7 +962,10 @@ static void bridge_aot_instruction_boundary(CpuState *cpu) {
 /* Region-paced code reports each boundary immediately before it polls
  * interp_bridge_lle_master_deadline_reached. Mark its clock for the H/V IRQ
  * deadline, which only such a poll may take. */
+static void aot_dry_finish(CpuState *cpu);
+static int s_aot_dry_pending;
 static void bridge_aot_boundary_hook(CpuState *cpu) {
+    if (s_aot_dry_pending) aot_dry_finish(cpu);
     bridge_aot_instruction_boundary(cpu);
     if (s_irq_next_latch) {
         s_aot_boundary_master = cpu->master_cycles;
@@ -1571,8 +1574,64 @@ static uint32_t aot_resume_return_pc(CpuState *cpu, uint16_t entry_s, uint8_t hr
  * judges the last instruction before an interrupt needs every one), and
  * SNESRECOMP_CYC_WATCH's line with the start clock (the interpreter's
  * `start=`). */
+/* A compiled instruction near an exact-rule cycle edge: the interpreter
+ * replays it once without side effects (reads from a scratch copy of the
+ * CPU, writes dropped) to record its bus cycles in hardware order, so the
+ * HDMA and automatic-read rules see the same grid an interpreted
+ * instruction gives them. Compiled instructions never touch MMIO (those
+ * stay interpreted), so their reads have no device side effects. */
+static uint64_t s_aot_dry_end;
+static uint8_t aot_dry_read(void *mem, uint32_t adr) {
+    const unsigned speed = bridge_region_speed(adr);
+    cyc_add(speed); blk_add(speed - 4u); blk_add(4u);
+    return cpu_read8((CpuState *)mem, (uint8)(adr >> 16), (uint16)adr);
+}
+static void aot_dry_write(void *mem, uint32_t adr, uint8_t val) {
+    (void)mem; (void)val;
+    const unsigned speed = bridge_region_speed(adr);
+    cyc_add(speed); blk_add(speed);
+}
+static void aot_dry_idle(void *mem) { (void)mem; cyc_add(6u); blk_add(6u); }
+static void aot_dry_cycles(const CpuState *cpu, uint32_t pc16) {
+    CpuState scratch = *cpu;
+    Interp816 in;
+    memset(&in, 0, sizeof in);
+    in.mem = &scratch;
+    in.read = aot_dry_read;
+    in.write = aot_dry_write;
+    in.idle = aot_dry_idle;
+    sync_cpu_to_interp(cpu, &in);
+    in.pc = (uint16_t)pc16;
+    blk_begin(cpu->master_cycles);
+    (void)interp816_runOpcode(&in);
+    s_aot_dry_end = s_blk_base + s_blk_pos;
+    s_next_pc24 = ((uint32_t)in.k << 16) | in.pc;
+    s_aot_dry_pending = 1;
+}
+/* At the compiled instruction's end: publish the replayed cycles exactly as
+ * an interpreted instruction does, settle any HDMA they decide, and run the
+ * beam to here so an edge inside the instruction is taken on that grid. */
+static void aot_dry_finish(CpuState *cpu) {
+    s_aot_dry_pending = 0;
+    if (!g_snes) return;
+    const uint64_t m = cpu->master_cycles;
+    if (m != s_aot_dry_end && m != s_aot_dry_end + 40u) return;  /* + DRAM refresh */
+    s_next_valid = 1;
+    s_next_start = m;
+    s_next_cpu = cpu;
+    const uint32_t owed = snes_hdma_settle();
+    if (owed) {
+        cpu->master_cycles += owed;
+        s_next_start = cpu->master_cycles;
+    }
+    snes_sync_master_clock(g_snes, cpu->master_cycles);
+}
+
 void cpu_aot_insn_begin(const CpuState *cpu, uint32_t pc16) {
     const uint32_t pc24 = ((uint32_t)cpu->PB << 16) | (pc16 & 0xFFFF);
+    s_aot_dry_pending = 0;
+    if (g_snes && snes_cycle_edge_near(g_snes, cpu->master_cycles, cpu->master_cycles + 160u))
+        aot_dry_cycles(cpu, pc16);
     if (g_interp_bridge_pc_hook)
         g_interp_bridge_pc_hook(pc24, cpu->m_flag ? 1 : 0, cpu->x_flag ? 1 : 0);
     static int on = -1;

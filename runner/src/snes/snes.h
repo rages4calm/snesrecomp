@@ -236,6 +236,9 @@ void snes_set_hdma_cycle_exact(bool enabled);
 /* After an interpreted instruction: the time still owed by an HDMA run whose
  * interrupted CPU cycle it decided (0 if none, or not reached yet). */
 uint32_t snes_hdma_settle(void);
+/* Whether an exact-rule cycle edge (HDMA init/run, V=225 automatic read)
+ * falls in [from, to]. False unless one of those rules is enabled. */
+bool snes_cycle_edge_near(const Snes *snes, uint64_t from, uint64_t to);
 /* During an interpreted access at `access`: the HDMA stall bsnes 0.87 puts
  * before that access within the same instruction (0 if none). */
 uint32_t snes_hdma_stall_before(Snes *snes, uint64_t access);

@@ -275,6 +275,25 @@ uint32_t snes_hdma_stall_before(Snes *snes, uint64_t access) {
   if (work < 18u) return 0;
   return snes_hdma_charge(work - 18u, edge, speed, due);
 }
+/* Whether a cycle-edge event of the exact rules (an HDMA init/run, or V=225's
+ * first automatic-read tick) falls in [from, to]: compiled code reconstructs
+ * an instruction's cycles only when one does. */
+bool snes_cycle_edge_near(const Snes *snes, uint64_t from, uint64_t to) {
+  if (!snes || !(s_hdma_cycle_exact || s_hvbjoy_bsnes087)) return false;
+  uint64_t line = snes->beamMasterLast - snes->hPos;
+  uint32_t v = snes->vPos;
+  bool parity = snes->fieldParity;
+  for (int guard = 0; guard < 320 && line <= to; guard++) {
+    if (s_hdma_cycle_exact && !snes->hdmaBeamOff) {
+      if (v < 225u && line + 1104u >= from && line + 1104u <= to) return true;
+      if (v == 0u && line + 12u + (line & 7u) >= from && line + 12u + (line & 7u) <= to) return true;
+    }
+    if (s_hvbjoy_bsnes087 && v == 225u && line + 16u >= from && line <= to + 16u) return true;
+    line += snes_line_clocks(snes, v, parity);
+    if (++v >= 262u) { v = 0; parity = !parity; }
+  }
+  return false;
+}
 uint32_t snes_hdma_settle(void) {
   if (!s_hdma_pending) return 0;
   uint64_t edge; unsigned speed;
