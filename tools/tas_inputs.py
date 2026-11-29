@@ -28,7 +28,15 @@ MAX_MOVIE_BYTES = 16 * 1024 * 1024
 MAX_EXPANDED_BYTES = 32 * 1024 * 1024
 MAX_RECORDING_BYTES = 64 * 1024 * 1024
 MAX_ROM_BYTES = 64 * 1024 * 1024
-COHORTS = ("random", "recorded_segments", "random_no_menu")
+COHORTS = ("random", "recorded_segments", "random_no_menu", "random_no_start")
+# Input timing patterns. "block": one press per hold_frames block (the original
+# schedule). "deepeel": r043v/deepeel's campaign pattern (src/explore/campaign.h
+# at 0d81175: CAMP_RANDOM_HOLD 32) -- presses last hold_frames (8 there), one
+# block in 32 holds its press for 0.5-4 s, and recorded segments run 5 s.
+PATTERNS = ("block", "deepeel")
+LONG_EVERY = 32
+LONG_MIN, LONG_MAX = 30, 240
+SEGMENT_FRAMES = 300
 GENERATOR = "snes-sha256-counter-input-v1"
 BUTTONS = ("B", "Y", "Select", "Start", "Up", "Down", "Left", "Right", "A", "X", "L", "R")
 BUTTON_BITS = {name: 1 << index for index, name in enumerate(BUTTONS)}
@@ -436,20 +444,56 @@ class Timeline:
         return runs
 
 
-def generate_runs(timeline, cohort, seed, start_frame, frames, hold_frames=30):
+def _block_raw(seed, cohort, block):
+    return hashlib.sha256(GENERATOR.encode("ascii") + b"\0" + seed.to_bytes(8, "little") +
+                          cohort.encode("ascii") + b"\0" + block.to_bytes(8, "little")).digest()
+
+
+def _pad_masks(raw, ports, cohort):
+    masks = [int.from_bytes(raw[pad * 2:pad * 2 + 2], "little") & 4095 for pad in range(ports)]
+    if cohort == "random_no_menu":
+        masks = [mask & ~12 for mask in masks]       # neither Select nor Start
+    elif cohort == "random_no_start":
+        masks = [mask & ~8 for mask in masks]        # never Start
+    return masks
+
+
+def _deepeel_masks(timeline, cohort, seed, frame, hold_frames):
+    """Pad masks at one frame: the block's own press, unless a long hold that
+    began in one of the preceding blocks still covers this frame. Derived from
+    the frame alone, so chunking cannot change it."""
+    block = frame // hold_frames
+    lookback = (LONG_MAX + hold_frames - 1) // hold_frames
+    for start in range(block, max(-1, block - lookback - 1), -1):
+        raw = _block_raw(seed, cohort, start)
+        if raw[8] % LONG_EVERY == 0:
+            length = LONG_MIN + int.from_bytes(raw[9:11], "little") % (LONG_MAX - LONG_MIN + 1)
+            if start * hold_frames <= frame < start * hold_frames + length:
+                return _pad_masks(raw, timeline.ports, cohort)
+    return _pad_masks(_block_raw(seed, cohort, block), timeline.ports, cohort)
+
+
+def generate_runs(timeline, cohort, seed, start_frame, frames, hold_frames=30, pattern="block"):
     """Generate ordinary inputs identically regardless of chunk boundaries."""
     if not isinstance(timeline, Timeline):
         timeline = Timeline(timeline)
     _require(cohort in COHORTS, "Unsupported input cohort")
+    _require(pattern in PATTERNS, "Unsupported input pattern")
     _integer(seed, (1 << 64) - 1, "random seed")
     _integer(start_frame, MAX_FRAMES - 1, "generated start")
     _integer(frames, MAX_FRAMES - start_frame, "generated frames", 1)
     _integer(hold_frames, MAX_FRAMES, "hold frames", 1)
     result = []
+    if pattern == "deepeel":
+        if cohort == "recorded_segments":
+            hold_frames = SEGMENT_FRAMES
+        else:
+            for frame in range(start_frame, start_frame + frames):
+                _append(result, 1, _deepeel_masks(timeline, cohort, seed, frame, hold_frames))
+            return result
     while frames:
         block, within = divmod(start_frame, hold_frames)
-        raw = hashlib.sha256(GENERATOR.encode("ascii") + b"\0" + seed.to_bytes(8, "little") +
-                             cohort.encode("ascii") + b"\0" + block.to_bytes(8, "little")).digest()
+        raw = _block_raw(seed, cohort, block)
         take = min(frames, hold_frames - within)
         if cohort == "recorded_segments":
             source = (int.from_bytes(raw[:8], "little") + within) % timeline.frame_count
@@ -461,11 +505,7 @@ def generate_runs(timeline, cohort, seed, start_frame, frames, hold_frames=30):
                 left -= length
                 source = 0
         else:
-            masks = [int.from_bytes(raw[pad * 2:pad * 2 + 2], "little") & 4095
-                     for pad in range(timeline.ports)]
-            if cohort == "random_no_menu":
-                masks = [mask & ~12 for mask in masks]
-            _append(result, take, masks)
+            _append(result, take, _pad_masks(raw, timeline.ports, cohort))
         start_frame += take
         frames -= take
     return result

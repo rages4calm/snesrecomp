@@ -4,6 +4,13 @@
 The controller supplies ordinary controller inputs only. Coverage is evidence
 of observed fallback work, not permission to promote generated code. Each
 chunk uses a fresh process and a genuine checkpoint; no foreign state is read.
+
+Discovery never requires sync with the movie's recorder. Coverage is whatever
+this build actually executed, so a replay that drifts off the published route
+still contributes everything it ran: the movie is always replayed to its end.
+A long stretch with nothing new is reported as "probably desynced or
+incompatible" (r043v/deepeel's stagnation rule), and exact sync against a
+reference trace is an optional, separately reported qualification.
 """
 from __future__ import annotations
 
@@ -21,12 +28,20 @@ if __package__ in (None, ""):
 
 from tools.coverage_replay import run_case
 from tools.tier2_ingest import audit as coverage_audit
-from tools.tas_inputs import (Timeline, export_script, generate_runs,
+from tools.tas_inputs import (PATTERNS, Timeline, export_script, generate_runs,
                               load_recording, script_lines, write_recording)
+from tools.tas_setup import locate_nmi
 from v2.coverage_profile import load_profiles, row_key
 
 FORMAT = "snes-tas-discovery-1"
-COHORTS = ("random", "recorded_segments", "random_no_menu")
+# Four runs per cut, split as deepeel's campaign (CAMP_RANDOM_RUNS 4; of them
+# CAMP_RANDOM_NO_START 2 never press Start and CAMP_RANDOM_NO_SELECT 1 of those
+# never presses Select either). deepeel's other runs replay random 5 s movie
+# segments or random pads; here that is one of each.
+COHORTS = ("random", "recorded_segments", "random_no_menu", "random_no_start")
+# deepeel CAMP_MOVIE_STALL: movie frames with nothing new before a baseline
+# replay is reported as probably desynced or incompatible (10 min of game time).
+MOVIE_STALL_FRAMES = 36000
 MAX_JSON = 64 * 1024 * 1024
 MAX_FRAMES = 10_000_000
 BASE_ENVIRONMENT = {"path", "systemroot", "windir", "temp", "tmp", "comspec", "pathext",
@@ -114,6 +129,11 @@ def validate_limits(limits):
         raise ValueError("Process timeout and wall cap must be positive")
     if limits["min_wall_seconds"] > limits["max_wall_seconds"]:
         raise ValueError("Wall minimum exceeds wall cap")
+    # Added after schema-1 experiments existed; absent means the old behaviour.
+    if "movie_stall_frames" in limits:
+        positive(limits["movie_stall_frames"], "movie_stall_frames")
+    if limits.get("input_pattern", "block") not in PATTERNS:
+        raise ValueError("Invalid input_pattern")
 
 
 def bound_inputs(config):
@@ -125,10 +145,12 @@ def bound_inputs(config):
 
 def initialize(root, recording_path, rom, host, *, host_kind="reference", host_args=(),
                dependencies=(), host_config=None, baseline_frames=None,
-               checkpoint_frames=600, trials_per_cohort=4, chunk_frames=300,
-               min_frames=600, stagnation_frames=600, max_frames=3600,
-               min_wall_seconds=0, max_wall_seconds=300, process_timeout=120,
-               hold_frames=30, random_seed=1, verify_checkpoints=True):
+               checkpoint_frames=300, trials_per_cohort=1, chunk_frames=300,
+               min_frames=3600, stagnation_frames=600, max_frames=36000,
+               min_wall_seconds=0, max_wall_seconds=600, process_timeout=120,
+               hold_frames=8, input_pattern="deepeel", movie_stall_frames=MOVIE_STALL_FRAMES,
+               random_seed=1, verify_checkpoints=True, sync_reference=None,
+               input_boundary="host-frame"):
     root = Path(root).resolve()
     value = load_recording(recording_path, rom)
     timeline = Timeline(value)
@@ -137,7 +159,8 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
                   chunk_frames=chunk_frames, min_frames=min_frames,
                   stagnation_frames=stagnation_frames, max_frames=max_frames,
                   min_wall_seconds=min_wall_seconds, max_wall_seconds=max_wall_seconds,
-                  process_timeout=process_timeout, hold_frames=hold_frames)
+                  process_timeout=process_timeout, hold_frames=hold_frames,
+                  input_pattern=input_pattern, movie_stall_frames=movie_stall_frames)
     validate_limits(limits)
     positive(random_seed, "random_seed", (1 << 64) - 1, zero=True)
     if limits["baseline_frames"] > timeline.frame_count:
@@ -147,6 +170,12 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
         raise ValueError("Experiment exceeds 1001 checkpoints or 100000 trials; use a larger checkpoint interval")
     if host_kind not in ("reference", "desktop"):
         raise ValueError("Unknown host kind")
+    if input_boundary not in ("host-frame", "vblank-edge"):
+        raise ValueError("Unknown input boundary")
+    if input_boundary != "host-frame" and host_kind != "desktop":
+        raise ValueError("vblank-edge input delivery needs the desktop host")
+    if sync_reference is not None and host_kind != "desktop":
+        raise ValueError("A sync reference needs the desktop host, which writes the NMI trace")
     # Host launch flags controlling state, input and output belong to this
     # controller. Reject attempts to accidentally create two competing routes.
     reserved = ("--rom", "--input", "--input-script", "--script", "--frames", "--exit-at-frame",
@@ -167,7 +196,10 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
                   controller={name: digest(Path(__file__).with_name(name))
                               for name in ("tas_replay.py", "tas_inputs.py", "coverage_replay.py", "tier2_ingest.py")},
                   coverage_reader=digest(Path(__file__).resolve().parents[1] / "recompiler/v2/coverage_profile.py"),
-                  scope="Input discovery only; no foreign-core TAS sync, completion, hardware or native qualification.")
+                  sync_reference=file_pin(sync_reference) if sync_reference else None,
+                  input_boundary=input_boundary,
+                  scope="Input discovery only; sync with the recorder is not required and is only reported "
+                        "when a reference trace is bound. No completion, hardware or native qualification.")
     if config["rom"]["sha256"] != value["source"]["sha256"]:
         raise ValueError("Recording source mismatch")
     root.mkdir(parents=True, exist_ok=False)
@@ -187,6 +219,8 @@ def open_experiment(root):
         raise ValueError("Unsupported TAS discovery experiment")
     validate_limits(config["limits"])
     bound_inputs(config)
+    if config.get("sync_reference"):
+        check_pin(config["sync_reference"])
     for name, expected in config["controller"].items():
         if digest(Path(__file__).with_name(name)) != expected:
             raise ValueError("Controller changed; create a new experiment")
@@ -225,13 +259,35 @@ def profile_for(root, config, run_path):
     return profile
 
 
-def execute_chunk(root, config, name, runs, *, seed=None, checkpoint_every=0, timeout=None, deadline=None):
+def lookahead_rows(config, runs):
+    """With vblank-edge delivery the last field edge of a chunk installs the
+    NEXT frame's row before the automatic read latches, so it is part of the
+    chunk's end state. A chunk's script therefore carries that one extra row
+    (the host still stops at the chunk's own last frame); without it every
+    chunk would end holding "no buttons" instead of the real next row."""
+    return runs if config.get("input_boundary", "host-frame") == "vblank-edge" else []
+
+
+def movie_lookahead(config, timeline, frame):
+    return lookahead_rows(config, timeline.slice_runs(frame, 1)) if frame < timeline.frame_count else []
+
+
+def trial_lookahead(config, timeline, cohort, seed, frame):
+    limits = config["limits"]
+    if config.get("input_boundary", "host-frame") != "vblank-edge":
+        return []
+    return generate_runs(timeline, cohort, seed, frame, 1, limits["hold_frames"],
+                         limits.get("input_pattern", "block"))
+
+
+def execute_chunk(root, config, name, runs, *, seed=None, checkpoint_every=0, timeout=None, deadline=None,
+                  extra_env=None, lookahead=()):
     """Retain a launch claim before starting; any exception leaves a failed case."""
     bound_inputs(config)
     frames = sum(row["frames"] for row in runs)
     positive(frames, "chunk frames")
     script = root / "inputs" / (name + ".txt")
-    export_script(runs, script)
+    export_script(list(runs) + list(lookahead), script)
     run_path = root / "runs" / name
     claim = {"name": name, "frames": frames, "input": artifact(root, script),
              "seed": seed, "checkpoint_every": checkpoint_every,
@@ -259,7 +315,11 @@ def execute_chunk(root, config, name, runs, *, seed=None, checkpoint_every=0, ti
     env = {**config["launch_environment"], "SNESRECOMP_TAS_DIR": "{run}",
            "SNESRECOMP_TAS_CHECKPOINT_EVERY": str(checkpoint_every),
            "SNESRECOMP_SAVE_ROOT": "{run}/saves", "SDL_AUDIODRIVER": "dummy",
-           "SDL_VIDEODRIVER": "dummy"}
+           "SDL_VIDEODRIVER": "dummy", **(extra_env or {})}
+    if config.get("input_boundary", "host-frame") != "host-frame":
+        # Where movie rows are installed (docs/TAS_DISCOVERY.md); a BizHawk
+        # movie needs vblank-edge to follow its route at all.
+        env["SNESRECOMP_TAS_INPUT_BOUNDARY"] = config["input_boundary"]
     case = dict(command=command, env=env, environment_allowlist=[], copies=copies, files=files,
                 rom_sha256=config["rom"]["sha256"], route=name,
                 timeout=timeout or config["limits"]["process_timeout"], process_deadline=deadline)
@@ -361,6 +421,84 @@ def write_gap_report(root, config, profile, name):
     write_json(root / "receipts" / (name + ".gaps.json"), report)
 
 
+def stagnation_report(limits, segments):
+    """Novelty along the baseline replay, from the per-segment continuation runs.
+
+    `segments` is [(start, end, observation_keys)] in movie order. A stretch of
+    movie_stall_frames with no new key is deepeel's stagnation signal: the
+    replay has probably left the published route (desync) or the build cannot
+    play it (incompatible). Coverage on both sides of it is kept either way.
+    """
+    threshold = limits.get("movie_stall_frames", MOVIE_STALL_FRAMES)
+    seen, rows = set(), []
+    last_new, quiet_from, longest = 0, None, 0
+    for start, end, keys in segments:
+        fresh = keys - seen
+        seen |= keys
+        rows.append({"from": start, "to": end, "new_keys": len(fresh)})
+        if fresh:
+            last_new = end
+            continue
+        quiet = end - last_new
+        longest = max(longest, quiet)
+        if quiet >= threshold and quiet_from is None:
+            quiet_from = last_new
+    frames = limits["baseline_frames"]
+    if not segments:
+        status = "not_measured"
+    elif quiet_from is not None:
+        status = "stagnation"
+    elif frames < threshold:
+        status = "too_short"
+    else:
+        status = "ok"
+    quiet_at_end = frames - last_new if segments else 0
+    ok = f"No stretch of {threshold} frames without new coverage."
+    if status == "ok" and quiet_at_end * 2 >= threshold:
+        # Below the threshold only because the movie ended: say so, without
+        # moving the documented threshold.
+        ok += f" The last {quiet_at_end} frames found nothing new."
+    meaning = {
+        "stagnation": (f"Probably desynced or incompatible: nothing new for {threshold} frames from "
+                       f"frame {quiet_from}. Coverage from the whole replay is kept."),
+        "ok": ok,
+        "too_short": f"The baseline is shorter than the {threshold}-frame stagnation threshold.",
+        "not_measured": "No per-segment continuations ran (checkpoint verification skipped).",
+    }[status]
+    return {"status": status, "meaning": meaning, "threshold_frames": threshold,
+            "baseline_frames": frames, "last_new_frame": last_new,
+            "quiet_from_frame": quiet_from, "longest_quiet_frames": longest,
+            "quiet_at_end_frames": quiet_at_end, "segments": rows,
+            "scope": ("Novelty counts interpreted-fallback observation keys, not ROM bytes as deepeel "
+                      "does: replay the baseline on a build that interprets most code, or compiled "
+                      "stretches will read as quiet.")}
+
+
+def sync_report(root, config):
+    """Optional qualification: the baseline's NMI trace against a bound reference."""
+    trace = root / "runs" / "baseline" / "nmipc.csv"
+    if not trace.is_file():
+        return {"status": "no_trace", "meaning": "The host wrote no NMI trace for the baseline."}
+    found = locate_nmi(config["sync_reference"]["path"], trace)
+    if found["index"] is None:
+        return {"status": "synced", "compared_nmis": found["compared"],
+                "meaning": f"All {found['compared']} compared frame interrupts match the reference."}
+    ref, own = found["reference"], found["ours"]
+    return {"status": "diverged", "first_divergence_nmi": found["index"],
+            "reference": list(ref), "ours": list(own),
+            "meaning": (f"Leaves the reference at NMI {found['index']} (reference frame {ref[0]}). "
+                        "Discovery is unaffected; this only qualifies sync.")}
+
+
+def write_once(path, value):
+    """Write a derived report, or check an existing one still matches."""
+    if path.is_file():
+        if read_json(path) != json.loads(json.dumps(value)):
+            raise ValueError(f"Derived report differs from retained evidence: {path.name}")
+    else:
+        write_json(path, value)
+
+
 def trial_schedule(baseline, count):
     for seed_index, seed in enumerate(baseline["checkpoints"]):
         for cohort in COHORTS:
@@ -385,7 +523,7 @@ def validate_baseline(root, config, timeline, receipt):
     limits = config["limits"]
     frames = limits["baseline_frames"]
     cuts = {0, frames, *range(limits["checkpoint_frames"], frames, limits["checkpoint_frames"])}
-    expected = timeline.slice_runs(0, frames)
+    expected = timeline.slice_runs(0, frames) + movie_lookahead(config, timeline, frames)
     if (claim["frames"] != frames or claim["checkpoint_every"] != limits["checkpoint_frames"]
             or claim["seed"] is not None or claim["input"]["sha256"] != script_digest(expected)
             or {row["frame"] for row in receipt["checkpoints"]} != cuts):
@@ -411,7 +549,9 @@ def validate_trial(root, config, timeline, name, seed, cohort, known):
         take = min(limits["chunk_frames"], limits["max_frames"] - total)
         if take < 1:
             raise ValueError("Trial continued beyond its frame cap")
-        expected = generate_runs(timeline, cohort, random_seed, total, take, limits["hold_frames"])
+        expected = generate_runs(timeline, cohort, random_seed, total, take, limits["hold_frames"],
+                                 limits.get("input_pattern", "block"))
+        expected += trial_lookahead(config, timeline, cohort, random_seed, total + take)
         if (claim["frames"] != take or claim["seed"] != checkpoint or claim["checkpoint_every"] != 0
                 or claim["input"]["sha256"] != script_digest(expected)):
             raise ValueError(f"{name}: chunk differs from original schedule, inputs or seed chain")
@@ -460,23 +600,34 @@ def run_experiment(root, *, max_trials=None):
         baseline, baseline_profile = validate_receipt(root, config, "baseline")
     else:
         baseline, baseline_profile = execute_chunk(root, config, "baseline",
-            timeline.slice_runs(0, limits["baseline_frames"]), checkpoint_every=limits["checkpoint_frames"])
+            timeline.slice_runs(0, limits["baseline_frames"]), checkpoint_every=limits["checkpoint_frames"],
+            extra_env={"SNESRECOMP_NMI_PC_TRACE": "{run}/nmipc.csv"} if config.get("sync_reference") else None,
+            lookahead=movie_lookahead(config, timeline, limits["baseline_frames"]))
         write_gap_report(root, config, baseline_profile, "baseline")
+    sync = None
+    if config.get("sync_reference"):
+        sync = sync_report(root, config)
+        write_once(root / "receipts/baseline.sync.json", sync)
     validate_baseline(root, config, timeline, baseline)
     known = observed_keys(baseline_profile)
     # Qualify checkpoint continuation against the actual baseline's next cut.
     # This is an internal same-build test, not foreign-core synchronization.
+    segments = []
     if config["verify_checkpoints"]:
         cuts = sorted(baseline["checkpoints"], key=lambda row: row["frame"])
         for index, (seed, target) in enumerate(zip(cuts, cuts[1:])):
             name = f"verify-{index:05d}"
             if (root / "receipts" / (name + ".result.json")).is_file():
-                checked, _ = validate_receipt(root, config, name)
+                checked, segment_profile = validate_receipt(root, config, name)
             else:
-                checked, _ = execute_chunk(root, config, name,
-                    timeline.slice_runs(seed["frame"], target["frame"] - seed["frame"]), seed=seed["artifact"])
+                checked, segment_profile = execute_chunk(root, config, name,
+                    timeline.slice_runs(seed["frame"], target["frame"] - seed["frame"]), seed=seed["artifact"],
+                    lookahead=movie_lookahead(config, timeline, target["frame"]))
             if final_checkpoint(checked)["sha256"] != target["artifact"]["sha256"]:
                 raise RuntimeError(f"{name}: checkpoint continuation diverged from baseline; inspect retained evidence")
+            segments.append((seed["frame"], target["frame"], observed_keys(segment_profile)))
+    stagnation = stagnation_report(limits, segments)
+    write_once(root / "receipts/baseline.stagnation.json", stagnation)
     completed = []
     launched = 0
     for seed_index, seed, cohort, index in trial_schedule(baseline, limits["trials_per_cohort"]):
@@ -506,11 +657,13 @@ def run_experiment(root, *, max_trials=None):
                 reason = "max_wall_seconds"
                 break
             take = min(limits["chunk_frames"], limits["max_frames"] - total)
-            runs = generate_runs(timeline, cohort, trial_seed, total, take, limits["hold_frames"])
+            runs = generate_runs(timeline, cohort, trial_seed, total, take, limits["hold_frames"],
+                                 limits.get("input_pattern", "block"))
             chunk_name = name + f"-{len(chunks):05d}"
             receipt, profile = execute_chunk(root, config, chunk_name, runs, seed=checkpoint,
                 timeout=min(limits["process_timeout"], limits["max_wall_seconds"] - elapsed),
-                deadline=start + limits["max_wall_seconds"])
+                deadline=start + limits["max_wall_seconds"],
+                lookahead=trial_lookahead(config, timeline, cohort, trial_seed, total + take))
             fresh = observed_keys(profile) - known
             known.update(fresh)
             total += take
@@ -547,6 +700,8 @@ def run_experiment(root, *, max_trials=None):
             "completed_trials": len(completed),
             "total_trials": len(baseline["checkpoints"]) * len(COHORTS) * limits["trials_per_cohort"],
             "checkpoint_continuations_checked": config["verify_checkpoints"],
+            "baseline_status": stagnation["status"], "baseline_meaning": stagnation["meaning"],
+            "sync": sync["status"] if sync else "not_checked",
             "scope": config["scope"]}
 
 
@@ -568,18 +723,27 @@ def audit_experiment(root):
     known = observed_keys(profile)
     expected_trials = set()
     expected_runs = {"baseline"}
+    segments, complete = [], True
+    if config.get("sync_reference") and (root / "receipts/baseline.sync.json").is_file():
+        write_once(root / "receipts/baseline.sync.json", sync_report(root, config))
     if config["verify_checkpoints"]:
         cuts = sorted(baseline["checkpoints"], key=lambda row: row["frame"])
         for index, (seed, target) in enumerate(zip(cuts, cuts[1:])):
             name = f"verify-{index:05d}"
             expected_runs.add(name)
+            if name not in admitted:
+                complete = False
             if name in admitted:
-                receipt, _ = validate_receipt(root, config, name)
+                receipt, segment_profile = validate_receipt(root, config, name)
+                segments.append((seed["frame"], target["frame"], observed_keys(segment_profile)))
                 claim = read_json(root / "receipts" / (name + ".claim.json"))
-                runs = timeline.slice_runs(seed["frame"], target["frame"] - seed["frame"])
+                runs = (timeline.slice_runs(seed["frame"], target["frame"] - seed["frame"])
+                        + movie_lookahead(config, timeline, target["frame"]))
                 if (claim["seed"] != seed["artifact"] or claim["input"]["sha256"] != script_digest(runs)
                         or final_checkpoint(receipt)["sha256"] != target["artifact"]["sha256"]):
                     raise ValueError("Checkpoint qualification differs from original baseline route")
+    if complete and (root / "receipts/baseline.stagnation.json").is_file():
+        write_once(root / "receipts/baseline.stagnation.json", stagnation_report(config["limits"], segments))
     for seed_index, seed, cohort, index in trial_schedule(baseline, config["limits"]["trials_per_cohort"]):
         name = f"trial-{seed_index:05d}-{cohort}-{index:03d}"
         path = root / "receipts" / (name + ".json")
@@ -610,11 +774,17 @@ def main(argv=None):
     run.add_argument("--dependency", dest="dependencies", action="append", default=[], type=Path)
     run.add_argument("--host-config", type=Path)
     run.add_argument("--baseline-frames", type=int)
-    for name, default in (("checkpoint-frames", 600), ("trials-per-cohort", 4),
-                          ("chunk-frames", 300), ("min-frames", 600),
-                          ("stagnation-frames", 600), ("max-frames", 3600), ("hold-frames", 30)):
+    for name, default in (("checkpoint-frames", 300), ("trials-per-cohort", 1),
+                          ("chunk-frames", 300), ("min-frames", 3600),
+                          ("stagnation-frames", 600), ("max-frames", 36000), ("hold-frames", 8),
+                          ("movie-stall-frames", MOVIE_STALL_FRAMES)):
         run.add_argument("--" + name, type=int, default=default)
-    for name, default in (("min-wall-seconds", 0), ("max-wall-seconds", 300), ("process-timeout", 120)):
+    run.add_argument("--input-pattern", choices=PATTERNS, default="deepeel")
+    run.add_argument("--input-boundary", choices=("host-frame", "vblank-edge"), default="host-frame",
+                     help="Where movie rows are installed; BizHawk BSNES movies need vblank-edge")
+    run.add_argument("--sync-reference", type=Path,
+                     help="Optional NMI trace (frame,PC,clock) of the recorder; reported, never required")
+    for name, default in (("min-wall-seconds", 0), ("max-wall-seconds", 600), ("process-timeout", 120)):
         run.add_argument("--" + name, type=float, default=default)
     run.add_argument("--random-seed", type=int, default=1)
     run.add_argument("--skip-checkpoint-verification", action="store_true")

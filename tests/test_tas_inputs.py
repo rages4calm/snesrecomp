@@ -235,8 +235,45 @@ def test_generated_timeline_is_chunk_invariant_and_no_menu_applies_to_both_ports
     assert whole != flatten(tas.generate_runs(timeline, cohort, 124, 0, 109, 7))
     if cohort == "random_no_menu":
         assert all(not mask & 12 for pads in whole for mask in pads)
+    elif cohort == "random_no_start":
+        assert all(not mask & 8 for pads in whole for mask in pads)
+        assert any(mask & 4 for pads in whole for mask in pads)  # Select stays possible
     elif cohort == "recorded_segments":
         assert set(whole) <= {(1, 2), (256, 512)}
+
+
+@pytest.mark.parametrize("cohort", tas.COHORTS)
+def test_deepeel_pattern_is_chunk_invariant(rom, cohort):
+    value = tas.make_recording(rom, [{"frames": 5, "masks": [1, 2]}, {"frames": 3, "masks": [256, 512]}])
+    timeline = tas.Timeline(value)
+    whole = flatten(tas.generate_runs(timeline, cohort, 9, 0, 2000, 8, "deepeel"))
+    split = []
+    for start, count in ((0, 1), (1, 299), (300, 701), (1001, 999)):
+        split += flatten(tas.generate_runs(timeline, cohort, 9, start, count, 8, "deepeel"))
+    assert whole == split and len(whole) == 2000
+
+
+def test_deepeel_pattern_presses_eight_frames_with_rare_long_holds(rom):
+    timeline = tas.Timeline(tas.make_recording(rom, [{"frames": 1, "masks": [0]}]))
+    runs = tas.generate_runs(timeline, "random", 3, 0, 60000, 8, "deepeel")
+    lengths = [run["frames"] for run in runs]
+    # Ordinary presses change every 8 frames; about one block in 32 holds for
+    # 0.5-4 s (30-240 frames), as deepeel's CAMP_RANDOM_HOLD.
+    assert min(lengths) >= 1 and max(lengths) <= tas.LONG_MAX + 8
+    long_holds = sum(1 for n in lengths if n >= tas.LONG_MIN)
+    assert 60000 / 8 / 32 * 0.5 < long_holds < 60000 / 8 / 32 * 1.5
+    with pytest.raises(ValueError):
+        tas.generate_runs(timeline, "random", 3, 0, 10, 8, "sometimes")
+
+
+def test_deepeel_recorded_segments_last_five_seconds(rom):
+    masks = [{"frames": 1, "masks": [n + 1]} for n in range(900)]
+    timeline = tas.Timeline(tas.make_recording(rom, masks))
+    frames = flatten(tas.generate_runs(timeline, "recorded_segments", 5, 0, 600, 8, "deepeel"))
+    # Within each 300-frame segment the movie plays forward one frame at a time.
+    for segment in (frames[:300], frames[300:]):
+        values = [pads[0] for pads in segment]
+        assert all((b - a) % 900 == 1 for a, b in zip(values, values[1:]))
 
 
 def test_generated_random_first_hold_has_independent_expected_bits(rom):

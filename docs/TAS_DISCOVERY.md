@@ -55,6 +55,8 @@ at one. Lag input rows remain frames rather than being filtered out.
 **Import is not TAS synchronization.** Core timing, lag, initialization and
 input latch behavior require separate qualification against the original
 movie's reference evidence before claiming its route, timing or ending.
+Discovery itself needs none of that (see "Discovery does not need sync"
+below): only a claim about the movie's route or ending does.
 The discovery controller does not execute an external emulator.
 
 Before presenting a successful TAS demonstration, keep the original input
@@ -215,22 +217,77 @@ baseline checkpoint byte for byte. Divergence stops with retained evidence.
 `--skip-checkpoint-verification` explicitly skips and labels this qualification.
 This is internal continuation testing, not foreign-core synchronization.
 
+## Discovery does not need sync
+
+Coverage is the code this build actually executed. A replay that drifts off
+the published route still ran real code, so everything it ran is kept and the
+movie is always replayed to its end, never cut at the first difference. This
+is r043v/deepeel's position (its replays rarely stay in sync either), and it
+means discovery works on any port and with any recorder's movie, including
+ones snesrecomp cannot reproduce exactly.
+
+Two reports describe the baseline replay; neither gates coverage:
+
+- `receipts/baseline.stagnation.json` measures novelty per checkpoint segment
+  (from the `verify-*` continuations). A stretch of `--movie-stall-frames`
+  (default **36000**, ten minutes of game time, deepeel's `CAMP_MOVIE_STALL`)
+  with no new observation key is reported as `stagnation`: **probably desynced
+  or incompatible**, with the frame where it went quiet. `quiet_at_end_frames`
+  names a quiet tail the end of the movie cut short (a Plok replay with the
+  wrong input boundary left the route at frame 433 and found nothing new for
+  its last 33,367 frames, paused in stage one). Other statuses: `ok`,
+  `too_short` (baseline shorter than the threshold) and `not_measured`
+  (`--skip-checkpoint-verification`). Novelty counts interpreted-fallback
+  keys, not ROM bytes as in deepeel, so replay the baseline on a build that
+  still interprets most code; on a mostly compiled build, compiled stretches
+  read as quiet.
+- `receipts/baseline.sync.json` exists only with `--sync-reference <trace>`
+  (desktop host): the baseline's NMI trace (`frame,PC,master clock`) compared
+  with the recorder's, reported as `synced`, `diverged` (with the first
+  differing interrupt) or `no_trace`. This is the optional exact-sync
+  qualification described under the recorder profile; discovery runs the same
+  either way. Recorder timing stays out of the default hardware path: it is
+  only the per-title opt-in switches above.
+
+`--input-boundary vblank-edge` (desktop host) installs movie rows where a bsnes
+recorder does; BizHawk movies need it to follow their route at all.
+
 ## Exploration and stopping
 
-Initial, periodic and final cuts each seed three cohorts, with four trials per
-cohort by default:
+Every cut (initial, periodic every `--checkpoint-frames`, final) seeds four
+runs, as deepeel's campaign does:
 
 | Cohort | Ordinary inputs |
 | --- | --- |
-| `random` | Deterministic masks held for bounded intervals |
-| `recorded_segments` | Deterministically selected consecutive movie segments |
-| `random_no_menu` | Random masks with Start and Select removed |
+| `random` | Random pads |
+| `recorded_segments` | Consecutive movie segments from random positions (5 s each with the deepeel pattern) |
+| `random_no_start` | Random pads that never press Start |
+| `random_no_menu` | Random pads that press neither Start nor Select |
 
-No PC/register/RAM/RNG edits, forced branches or fabricated interrupts are used.
+The default `--input-pattern deepeel` presses each pad state for
+`--hold-frames` (8) and holds one press in 32 for 0.5 to 4 s. `block` keeps the
+original schedule of one state per `--hold-frames` block. No
+PC/register/RAM/RNG edits, forced branches or fabricated interrupts are used.
 Random inputs can pause, die or get stuck; removing menu buttons cannot
-guarantee progress. Hash-counter generation preserves inputs across chunk sizes.
-Each chunk starts a fresh process from the previous real checkpoint. This
-isolates failures but incurs startup/snapshot overhead; no speedup is claimed.
+guarantee progress. Generation is derived from the frame number alone, so the
+same inputs result whatever the chunk size. Each chunk starts a fresh process
+from the previous real checkpoint. This isolates failures but incurs
+startup/snapshot overhead; no speedup is claimed.
+
+Defaults against deepeel (`src/explore/campaign.h` at `0d81175`):
+
+| Parameter | Here | deepeel | Note |
+| --- | --- | --- | --- |
+| Snapshot interval | `--checkpoint-frames 300` | `CAMP_SNAP_EVERY 300` | same |
+| Runs per cut | 4 (`--trials-per-cohort 1` x 4 cohorts) | `CAMP_RANDOM_RUNS 4` | same split: 2 no-Start, 1 of them also no-Select |
+| Minimum run | `--min-frames 3600` | `CAMP_RANDOM_MIN 3600` | same |
+| Stop after nothing new | `--stagnation-frames 600` | `CAMP_RANDOM_STALL 600` | same |
+| Hold pattern | 8 frames, 1 in 32 held 0.5-4 s | `CAMP_RANDOM_HOLD 32` | same |
+| Run cap | `--max-frames 36000` | none | a bound on process cost; stagnation still ends most runs first |
+| Movie stagnation | `--movie-stall-frames 36000` | `CAMP_MOVIE_STALL 36000` | reported, never cuts the replay |
+| Snapshot on gain | not yet | `CAMP_DEEP_MIN 32` | needs a dynamic queue the receipt audit can rederive; follow-up |
+| Requeue productive items | not yet | `CAMP_RANDOM_AGAIN 64` / `PASSES 12` | same reason; follow-up |
+| Post-movie exploration | not yet | `CAMP_POST_ATTRACT_MIN 10800` / `STALL 3600` | the final cut is explored like every other cut |
 
 Frame and wall caps stop with their actual reason, even when minimums were not
 met. Stagnation requires both minimums, then the specified guest-frame interval

@@ -104,22 +104,101 @@ def host(monkeypatch):
 
 def test_baseline_cuts_continuations_cohorts_and_resume(tmp_path, experiment_inputs, host):
     root = init(tmp_path, experiment_inputs)
-    first = replay.run_experiment(root, max_trials=3)
+    first = replay.run_experiment(root, max_trials=4)
     assert first["baseline_frames"] == 4
-    assert first["total_trials"] == 9  # three seeds, three cohorts
-    assert first["completed_trials"] == 3
+    assert first["total_trials"] == 12  # three seeds, four cohorts (deepeel's 4 runs per cut)
+    assert first["completed_trials"] == 4
     assert first["checkpoint_continuations_checked"]
     # Baseline plus two checked continuations, then one stagnant chunk per trial.
-    assert len(host) == 6
+    assert len(host) == 7
     trials = [replay.read_json(path) for path in sorted((root / "receipts").glob("trial-*.json"))
               if "." not in path.stem]
-    assert len(trials) == 3
+    assert len(trials) == 4
     assert {value["cohort"] for value in trials} == set(replay.COHORTS)
     assert all(value["stop_reason"] == "stagnation" and value["frames"] == 2 for value in trials)
+    # The baseline is shorter than the stagnation threshold; it is still kept
+    # and reported, never treated as a failure.
+    stagnation = replay.read_json(root / "receipts/baseline.stagnation.json")
+    assert stagnation["status"] == "too_short" and first["baseline_status"] == "too_short"
+    assert [row["to"] for row in stagnation["segments"]] == [2, 4]
+    assert first["sync"] == "not_checked"
     assert replay.audit_experiment(root)["ok"]
     old_calls = len(host)
     final = replay.run_experiment(root, max_trials=0)
-    assert final["completed_trials"] == 3 and len(host) == old_calls
+    assert final["completed_trials"] == 4 and len(host) == old_calls
+
+
+def test_stagnation_report_marks_the_first_quiet_stretch_and_keeps_going():
+    limits = dict(baseline_frames=1000, movie_stall_frames=300)
+    seg = lambda start, keys: (start, start + 100, set(keys))
+    segments = [seg(0, "ab"), seg(100, "c"), seg(200, "c"), seg(300, "a"), seg(400, ""),
+                seg(500, "d"), seg(600, ""), seg(700, ""), seg(800, ""), seg(900, "e")]
+    report = replay.stagnation_report(limits, segments)
+    # Nothing new from frame 200 to 500 is the first 300-frame stretch; the
+    # replay still ran on, found "d" and "e", and that coverage is kept.
+    assert report["status"] == "stagnation" and report["quiet_from_frame"] == 200
+    assert report["last_new_frame"] == 1000 and report["longest_quiet_frames"] == 300
+    assert "Probably desynced or incompatible" in report["meaning"]
+    assert [row["new_keys"] for row in report["segments"]] == [2, 1, 0, 0, 0, 1, 0, 0, 0, 1]
+    long_ok = dict(baseline_frames=1000, movie_stall_frames=400)
+    assert replay.stagnation_report(long_ok, segments)["status"] == "ok"
+    # A quiet tail cut short by the end of the movie stays "ok" but is named.
+    tail = [seg(0, "a"), seg(100, "b")] + [seg(200 + 100 * n, "") for n in range(8)]
+    report = replay.stagnation_report(dict(baseline_frames=1000, movie_stall_frames=1000), tail)
+    assert report["status"] == "ok" and report["quiet_at_end_frames"] == 800
+    assert "The last 800 frames found nothing new." in report["meaning"]
+    assert replay.stagnation_report(limits, [])["status"] == "not_measured"
+
+
+def test_vblank_edge_chunks_carry_the_next_row(tmp_path, experiment_inputs, host):
+    rom, host_path, recording = experiment_inputs
+    root = tmp_path / "experiment"
+    replay.initialize(root, recording, rom, host_path, host_kind="desktop", input_boundary="vblank-edge",
+                      baseline_frames=2, checkpoint_frames=2, trials_per_cohort=1, chunk_frames=2,
+                      min_frames=2, stagnation_frames=2, max_frames=2, hold_frames=1)
+    replay.run_experiment(root, max_trials=1)
+    assert host[0]["env"]["SNESRECOMP_TAS_INPUT_BOUNDARY"] == "vblank-edge"
+    # The 2-frame baseline script also carries frame 3's row (the recording's
+    # 128 = Right), which the last field edge installs; the host stops at 2.
+    baseline = (root / "inputs/baseline.txt").read_text().splitlines()
+    assert "3 1:RIGHT" in baseline and "4 1:-" in baseline
+    args = host[0]["command"]
+    assert args[args.index("--exit-at-frame") + 1] == "2"
+    trial = (root / "inputs/trial-00000-random-000-00000.txt").read_text().splitlines()
+    assert trial[-1].startswith("4 ")  # two frames plus one lookahead row, then release
+    assert replay.audit_experiment(root)["ok"]
+    with pytest.raises(ValueError):
+        replay.initialize(tmp_path / "y", recording, rom, host_path, input_boundary="vblank-edge")
+
+
+def test_sync_reference_is_optional_and_needs_the_desktop_host(tmp_path, experiment_inputs):
+    rom, host, recording = experiment_inputs
+    reference = tmp_path / "reference-nmi.csv"
+    reference.write_text("2,8000,100\n3,8000,200\n")
+    with pytest.raises(ValueError):
+        replay.initialize(tmp_path / "x", recording, rom, host, sync_reference=reference)
+
+
+def test_sync_report_qualifies_without_gating(tmp_path, experiment_inputs, host):
+    rom, host_path, recording = experiment_inputs
+    reference = tmp_path / "reference-nmi.csv"
+    reference.write_text("2,008000,100\n3,008000,200\n")
+    root = tmp_path / "experiment"
+    replay.initialize(root, recording, rom, host_path, host_kind="desktop", checkpoint_frames=2,
+                      trials_per_cohort=1, chunk_frames=2, min_frames=2, stagnation_frames=2,
+                      max_frames=6, hold_frames=1, sync_reference=reference)
+    result = replay.run_experiment(root, max_trials=0)
+    # The fixture host writes no NMI trace: reported, and discovery carries on.
+    assert result["sync"] == "no_trace"
+    assert host[0]["env"]["SNESRECOMP_NMI_PC_TRACE"] == "{run}/nmipc.csv"
+    assert "SNESRECOMP_NMI_PC_TRACE" not in host[1]["env"]
+    config = replay.read_json(root / "experiment.json")
+    trace = root / "runs/baseline/nmipc.csv"
+    trace.write_text("1,008000,100\n2,008000,201\n")
+    report = replay.sync_report(root, config)
+    assert report["status"] == "diverged" and report["first_divergence_nmi"] == 1
+    trace.write_text("1,008000,100\n2,008000,200\n")
+    assert replay.sync_report(root, config)["status"] == "synced"
 
 
 def test_wall_minimum_does_not_use_accelerated_guest_time(tmp_path, experiment_inputs, host):
