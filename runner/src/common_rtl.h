@@ -310,6 +310,8 @@ void RtlAudioWaitForConsumer(void);
 void RtlNetplayAudioReset(void);
 bool RtlUploadSpcImageFromDp(CpuState *cpu);
 bool RtlUploadSpcImageFromDpLive(CpuState *cpu);
+/* Historical callers receive false. During an admitted TAS session only,
+ * true means the guest frame completed; refusal/failure returns false. */
 bool RtlRunFrame(uint32 inputs);
 void RtlReadSram();
 /* Returns 1 when the battery file was durably replaced, 0 on any failure

@@ -1094,7 +1094,9 @@ bool RtlRunFrame(uint32 inputs) {
 #endif
 
   if (g_rtl_game_info->frame_end) g_rtl_game_info->frame_end();
-  return false;
+  /* Legacy callers historically receive false even after a complete frame.
+   * Only the opt-in TAS host consumes an explicit completion result. */
+  return snes_tas_active() && !g_fail;
 }
 
 bool RtlSaveSnapshot(const char *filename) {
