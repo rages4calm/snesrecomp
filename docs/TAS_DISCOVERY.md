@@ -264,15 +264,17 @@ recorder does; BizHawk movies need it to follow their route at all.
 
 ## Exploration and stopping
 
-Every cut (initial, periodic every `--checkpoint-frames`, final) seeds four
-runs, as deepeel's campaign does:
+Every cut (initial, periodic every `--checkpoint-frames`, final) becomes a
+queue item, and every item two tasks of four runs, as in deepeel's campaign
+(`src/explore/stack.c`):
 
-| Cohort | Ordinary inputs |
+| Task | Runs (cohorts) |
 | --- | --- |
-| `random` | Random pads |
-| `recorded_segments` | Consecutive movie segments from random positions (5 s each with the deepeel pattern) |
-| `random_no_start` | Random pads that never press Start |
-| `random_no_menu` | Random pads that press neither Start nor Select |
+| Random pads | `random_no_menu` (never Start or Select), `random_no_start` (never Start), `random` twice |
+| Splices | `recorded_segments` four times: consecutive movie segments from random positions (5 s each with the deepeel pattern) |
+
+Power-on also gets three more random-pad tasks with their own seeds (deepeel's
+`CAMP_BOOT_RANDOM_TASKS 4`).
 
 The default `--input-pattern deepeel` presses each pad state for
 `--hold-frames` (8) and holds one press in 32 for 0.5 to 4 s. `block` keeps the
@@ -289,34 +291,52 @@ Defaults against deepeel (`src/explore/campaign.h` at `0d81175`):
 | Parameter | Here | deepeel | Note |
 | --- | --- | --- | --- |
 | Snapshot interval | `--checkpoint-frames 300` | `CAMP_SNAP_EVERY 300` | same |
-| Runs per cut | 4 (`--trials-per-cohort 1` x 4 cohorts) | `CAMP_RANDOM_RUNS 4` | same split: 2 no-Start, 1 of them also no-Select |
+| Runs per task | 4 | `CAMP_RANDOM_RUNS 4` | same split: 2 no-Start, 1 of them also no-Select |
 | Minimum run | `--min-frames 3600` | `CAMP_RANDOM_MIN 3600` | same |
 | Stop after nothing new | `--stagnation-frames 600` | `CAMP_RANDOM_STALL 600` | same |
 | Hold pattern | 8 frames, 1 in 32 held 0.5-4 s | `CAMP_RANDOM_HOLD 32` | same |
 | Run cap | `--max-frames 36000` | none | a bound on process cost; stagnation still ends most runs first |
 | Movie stagnation | `--movie-stall-frames 36000` | `CAMP_MOVIE_STALL 36000` | reported, never cuts the replay |
 | Snapshot on gain | `--deep-min-keys 32` | `CAMP_DEEP_MIN 32` | at most one per chunk; counts observation keys, not ROM bytes |
-| Requeue productive items | `--again-min-keys 64`, `--max-plays 12` | `CAMP_RANDOM_AGAIN 64` / `PASSES 12` | same; keys, not bytes |
+| Requeue productive tasks | `--again-min-keys 64`, `--max-plays 12` | `CAMP_RANDOM_AGAIN 64` / `PASSES 12` | same; keys, not bytes |
+| Task priority | yield per process second, score prior, neighbourhood correction, 1 start in 8 to the least-served technique | `CAMP_PRIOR_*`, `CAMP_REGION_*`, `CAMP_FLOOR_EVERY 8` | same constants; keys, not bytes |
+| Boot attract | `--boot-min-frames 36000`, `--boot-stall-frames 3600`, `--boot-max-frames 216000` | `CAMP_ATTRACT_MIN` / `STALL` / `MAX` | 0 turns it off |
 | Post-movie run | `--post-min-frames 10800`, `--post-stall-frames 3600`, `--post-max-frames 216000` | `CAMP_POST_ATTRACT_MIN 10800` / `STALL 3600` | the cap is deepeel's boot-attract `CAMP_ATTRACT_MAX`; 0 turns it off |
 
-When the baseline is the whole movie, the game then keeps running from the
-movie's end state with every pad released, as deepeel does: at least
-`--post-min-frames`, then until `--post-stall-frames` pass with nothing new, so
-the ending and credits play out. This `post-movie` run comes before any random
-run. Snapshot-on-discovery applies to it like any run (deepeel's source does
-not say whether it does there), so its snapshots join the queue right after
-the cuts.
+Two runs with no input come before any pad or splice task. The `boot-attract`
+run plays the game from power-on with every pad released: at least
+`--boot-min-frames`, then until `--boot-stall-frames` pass with nothing new, so
+an attract mode or demo loop that shows much of the game plays out. When the
+baseline is the whole movie, the `post-movie` run then keeps the game running
+from the movie's end state the same way, so the ending and credits play out.
+Snapshot-on-discovery applies to both like any run (deepeel's source does not
+say whether it does there), so their snapshots join the queue after the cuts:
+boot attract's first, then post-movie's.
 
-The cuts are the first items of a queue that runs in order. A run that finds
-`--deep-min-keys` or more new keys in one chunk saves that chunk's end state as
-a new item at the back of the queue, so exploration continues from places the
-movie never went. When an item's four runs together find `--again-min-keys` or
-more, the item is queued again with fresh seeds, up to `--max-plays` plays.
-Pass-0 trials are named `trial-<item>-<cohort>-<n>`, later passes
-`trial-<item>-pNN-<cohort>-<n>`, and snapshot items take the next free item
-number. The audit rebuilds the whole queue from the receipts, and a resume
-continues it in the same order. Set the three values to 0 for the old fixed
-schedule, which is what experiments created before they existed keep.
+The queue is a pool of tasks, not a line (`--schedule deepeel`, the default).
+The next task is the one expected to find the most new keys per process second:
+what its technique (pads or splices) found so far on items of the same kind
+(first play or replay) and score magnitude, plus a prior that grows with the
+item's score, then corrected by how its 30 s neighbourhood of the game did
+against expectation. An item's score is what was found where it was cut: for a
+movie cut, the keys the movie found in the segment ending there; for a
+snapshot, the keys its chunk found. So snapshots that found a lot, and stretches
+where the movie itself kept finding new code, run first, and whichever
+technique pays better on this game gets most of the time. One start in eight
+goes to the technique served least, so neither starves. Ties go to the lower
+bit-reversed item number, which spreads them over the game.
+
+A run that finds `--deep-min-keys` or more new keys in one chunk saves that
+chunk's end state as a new item, so exploration continues from places the movie
+never went. When a task's four runs together find `--again-min-keys` or more,
+that task (not the item's other task) is queued again with fresh seeds, scored
+by what it found, up to `--max-plays` plays. Pass-0 trials are named
+`trial-<item>-<cohort>-<n>`, later passes `trial-<item>-pNN-<cohort>-<n>`, and
+snapshot items take the next free item number. Task picks depend only on
+retained receipts (keys found and process seconds), so the audit rebuilds the
+same order and a resume continues it. `--schedule cohorts` keeps the old fixed
+order (each item once per cohort, in queue order), which is what experiments
+created before the weighted schedule keep.
 
 Frame and wall caps stop with their actual reason, even when minimums were not
 met. Stagnation requires both minimums, then the specified guest-frame interval

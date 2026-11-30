@@ -28,13 +28,16 @@ def experiment_inputs(tmp_path):
 @pytest.fixture(autouse=True)
 def no_post_movie_by_default(monkeypatch):
     # The fixture movies are 4 frames; deepeel's 216000-frame post-movie cap
-    # would dominate every test. The post-movie test turns it on explicitly.
+    # would dominate every test. The post-movie test turns it on explicitly;
+    # likewise the boot attract run.
     monkeypatch.setattr(replay, "POST_MAX_FRAMES", 0)
+    monkeypatch.setattr(replay, "BOOT_MAX_FRAMES", 0)
 
 
 def init(tmp_path, inputs, **options):
     rom, host, recording = inputs
     root = tmp_path / "experiment"
+    options.setdefault("schedule", "cohorts")  # the fixed queue; the weighted one has its own tests
     replay.initialize(root, recording, rom, host, checkpoint_frames=2,
                       trials_per_cohort=1, chunk_frames=2, min_frames=2,
                       stagnation_frames=2, max_frames=6, hold_frames=1, **options)
@@ -211,6 +214,145 @@ def test_post_movie_run_idles_from_the_movie_end_then_seeds_the_queue(tmp_path, 
     assert replay.run_experiment(short, max_trials=1)["post_movie"] == "not_run"
 
 
+def test_boot_attract_idles_from_power_on_before_the_post_movie_run(tmp_path, experiment_inputs, host,
+                                                                   monkeypatch):
+    # deepeel's attract mode: from power-on, no input, at least BOOT_MIN
+    # frames, then stop after BOOT_STALL with nothing new. Its first chunk
+    # finds something, so it stops at 4 frames; its snapshot joins the queue
+    # after the cuts and before the post-movie run's snapshots.
+    found = ("boot-attract-00000", "post-movie-00000")
+    monkeypatch.setattr(replay, "profile_for", lambda root, config, run_path: run_path.name)
+    monkeypatch.setattr(replay, "observed_keys", lambda name: {name} if name in found else set())
+    monkeypatch.setattr(replay, "write_gap_report", lambda *args: None)
+    root = init(tmp_path, experiment_inputs, deep_min_keys=1, again_min_keys=0,
+                boot_min_frames=4, boot_stall_frames=2, boot_max_frames=20,
+                post_min_frames=2, post_stall_frames=2, post_max_frames=20)
+    held = replay.run_experiment(root, max_trials=0)
+    assert held["boot_attract"] == "not_run" and held["post_movie"] == "not_run"
+    result = replay.run_experiment(root)
+    boot = replay.read_json(root / "receipts/boot-attract.json")
+    assert boot["cohort"] == "boot_attract" and boot["seed_frame"] == 0
+    assert boot["stop_reason"] == "stagnation" and boot["frames"] == 4
+    assert [snap["frame"] for snap in boot["snapshots"]] == [2]
+    assert result["boot_attract"]["snapshots"] == 1 and result["post_movie"]["snapshots"] == 1
+    # Seeded from the power-on checkpoint, every pad released; it runs first.
+    assert host[3]["route"] == "boot-attract-00000"
+    assert (root / "inputs/boot-attract-00000.txt").read_text().splitlines()[1:] == ["1 1:-", "3 1:-"]
+    assert replay.read_json(root / "receipts/trial-00003-random-000.json")["origin"] == "boot-attract"
+    assert replay.read_json(root / "receipts/trial-00004-random-000.json")["origin"] == "post-movie"
+    assert result["queue_finished"] and replay.audit_experiment(root)["ok"]
+    # It needs no movie end, so a shortened baseline still has one.
+    short = tmp_path / "short"
+    rom, host_path, recording = experiment_inputs
+    replay.initialize(short, recording, rom, host_path, baseline_frames=2, checkpoint_frames=2,
+                      chunk_frames=2, min_frames=2, stagnation_frames=2, max_frames=2, hold_frames=1,
+                      boot_min_frames=2, boot_stall_frames=2, boot_max_frames=4, post_min_frames=2, post_max_frames=20)
+    shortened = replay.run_experiment(short, max_trials=1)
+    assert shortened["boot_attract"] != "not_run" and shortened["post_movie"] == "not_run"
+
+
+def drive(config, baseline, found, scores=None, idle=()):
+    """Walk the queue with fake trials; found(name) gives (keys, snapshots)."""
+    walk = replay.campaign(config, baseline, idle, scores or {})
+    order = []
+    try:
+        name, item, cohort = next(walk)
+        while True:
+            order.append(name)
+            keys, snapshots = found(name)
+            name, item, cohort = walk.send({"new_observation_keys": keys, "process_seconds": 1.0,
+                                            "snapshots": snapshots})
+    except StopIteration:
+        return order
+
+
+def tasks(order):
+    """Collapse four-run tasks to (item part of the name, technique)."""
+    return [(name.split("-")[1], "splice" if "recorded_segments" in name else "random")
+            for name in order[::4]]
+
+
+def schedule_config(**limits):
+    return {"limits": {"schedule": "deepeel", "again_min_keys": 0, "max_plays": 1, **limits},
+            "random_seed": 1}
+
+
+def cut_list(count):
+    return {"checkpoints": [{"frame": 100 * index, "artifact": {"path": f"cut{index}"}}
+                            for index in range(count)]}
+
+
+def test_weighted_schedule_runs_random_and_splice_tasks_by_yield():
+    # Splices find keys, pads find none: after the first tie (broken toward the
+    # pad task, as deepeel's kind order), splices win every pick except one
+    # start in eight, which goes to the technique served least.
+    order = drive(schedule_config(), cut_list(10), lambda name: (10 if "recorded" in name else 0, []))
+    # Each task is four runs: pads are two no-Start (one also no-Select) and
+    # two plain; splices are four movie-segment runs.
+    assert order[:8] == ["trial-00000-random_no_menu-000", "trial-00000-random_no_start-000",
+                         "trial-00000-random-000", "trial-00000-random-001"] + [
+                        f"trial-00000-recorded_segments-{index:03d}" for index in range(4)]
+    picks = [technique for _, technique in tasks(order)]
+    assert picks[:8] == ["random"] + ["splice"] * 6 + ["random"]  # the floor at the eighth start
+    assert picks[8:15] == ["splice"] * 4 + ["random"] * 3  # splices run out
+    # 10 cuts x 2 tasks, plus three more power-on pad tasks.
+    assert len(picks) == 23 and picks.count("random") == 13
+
+
+def test_weighted_schedule_scores_snapshots_and_requeues_by_task():
+    # A snapshot whose chunk found a lot outranks quiet cuts of the same kind.
+    # Item 0's pad task finds 64 keys and leaves a high-scoring snapshot; it is
+    # played again (pass 1) alone, without its splice task.
+    def found(name):
+        if name == "trial-00000-random_no_menu-000":
+            return 64, [{"frame": 30, "artifact": {"path": "snap"}, "found": 5000}]
+        return 0, []
+    order = drive(schedule_config(again_min_keys=64, max_plays=2), cut_list(3), found)
+    picks = tasks(order)
+    assert picks[0] == ("00000", "random")
+    snapshot_first = next(index for index, pick in enumerate(picks) if pick[0] == "00006")
+    cuts_later = [index for index, pick in enumerate(picks) if pick[0] in ("00001", "00002")]
+    assert snapshot_first < min(cuts_later)
+    assert "trial-00000-p01-random_no_menu-000" in order
+    assert not any(name.startswith("trial-00000-p01-recorded") for name in order)
+    # Cut scores (keys the movie found up to the cut) rank cuts the same way.
+    scored = tasks(drive(schedule_config(), cut_list(3), lambda name: (0, []), {200: 4000}))
+    assert scored[0] == ("00002", "random") and scored[1] == ("00002", "splice")
+
+
+def test_weighted_schedule_corrects_by_neighbourhood():
+    # A neighbourhood (REGION_FRAMES of game) that gave less than expected is
+    # discounted: once cut 0's pads come back empty, the next splice is cut 1's
+    # (30 s further in), although cut 0's splice has the earlier tie-break key.
+    cuts = {"checkpoints": [{"frame": 1800 * index, "artifact": {"path": f"cut{index}"}}
+                            for index in range(2)]}
+    picks = tasks(drive(schedule_config(), cuts, lambda name: (0, [])))
+    assert picks[:2] == [("00000", "random"), ("00001", "splice")]
+    same_region = {"checkpoints": [{"frame": 100 * index, "artifact": {"path": f"cut{index}"}}
+                                   for index in range(2)]}
+    assert tasks(drive(schedule_config(), same_region, lambda name: (0, [])))[1] == ("00000", "splice")
+
+
+def test_weighted_schedule_runs_end_to_end_and_audits(tmp_path, experiment_inputs, host, monkeypatch):
+    monkeypatch.setattr(replay, "profile_for", lambda root, config, run_path: run_path.name)
+    monkeypatch.setattr(replay, "observed_keys",
+                        lambda name: {name} if "recorded_segments" in name else set())
+    monkeypatch.setattr(replay, "write_gap_report", lambda *args: None)
+    root = init(tmp_path, experiment_inputs, schedule="deepeel", deep_min_keys=0, again_min_keys=0)
+    result = replay.run_experiment(root)
+    # Three cuts x (pads + splices) plus three more power-on pad tasks.
+    assert result["queue_finished"] and result["completed_trials"] == 36
+    assert result["schedule"] == "deepeel" and result["trials_by_cohort"]["recorded_segments"] == 12
+    assert result["keys_by_cohort"]["recorded_segments"] == 36 and result["keys_by_cohort"]["random"] == 0
+    routes = [case["route"].rsplit("-", 1)[0] for case in host if case["route"].startswith("trial-")]
+    started = list(dict.fromkeys(routes))
+    assert started[0] == "trial-00000-random_no_menu-000"
+    assert started[4] == "trial-00000-recorded_segments-000"
+    calls = len(host)
+    assert replay.audit_experiment(root)["ok"]
+    assert replay.run_experiment(root)["completed_trials"] == 36 and len(host) == calls
+
+
 def test_queue_resumes_in_order_after_max_trials(tmp_path, experiment_inputs, host, monkeypatch):
     monkeypatch.setattr(replay, "profile_for", lambda root, config, run_path: run_path.name)
     monkeypatch.setattr(replay, "observed_keys",
@@ -250,7 +392,7 @@ def test_vblank_edge_chunks_carry_the_next_row(tmp_path, experiment_inputs, host
     root = tmp_path / "experiment"
     replay.initialize(root, recording, rom, host_path, host_kind="desktop", input_boundary="vblank-edge",
                       baseline_frames=2, checkpoint_frames=2, trials_per_cohort=1, chunk_frames=2,
-                      min_frames=2, stagnation_frames=2, max_frames=2, hold_frames=1)
+                      min_frames=2, stagnation_frames=2, max_frames=2, hold_frames=1, schedule="cohorts")
     replay.run_experiment(root, max_trials=1)
     assert host[0]["env"]["SNESRECOMP_TAS_INPUT_BOUNDARY"] == "vblank-edge"
     # The 2-frame baseline script also carries frame 3's row (the recording's

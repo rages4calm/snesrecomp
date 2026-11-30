@@ -58,6 +58,30 @@ MAX_QUEUE_ITEMS = 20_000
 POST_MOVIE = "post_movie"
 POST_MIN_FRAMES, POST_STALL_FRAMES, POST_MAX_FRAMES = 10800, 3600, 216000
 POST_MAX_WALL_SECONDS = 3600
+# deepeel's boot attract: from power-on, no input, at least CAMP_ATTRACT_MIN
+# 36000 frames, then stop after CAMP_ATTRACT_STALL 3600 with nothing new, capped
+# at CAMP_ATTRACT_MAX 216000. Some games show most of themselves in attract mode.
+BOOT_ATTRACT = "boot_attract"
+BOOT_MIN_FRAMES, BOOT_STALL_FRAMES, BOOT_MAX_FRAMES = 36000, 3600, 216000
+# Idle runs (no input): receipt name, cohort, and the limits that set them.
+IDLE_RUNS = (("boot-attract", BOOT_ATTRACT, "boot"), ("post-movie", POST_MOVIE, "post"))
+# The "deepeel" schedule (src/explore/stack.c at 0d81175). Every item is two
+# tasks of CAMP_RANDOM_RUNS 4 runs: random pads (the first two never press
+# Start, the first of those never presses Select either) and splices (random
+# 5 s segments of the movie). Power-on has CAMP_BOOT_RANDOM_TASKS 4 random
+# tasks. The next task is the one expected to find the most new keys per
+# process second: what its technique found so far on items of the same pass
+# kind and score magnitude, plus a prior that grows with the item's score
+# (keys found where it was cut), corrected by what its neighbourhood of the
+# game gave against expectation. One start in CAMP_FLOOR_EVERY 8 goes to the
+# technique served least. Keys are observation keys, not ROM bytes.
+TECHNIQUES = ("random", "splice")
+TASK_RUNS = {"random": ("random_no_menu", "random_no_start", "random", "random"),
+             "splice": ("recorded_segments",) * 4}
+BOOT_RANDOM_TASKS = 4
+PRIOR_KEYS, PRIOR_SCORE_DIV, PRIOR_SCORE_CAP, PRIOR_SECONDS, PRIOR_WEIGHT = 16, 16, 16000, 15, 4
+REGION_FRAMES, REGION_PRIOR, FLOOR_EVERY, SCORE_BUCKETS = 1800, 256, 8, 17
+SCHEDULES = ("cohorts", "deepeel")
 MAX_JSON = 64 * 1024 * 1024
 MAX_FRAMES = 10_000_000
 BASE_ENVIRONMENT = {"path", "systemroot", "windir", "temp", "tmp", "comspec", "pathext",
@@ -155,11 +179,14 @@ def validate_limits(limits):
             positive(limits[name], name, 1_000_000, zero=True)
     if "max_plays" in limits:
         positive(limits["max_plays"], "max_plays", 1000)
-    for name in ("post_min_frames", "post_stall_frames", "post_max_frames"):
-        if name in limits:
-            positive(limits[name], name, zero=True)
-    if limits.get("post_max_frames") and limits.get("post_min_frames", 0) > limits["post_max_frames"]:
-        raise ValueError("post_min_frames exceeds post_max_frames")
+    for prefix in ("post", "boot"):
+        for name in (prefix + "_min_frames", prefix + "_stall_frames", prefix + "_max_frames"):
+            if name in limits:
+                positive(limits[name], name, zero=True)
+        if limits.get(prefix + "_max_frames") and limits.get(prefix + "_min_frames", 0) > limits[prefix + "_max_frames"]:
+            raise ValueError(f"{prefix}_min_frames exceeds {prefix}_max_frames")
+    if limits.get("schedule", "cohorts") not in SCHEDULES:
+        raise ValueError("Invalid schedule")
 
 
 def bound_inputs(config):
@@ -178,7 +205,8 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
                random_seed=1, verify_checkpoints=True, sync_reference=None,
                input_boundary="host-frame", deep_min_keys=DEEP_MIN_KEYS,
                again_min_keys=AGAIN_MIN_KEYS, max_plays=MAX_PLAYS,
-               post_min_frames=None, post_stall_frames=None, post_max_frames=None):
+               post_min_frames=None, post_stall_frames=None, post_max_frames=None,
+               boot_min_frames=None, boot_stall_frames=None, boot_max_frames=None, schedule="deepeel"):
     root = Path(root).resolve()
     value = load_recording(recording_path, rom)
     timeline = Timeline(value)
@@ -186,6 +214,9 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
     post_min_frames = POST_MIN_FRAMES if post_min_frames is None else post_min_frames
     post_stall_frames = POST_STALL_FRAMES if post_stall_frames is None else post_stall_frames
     post_max_frames = POST_MAX_FRAMES if post_max_frames is None else post_max_frames
+    boot_min_frames = BOOT_MIN_FRAMES if boot_min_frames is None else boot_min_frames
+    boot_stall_frames = BOOT_STALL_FRAMES if boot_stall_frames is None else boot_stall_frames
+    boot_max_frames = BOOT_MAX_FRAMES if boot_max_frames is None else boot_max_frames
     limits = dict(baseline_frames=timeline.frame_count if baseline_frames is None else baseline_frames,
                   checkpoint_frames=checkpoint_frames, trials_per_cohort=trials_per_cohort,
                   chunk_frames=chunk_frames, min_frames=min_frames,
@@ -195,13 +226,17 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
                   input_pattern=input_pattern, movie_stall_frames=movie_stall_frames,
                   deep_min_keys=deep_min_keys, again_min_keys=again_min_keys, max_plays=max_plays,
                   post_min_frames=post_min_frames, post_stall_frames=post_stall_frames,
-                  post_max_frames=post_max_frames)
+                  post_max_frames=post_max_frames, boot_min_frames=boot_min_frames,
+                  boot_stall_frames=boot_stall_frames, boot_max_frames=boot_max_frames,
+                  schedule=schedule)
     validate_limits(limits)
     positive(random_seed, "random_seed", (1 << 64) - 1, zero=True)
     if limits["baseline_frames"] > timeline.frame_count:
         raise ValueError("Baseline exceeds the recording")
     cuts = 2 + (limits["baseline_frames"] - 1) // checkpoint_frames
-    if cuts > 1001 or cuts * len(COHORTS) * trials_per_cohort > 100_000:
+    per_cut = (sum(len(runs) for runs in TASK_RUNS.values()) if schedule == "deepeel"
+               else len(COHORTS) * trials_per_cohort)
+    if cuts > 1001 or cuts * per_cut > 100_000:
         raise ValueError("Experiment exceeds 1001 checkpoints or 100000 trials; use a larger checkpoint interval")
     if host_kind not in ("reference", "desktop"):
         raise ValueError("Unknown host kind")
@@ -308,9 +343,9 @@ def movie_lookahead(config, timeline, frame):
 
 
 def trial_inputs(config, timeline, cohort, seed, start, count):
-    """A trial's ordinary inputs; the post-movie run holds every pad released."""
+    """A trial's ordinary inputs; the idle runs hold every pad released."""
     limits = config["limits"]
-    if cohort == POST_MOVIE:
+    if cohort in (POST_MOVIE, BOOT_ATTRACT):
         return [{"frames": count, "masks": [0] * timeline.ports}]
     return generate_runs(timeline, cohort, seed, start, count, limits["hold_frames"],
                          limits.get("input_pattern", "block"))
@@ -319,9 +354,11 @@ def trial_inputs(config, timeline, cohort, seed, start, count):
 def trial_rules(config, cohort):
     """Minimum, stall, frame cap and wall cap for one kind of run."""
     limits = config["limits"]
-    if cohort == POST_MOVIE:
-        return dict(min=limits["post_min_frames"], stall=limits["post_stall_frames"],
-                    max=limits["post_max_frames"], wall=max(limits["max_wall_seconds"], POST_MAX_WALL_SECONDS))
+    for _, idle, prefix in IDLE_RUNS:
+        if cohort == idle:
+            return dict(min=limits[prefix + "_min_frames"], stall=limits[prefix + "_stall_frames"],
+                        max=limits[prefix + "_max_frames"],
+                        wall=max(limits["max_wall_seconds"], POST_MAX_WALL_SECONDS))
     return dict(min=limits["min_frames"], stall=limits["stagnation_frames"],
                 max=limits["max_frames"], wall=limits["max_wall_seconds"])
 
@@ -556,23 +593,121 @@ def trial_name(item, cohort, index):
     return f"{base}-{cohort}-{index:03d}"
 
 
-def campaign(config, baseline, post=None):
+def bitrev(value):
+    """deepeel's tie-break key: bit-reversed index, so ties spread over the game."""
+    return int(f"{value & 0xFFFFFFFF:032b}"[::-1], 2)
+
+
+def score_bucket(score):
+    bucket = 0
+    while score and bucket < SCORE_BUCKETS - 1:
+        score >>= 1
+        bucket += 1
+    return bucket
+
+
+def weighted_campaign(config, baseline, idle, cut_scores):
+    """The "deepeel" schedule (see TASK_RUNS): a pool of (technique, item)
+    tasks, each four runs, picked by expected new keys per process second."""
+    limits = config["limits"]
+    again = limits.get("again_min_keys", 0)
+    plays = limits.get("max_plays", 1)
+    tasks, stats, regions = [], {}, {}
+    picked = dict.fromkeys(TECHNIQUES, 0)
+    launches = 0
+    counter = {"id": 0, "deep": 0}
+
+    def add(item, techniques=TECHNIQUES):
+        tasks.extend({"tech": tech, "item": item} for tech in techniques)
+
+    def new_item(seed, origin, score, key, techniques=TECHNIQUES):
+        if counter["id"] >= MAX_QUEUE_ITEMS:
+            return
+        add({"id": counter["id"], "pass": 0, "seed": seed, "origin": origin, "score": score, "key": key},
+            techniques)
+        counter["id"] += 1
+
+    def snapshot(snap, origin):
+        new_item(snap, origin, snap.get("found", 0), bitrev(counter["deep"]))
+        counter["deep"] += 1
+
+    def rate(task):
+        item = task["item"]
+        keys, seconds = stats.get((task["tech"], item["pass"] != 0, score_bucket(item["score"])), (0, 0.0))
+        prior = PRIOR_KEYS + min(item["score"], PRIOR_SCORE_CAP) / PRIOR_SCORE_DIV
+        return (keys + PRIOR_WEIGHT * prior) / (seconds + PRIOR_WEIGHT * PRIOR_SECONDS)
+
+    def region(task):
+        return min(task["item"]["seed"]["frame"] // REGION_FRAMES, 511)
+
+    def priority(task):
+        expected, got = regions.get(region(task), (0.0, 0))
+        return rate(task) * min(4.0, max(0.25, (got + REGION_PRIOR) / (expected + REGION_PRIOR)))
+
+    cuts = sorted(baseline["checkpoints"], key=lambda row: row["frame"])
+    for index, seed in enumerate(cuts):
+        new_item(seed, "baseline", cut_scores.get(seed["frame"], 0), bitrev(index))
+    for key in range(1, BOOT_RANDOM_TASKS):  # more power-on pad runs, each its own seeds
+        new_item(cuts[0], "power-on", 0, key, ("random",))
+    for trial in idle:
+        for snap in trial.get("snapshots", ()):
+            snapshot(snap, trial["name"])
+    while tasks:
+        if launches % FLOOR_EVERY == FLOOR_EVERY - 1:
+            have = {task["tech"] for task in tasks}
+            floor = min(have, key=lambda tech: (picked[tech], TECHNIQUES.index(tech)))
+            index = min((i for i, task in enumerate(tasks) if task["tech"] == floor),
+                        key=lambda i: (tasks[i]["item"]["pass"], tasks[i]["item"]["key"], i))
+        else:
+            index = max(range(len(tasks)),
+                        key=lambda i: (priority(tasks[i]), -tasks[i]["item"]["key"], -i))
+        task = tasks.pop(index)
+        tech, item = task["tech"], task["item"]
+        launches += 1
+        picked[tech] += 1
+        gain, seconds, counts = 0, 0.0, {}
+        for cohort in TASK_RUNS[tech]:
+            run = counts.get(cohort, 0)
+            counts[cohort] = run + 1
+            name = trial_name(item, cohort, run)
+            trial = yield name, item, cohort
+            gain += trial["new_observation_keys"]
+            seconds += trial["process_seconds"]
+            for snap in trial.get("snapshots", ()):
+                snapshot(snap, name)
+        seconds = max(seconds, 0.1)
+        expected, got = regions.get(region(task), (0.0, 0))
+        regions[region(task)] = (expected + rate(task) * seconds, got + gain)
+        bucket = (tech, item["pass"] != 0, score_bucket(item["score"]))
+        keys, spent = stats.get(bucket, (0, 0.0))
+        stats[bucket] = (keys + gain, spent + seconds)
+        # An item that still gives is played again with other seeds.
+        if again and gain >= again and item["pass"] + 1 < plays:
+            add({**item, "pass": item["pass"] + 1, "score": gain}, (tech,))
+
+
+def campaign(config, baseline, idle=(), cut_scores=None):
     """The trial queue, as deepeel's campaign runs it. Yields (name, item,
     cohort) and takes each finished trial back through send(); the same walk
     drives a run and its audit, so the queue is rederived from receipts.
 
-    Items start as the baseline's cuts, in order. A trial's snapshots (chunks
-    that found deep_min_keys or more) join the back of the queue as new items;
-    an item whose trials together found again_min_keys or more is queued again
-    with fresh seeds (its next pass), up to max_plays plays. Experiments made
-    before these limits existed keep the old fixed schedule."""
+    Schedule "deepeel" is weighted_campaign. Schedule "cohorts" (experiments
+    made before it): items start as the baseline's cuts, in order, each run
+    once per cohort. A trial's snapshots (chunks that found deep_min_keys or
+    more) join the back of the queue as new items; an item whose trials
+    together found again_min_keys or more is queued again with fresh seeds
+    (its next pass), up to max_plays plays."""
     limits = config["limits"]
+    if limits.get("schedule", "cohorts") == "deepeel":
+        yield from weighted_campaign(config, baseline, idle, cut_scores or {})
+        return
     again = limits.get("again_min_keys", 0)
     plays = limits.get("max_plays", 1)
     queue = deque({"id": index, "pass": 0, "seed": seed, "origin": "baseline"}
                   for index, seed in enumerate(baseline["checkpoints"]))
-    for snapshot in (post or {}).get("snapshots", ()):
-        queue.append({"id": len(queue), "pass": 0, "seed": snapshot, "origin": "post-movie"})
+    for trial in idle:
+        for snapshot in trial.get("snapshots", ()):
+            queue.append({"id": len(queue), "pass": 0, "seed": snapshot, "origin": trial["name"]})
     next_id = len(queue)
     while queue:
         item = queue.popleft()
@@ -614,6 +749,15 @@ def validate_baseline(root, config, timeline, receipt):
         raise ValueError("Baseline differs from original configuration/timeline/cut schedule")
 
 
+def snapshot_record(config, seed, total, checkpoint, fresh):
+    """A chunk end saved as a new item; the weighted schedule also keeps what
+    the chunk found there, its score."""
+    record = {"frame": seed["frame"] + total, "artifact": checkpoint}
+    if config["limits"].get("schedule", "cohorts") == "deepeel":
+        record["found"] = len(fresh)
+    return record
+
+
 def validate_trial(root, config, timeline, name, seed, cohort, known):
     """Rederive completed-trial claims from all original launches and captures."""
     trial = read_json(root / "receipts" / (name + ".json"))
@@ -650,7 +794,7 @@ def validate_trial(root, config, timeline, name, seed, cohort, known):
             last_new = total
         checkpoint = final_checkpoint(receipt)
         if deep and len(fresh) >= deep:
-            snapshots.append({"frame": seed["frame"] + total, "artifact": checkpoint})
+            snapshots.append(snapshot_record(config, seed, total, checkpoint, fresh))
         stagnant = (total >= rules["min"] and active >= limits["min_wall_seconds"]
                     and total - last_new >= rules["stall"])
         if index + 1 < len(names) and (total >= rules["max"] or stagnant):
@@ -717,7 +861,7 @@ def run_trial(root, config, timeline, name, item, cohort, known):
         chunks.append(chunk_name)
         checkpoint = final_checkpoint(receipt)
         if deep and len(fresh) >= deep:
-            snapshots.append({"frame": seed["frame"] + total, "artifact": checkpoint})
+            snapshots.append(snapshot_record(config, seed, total, checkpoint, fresh))
         write_gap_report(root, config, profile, chunk_name)
         if total >= rules["max"]:
             reason = "max_frames"
@@ -742,15 +886,62 @@ def run_trial(root, config, timeline, name, item, cohort, known):
     return trial
 
 
-def post_movie_enabled(config, timeline):
-    """deepeel runs it from each movie's end state, so only a full baseline has one."""
+def idle_enabled(config, timeline, prefix):
+    """Boot attract needs only power-on; deepeel runs the post-movie phase from
+    each movie's end state, so only a full baseline has one. Experiments made
+    before a run existed lack its limits and skip it."""
     limits = config["limits"]
-    return bool(limits.get("post_max_frames")) and limits["baseline_frames"] == timeline.frame_count
+    if not limits.get(prefix + "_max_frames"):
+        return False
+    return prefix == "boot" or limits["baseline_frames"] == timeline.frame_count
+
+
+def idle_item(baseline, prefix):
+    pick = min if prefix == "boot" else max
+    seed = pick(baseline["checkpoints"], key=lambda row: row["frame"])
+    return {"id": -1, "pass": 0, "seed": seed, "origin": "power-on" if prefix == "boot" else "baseline end"}
+
+
+def post_movie_enabled(config, timeline):
+    return idle_enabled(config, timeline, "post")
 
 
 def post_movie_item(baseline):
-    end = max(baseline["checkpoints"], key=lambda row: row["frame"])
-    return {"id": -1, "pass": 0, "seed": end, "origin": "baseline end"}
+    return idle_item(baseline, "post")
+
+
+def cut_scores(stagnation):
+    """A cut's score: keys the movie found in the segment ending at it."""
+    return {row["to"]: row["new_keys"] for row in stagnation["segments"]}
+
+
+def idle_runs(root, config, timeline, baseline, known, *, run=False, max_trials=None):
+    """The no-input runs, in order, before the queue. Returns (finished
+    trials, all_done); a missing one stops the walk."""
+    done = []
+    for name, cohort, prefix in IDLE_RUNS:
+        if not idle_enabled(config, timeline, prefix):
+            continue
+        item = idle_item(baseline, prefix)
+        if (root / "receipts" / (name + ".json")).is_file():
+            trial = validate_trial(root, config, timeline, name, item["seed"], cohort, known)
+        elif any((root / "receipts").glob(name + "-*.claim.json")):
+            raise RuntimeError(f"Interrupted {name} run; inspect evidence and start a new experiment")
+        elif run and (max_trials is None or max_trials > 0):
+            trial = run_trial(root, config, timeline, name, item, cohort, known)
+            print(json.dumps({name: trial["frames"], "new_keys": trial["new_observation_keys"],
+                              "snapshots": len(trial["snapshots"]), "stop": trial["stop_reason"]}), flush=True)
+        else:
+            return done, False
+        done.append(trial)
+    return done, True
+
+
+def idle_summary(trial):
+    if trial is None:
+        return "not_run"
+    return ({key: trial[key] for key in ("frames", "new_observation_keys", "stop_reason")}
+            | {"snapshots": len(trial["snapshots"])})
 
 
 def run_experiment(root, *, max_trials=None):
@@ -792,23 +983,12 @@ def run_experiment(root, *, max_trials=None):
             segments.append((seed["frame"], target["frame"], observed_keys(segment_profile)))
     stagnation = stagnation_report(limits, segments)
     write_once(root / "receipts/baseline.stagnation.json", stagnation)
-    post = None
-    if post_movie_enabled(config, timeline):
-        if (root / "receipts/post-movie.json").is_file():
-            post = validate_trial(root, config, timeline, "post-movie", post_movie_item(baseline)["seed"],
-                                  POST_MOVIE, known)
-        elif max_trials is None or max_trials > 0:
-            if any((root / "receipts").glob("post-movie-*.claim.json")):
-                raise RuntimeError("Interrupted post-movie run; inspect evidence and start a new experiment")
-            post = run_trial(root, config, timeline, "post-movie", post_movie_item(baseline), POST_MOVIE, known)
-            print(json.dumps({"post_movie": post["frames"], "new_keys": post["new_observation_keys"],
-                              "snapshots": len(post["snapshots"]), "stop": post["stop_reason"]}), flush=True)
+    idle, idle_done = idle_runs(root, config, timeline, baseline, known, run=True, max_trials=max_trials)
+    named = {trial["name"]: trial for trial in idle}
     completed = []
     launched = 0
-    if post_movie_enabled(config, timeline) and post is None:
-        walk = iter(())  # the post-movie run comes first; nothing queued before it
-    else:
-        walk = campaign(config, baseline, post)
+    # The idle runs come first; nothing is queued before they finish.
+    walk = campaign(config, baseline, idle, cut_scores(stagnation)) if idle_done else iter(())
     try:
         name, item, cohort = next(walk)
         while True:
@@ -838,8 +1018,13 @@ def run_experiment(root, *, max_trials=None):
             "completed_trials": len(completed), "queue_finished": queue_done,
             "snapshots_queued": sum(len(trial.get("snapshots", ())) for trial in completed),
             "requeued_trials": sum(1 for trial in completed if trial.get("pass", 0)),
-            "post_movie": ({key: post[key] for key in ("frames", "new_observation_keys", "stop_reason")}
-                           | {"snapshots": len(post["snapshots"])}) if post else "not_run",
+            "boot_attract": idle_summary(named.get("boot-attract")),
+            "post_movie": idle_summary(named.get("post-movie")),
+            "schedule": limits.get("schedule", "cohorts"),
+            "trials_by_cohort": {cohort: sum(1 for trial in completed if trial["cohort"] == cohort)
+                                 for cohort in COHORTS},
+            "keys_by_cohort": {cohort: sum(trial["new_observation_keys"] for trial in completed
+                                           if trial["cohort"] == cohort) for cohort in COHORTS},
             "checkpoint_continuations_checked": config["verify_checkpoints"],
             "baseline_status": stagnation["status"], "baseline_meaning": stagnation["meaning"],
             "sync": sync["status"] if sync else "not_checked",
@@ -883,20 +1068,15 @@ def audit_experiment(root):
                 if (claim["seed"] != seed["artifact"] or claim["input"]["sha256"] != script_digest(runs)
                         or final_checkpoint(receipt)["sha256"] != target["artifact"]["sha256"]):
                     raise ValueError("Checkpoint qualification differs from original baseline route")
+    stagnation = stagnation_report(config["limits"], segments)
     if complete and (root / "receipts/baseline.stagnation.json").is_file():
-        write_once(root / "receipts/baseline.stagnation.json", stagnation_report(config["limits"], segments))
-    post = None
-    if post_movie_enabled(config, timeline):
-        if (root / "receipts/post-movie.json").is_file():
-            post = validate_trial(root, config, timeline, "post-movie", post_movie_item(baseline)["seed"],
-                                  POST_MOVIE, known)
-            expected_runs.update(post["chunks"])
-        elif any((root / "receipts").glob("post-movie-*.claim.json")):
-            raise RuntimeError("Interrupted post-movie run has no completed receipt")
+        write_once(root / "receipts/baseline.stagnation.json", stagnation)
+    idle, idle_done = idle_runs(root, config, timeline, baseline, known)
+    for trial in idle:
+        expected_runs.update(trial["chunks"])
     # Trials run strictly in queue order, so the walk stops at the first one
     # not yet run; anything retained beyond it is outside the schedule.
-    walk = (iter(()) if post_movie_enabled(config, timeline) and post is None
-            else campaign(config, baseline, post))
+    walk = campaign(config, baseline, idle, cut_scores(stagnation)) if idle_done else iter(())
     try:
         name, item, cohort = next(walk)
         while True:
@@ -938,9 +1118,12 @@ def main(argv=None):
                           ("movie-stall-frames", MOVIE_STALL_FRAMES), ("deep-min-keys", DEEP_MIN_KEYS),
                           ("again-min-keys", AGAIN_MIN_KEYS), ("max-plays", MAX_PLAYS),
                           ("post-min-frames", POST_MIN_FRAMES), ("post-stall-frames", POST_STALL_FRAMES),
-                          ("post-max-frames", POST_MAX_FRAMES)):
+                          ("post-max-frames", POST_MAX_FRAMES), ("boot-min-frames", BOOT_MIN_FRAMES),
+                          ("boot-stall-frames", BOOT_STALL_FRAMES), ("boot-max-frames", BOOT_MAX_FRAMES)):
         run.add_argument("--" + name, type=int, default=default)
     run.add_argument("--input-pattern", choices=PATTERNS, default="deepeel")
+    run.add_argument("--schedule", choices=SCHEDULES, default="deepeel",
+                     help="deepeel: yield-weighted random and splice tasks; cohorts: one trial per cohort per item")
     run.add_argument("--input-boundary", choices=("host-frame", "vblank-edge"), default="host-frame",
                      help="Where movie rows are installed; BizHawk BSNES movies need vblank-edge")
     run.add_argument("--sync-reference", type=Path,
