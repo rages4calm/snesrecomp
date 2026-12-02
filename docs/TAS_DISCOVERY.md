@@ -301,7 +301,7 @@ Defaults against deepeel (`src/explore/campaign.h` at `0d81175`):
 | Requeue productive tasks | `--again-min-keys 64`, `--max-plays 12` | `CAMP_RANDOM_AGAIN 64` / `PASSES 12` | same; keys, not bytes |
 | Task priority | yield per process second, score prior, neighbourhood correction, 1 start in 8 to the least-served technique | `CAMP_PRIOR_*`, `CAMP_REGION_*`, `CAMP_FLOOR_EVERY 8` | same constants; keys, not bytes |
 | Boot attract | `--boot-min-frames 36000`, `--boot-stall-frames 3600`, `--boot-max-frames 216000` | `CAMP_ATTRACT_MIN` / `STALL` / `MAX` | 0 turns it off |
-| Post-movie run | `--post-min-frames 10800`, `--post-stall-frames 3600`, `--post-max-frames 216000` | `CAMP_POST_ATTRACT_MIN 10800` / `STALL 3600` | the cap is deepeel's boot-attract `CAMP_ATTRACT_MAX`; 0 turns it off |
+| Post-movie run | `--post-min-frames 14400`, `--post-stall-frames 7200`, `--post-max-frames 216000` | `CAMP_POST_ATTRACT_MIN 14400` / `STALL 7200` | the cap is deepeel's boot-attract `CAMP_ATTRACT_MAX`; 0 turns it off |
 
 Two runs with no input come before any pad or splice task. The `boot-attract`
 run plays the game from power-on with every pad released: at least
@@ -309,9 +309,11 @@ run plays the game from power-on with every pad released: at least
 an attract mode or demo loop that shows much of the game plays out. When the
 baseline is the whole movie, the `post-movie` run then keeps the game running
 from the movie's end state the same way, so the ending and credits play out.
-Snapshot-on-discovery applies to both like any run (deepeel's source does not
-say whether it does there), so their snapshots join the queue after the cuts:
-boot attract's first, then post-movie's.
+These two runs feed coverage only: their snapshots are recorded but do not
+join the queue, as in deepeel since 10c1c01. On Plok the boot attract run found
+22 gaps by itself, while the four tasks started from its snapshots found none.
+`--idle-snapshots` queues them again, after the cuts (boot attract's first, then
+post-movie's); experiments made before this option keep that behaviour.
 
 The queue is a pool of tasks, not a line (`--schedule deepeel`, the default).
 The next task is the one expected to find the most new keys per process second:

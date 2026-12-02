@@ -51,12 +51,13 @@ MOVIE_STALL_FRAMES = 36000
 # keys (fallback entry identities), not ROM bytes as in deepeel.
 DEEP_MIN_KEYS, AGAIN_MIN_KEYS, MAX_PLAYS = 32, 64, 12
 MAX_QUEUE_ITEMS = 20_000
-# deepeel's post-movie phase ("attract mode (no input)" in campaign.h):
-# from the movie's end state, no input, at least CAMP_POST_ATTRACT_MIN 10800
-# frames, then stop after CAMP_POST_ATTRACT_STALL 3600 with nothing new. Its
-# cap is the boot attract's CAMP_ATTRACT_MAX 216000 (1 h of game time).
+# deepeel's post-movie phase ("attract mode (no input)" in campaign.h, as of
+# 471aa2f): from the movie's end state, no input, at least
+# CAMP_POST_ATTRACT_MIN 14400 frames, then stop after CAMP_POST_ATTRACT_STALL
+# 7200 with nothing new (an ending may walk known code for long). Its cap is
+# the boot attract's CAMP_ATTRACT_MAX 216000 (1 h of game time).
 POST_MOVIE = "post_movie"
-POST_MIN_FRAMES, POST_STALL_FRAMES, POST_MAX_FRAMES = 10800, 3600, 216000
+POST_MIN_FRAMES, POST_STALL_FRAMES, POST_MAX_FRAMES = 14400, 7200, 216000
 POST_MAX_WALL_SECONDS = 3600
 # deepeel's boot attract: from power-on, no input, at least CAMP_ATTRACT_MIN
 # 36000 frames, then stop after CAMP_ATTRACT_STALL 3600 with nothing new, capped
@@ -65,6 +66,9 @@ BOOT_ATTRACT = "boot_attract"
 BOOT_MIN_FRAMES, BOOT_STALL_FRAMES, BOOT_MAX_FRAMES = 36000, 3600, 216000
 # Idle runs (no input): receipt name, cohort, and the limits that set them.
 IDLE_RUNS = (("boot-attract", BOOT_ATTRACT, "boot"), ("post-movie", POST_MOVIE, "post"))
+# Idle runs feed coverage only: deepeel (10c1c01) stopped queuing their
+# snapshots, and on Plok the four tasks started from boot-attract snapshots
+# found nothing. Experiments without the limit keep queuing them.
 # The "deepeel" schedule (src/explore/stack.c at 0d81175). Every item is two
 # tasks of CAMP_RANDOM_RUNS 4 runs: random pads (the first two never press
 # Start, the first of those never presses Select either) and splices (random
@@ -187,6 +191,8 @@ def validate_limits(limits):
             raise ValueError(f"{prefix}_min_frames exceeds {prefix}_max_frames")
     if limits.get("schedule", "cohorts") not in SCHEDULES:
         raise ValueError("Invalid schedule")
+    if type(limits.get("idle_snapshots", True)) is not bool:
+        raise ValueError("Invalid idle_snapshots")
 
 
 def bound_inputs(config):
@@ -206,7 +212,8 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
                input_boundary="host-frame", deep_min_keys=DEEP_MIN_KEYS,
                again_min_keys=AGAIN_MIN_KEYS, max_plays=MAX_PLAYS,
                post_min_frames=None, post_stall_frames=None, post_max_frames=None,
-               boot_min_frames=None, boot_stall_frames=None, boot_max_frames=None, schedule="deepeel"):
+               boot_min_frames=None, boot_stall_frames=None, boot_max_frames=None, schedule="deepeel",
+               idle_snapshots=False):
     root = Path(root).resolve()
     value = load_recording(recording_path, rom)
     timeline = Timeline(value)
@@ -228,7 +235,7 @@ def initialize(root, recording_path, rom, host, *, host_kind="reference", host_a
                   post_min_frames=post_min_frames, post_stall_frames=post_stall_frames,
                   post_max_frames=post_max_frames, boot_min_frames=boot_min_frames,
                   boot_stall_frames=boot_stall_frames, boot_max_frames=boot_max_frames,
-                  schedule=schedule)
+                  schedule=schedule, idle_snapshots=idle_snapshots)
     validate_limits(limits)
     positive(random_seed, "random_seed", (1 << 64) - 1, zero=True)
     if limits["baseline_frames"] > timeline.frame_count:
@@ -649,7 +656,7 @@ def weighted_campaign(config, baseline, idle, cut_scores):
         new_item(seed, "baseline", cut_scores.get(seed["frame"], 0), bitrev(index))
     for key in range(1, BOOT_RANDOM_TASKS):  # more power-on pad runs, each its own seeds
         new_item(cuts[0], "power-on", 0, key, ("random",))
-    for trial in idle:
+    for trial in idle_queued(config, idle):
         for snap in trial.get("snapshots", ()):
             snapshot(snap, trial["name"])
     while tasks:
@@ -686,6 +693,11 @@ def weighted_campaign(config, baseline, idle, cut_scores):
             add({**item, "pass": item["pass"] + 1, "score": gain}, (tech,))
 
 
+def idle_queued(config, idle):
+    """The idle runs whose snapshots join the queue (see IDLE_RUNS)."""
+    return idle if config["limits"].get("idle_snapshots", True) else ()
+
+
 def campaign(config, baseline, idle=(), cut_scores=None):
     """The trial queue, as deepeel's campaign runs it. Yields (name, item,
     cohort) and takes each finished trial back through send(); the same walk
@@ -705,7 +717,7 @@ def campaign(config, baseline, idle=(), cut_scores=None):
     plays = limits.get("max_plays", 1)
     queue = deque({"id": index, "pass": 0, "seed": seed, "origin": "baseline"}
                   for index, seed in enumerate(baseline["checkpoints"]))
-    for trial in idle:
+    for trial in idle_queued(config, idle):
         for snapshot in trial.get("snapshots", ()):
             queue.append({"id": len(queue), "pass": 0, "seed": snapshot, "origin": trial["name"]})
     next_id = len(queue)
@@ -1124,6 +1136,8 @@ def main(argv=None):
     run.add_argument("--input-pattern", choices=PATTERNS, default="deepeel")
     run.add_argument("--schedule", choices=SCHEDULES, default="deepeel",
                      help="deepeel: yield-weighted random and splice tasks; cohorts: one trial per cohort per item")
+    run.add_argument("--idle-snapshots", action="store_true",
+                     help="Also queue snapshots from the no-input runs (boot attract, post-movie)")
     run.add_argument("--input-boundary", choices=("host-frame", "vblank-edge"), default="host-frame",
                      help="Where movie rows are installed; BizHawk BSNES movies need vblank-edge")
     run.add_argument("--sync-reference", type=Path,

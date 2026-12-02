@@ -187,7 +187,8 @@ def test_post_movie_run_idles_from_the_movie_end_then_seeds_the_queue(tmp_path, 
                         lambda name: {name} if name in ("post-movie-00000", "post-movie-00001") else set())
     monkeypatch.setattr(replay, "write_gap_report", lambda *args: None)
     root = init(tmp_path, experiment_inputs, deep_min_keys=1, again_min_keys=0,
-                post_min_frames=4, post_stall_frames=2, post_max_frames=20)
+                post_min_frames=4, post_stall_frames=2, post_max_frames=20,
+                idle_snapshots=True)  # opted in: their snapshots join the queue
     assert replay.run_experiment(root, max_trials=0)["post_movie"] == "not_run"
     result = replay.run_experiment(root, max_trials=4)
     post = replay.read_json(root / "receipts/post-movie.json")
@@ -226,7 +227,7 @@ def test_boot_attract_idles_from_power_on_before_the_post_movie_run(tmp_path, ex
     monkeypatch.setattr(replay, "write_gap_report", lambda *args: None)
     root = init(tmp_path, experiment_inputs, deep_min_keys=1, again_min_keys=0,
                 boot_min_frames=4, boot_stall_frames=2, boot_max_frames=20,
-                post_min_frames=2, post_stall_frames=2, post_max_frames=20)
+                post_min_frames=2, post_stall_frames=2, post_max_frames=20, idle_snapshots=True)
     held = replay.run_experiment(root, max_trials=0)
     assert held["boot_attract"] == "not_run" and held["post_movie"] == "not_run"
     result = replay.run_experiment(root)
@@ -249,6 +250,18 @@ def test_boot_attract_idles_from_power_on_before_the_post_movie_run(tmp_path, ex
                       boot_min_frames=2, boot_stall_frames=2, boot_max_frames=4, post_min_frames=2, post_max_frames=20)
     shortened = replay.run_experiment(short, max_trials=1)
     assert shortened["boot_attract"] != "not_run" and shortened["post_movie"] == "not_run"
+
+
+def test_idle_snapshots_stay_out_of_the_queue_unless_opted_in():
+    # deepeel 10c1c01: the no-input runs feed coverage only. Experiments made
+    # before the limit existed keep queuing them.
+    idle = [{"name": "boot-attract", "snapshots": [{"frame": 50, "artifact": {"path": "snap"}, "found": 9}]}]
+    for limits, queued in (({"idle_snapshots": False}, False), ({"idle_snapshots": True}, True), ({}, True)):
+        # Two cuts; the weighted schedule adds three power-on pad items.
+        for config, items in ((schedule_config(**limits), 5),
+                              ({"limits": {"trials_per_cohort": 1, **limits}, "random_seed": 1}, 2)):
+            order = drive(config, cut_list(2), lambda name: (0, []), idle=idle)
+            assert len({name.split("-")[1] for name in order}) == items + queued, config
 
 
 def drive(config, baseline, found, scores=None, idle=()):
