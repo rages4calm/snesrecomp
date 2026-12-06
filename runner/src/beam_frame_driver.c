@@ -206,11 +206,53 @@ void snes_beam_frame_driver_deadlines(uint64_t *deadline, uint64_t *hard) {
 static void (*s_prev_pc_hook)(uint32_t pc24, int m_flag, int x_flag);
 static uint32_t s_last_pc;
 static uint64_t s_last_dma; /* g_snes_dma_charged as the last instruction started */
+static uint64_t s_last_mc;  /* the master clock it started at */
 uint32_t snes_beam_frame_driver_last_pc(void) { return s_last_pc; }
 static void record_pc(uint32_t pc24, int m_flag, int x_flag) {
   if (s_prev_pc_hook) s_prev_pc_hook(pc24, m_flag, x_flag);
   s_last_pc = pc24;
   s_last_dma = g_snes_dma_charged;
+  s_last_mc = g_cpu.master_cycles;
+}
+
+/* ── bsnes v115's IRQ rules (snes_set_irq_rule_bsnes) ─────────────────────
+ * The comparator latches at the IRQ transition (snes.h). From there bsnes
+ * (wdc65816 + sfc/cpu/irq.cpp, cpu.cpp):
+ *  - tests for the interrupt at the START of each instruction's last bus
+ *    cycle (lastCycle), so it follows the first instruction whose last cycle
+ *    starts at or after the transition;
+ *  - in WAI, runs 6-clock idle cycles and tests at the start of each; the one
+ *    that sees the transition and one more idle follow, then the interrupt;
+ *  - spends the sequence on a dummy read at PC (that region's speed), an idle
+ *    cycle, four pushes and the two vector reads: speed(PC) + 54 clocks.
+ * The WAI the CPU halted on: its PC and start clock (from record_pc). */
+static uint32_t s_wai_pc;
+static uint64_t s_wai_mc;
+static void note_wai(void) {
+  s_wai_pc = s_last_pc;
+  s_wai_mc = s_last_mc;
+}
+
+/* A 6-clock CPU cycle from `t`, with the DRAM refresh that follows a cycle
+ * ending at or past the line's refresh point (bsnes CPU::step). */
+static uint64_t bsnes_idle_after(uint64_t t) {
+  const uint64_t r = snes_refresh_at_beam() ? snes_next_refresh(g_snes, t) : UINT64_MAX;
+  t += 6u;
+  return r <= t ? t + 40u : t;
+}
+
+/* An asserted IRQ line wakes the WAI: where the CPU is when the next thing
+ * starts (the interrupt sequence, or the instruction after WAI with I set). */
+static void bsnes_wai_wake(void) {
+  if (!snes_irq_rule_bsnes() || !s_wai_pc || !g_snes->inIrq) return;
+  if (snes_read(g_snes, s_wai_pc) != 0xCB) return; /* not seen starting */
+  const uint64_t t = snes_irq_latch_clock();
+  uint64_t p = s_wai_mc + snes_bus_clocks(s_wai_pc); /* first idle's start */
+  while (p < t)
+    p = bsnes_idle_after(p);
+  p = bsnes_idle_after(bsnes_idle_after(p));
+  if (p > g_cpu.master_cycles)
+    advance_parked(p);
 }
 
 /* One CPU slice to `deadline`; `hard` is the first stop that is not a DRAM
@@ -229,8 +271,10 @@ static bool run_slice_at(uint32_t entry, uint64_t deadline, uint64_t hard, uint6
   snes_refresh_charge();
   const bool taken_back = s_hooks && s_hooks->slice_end && s_hooks->slice_end();
   update_resume_pc();
-  if (interp_bridge_lle_took_wai())
+  if (interp_bridge_lle_took_wai()) {
     s_wai_halted = true;
+    note_wai();
+  }
   /* The beam where the CPU is: RDNMI and $4212 for the next decision. */
   snes_sync_master_clock(g_snes, g_cpu.master_cycles);
   return taken_back;
@@ -248,7 +292,8 @@ static void take_interrupt(uint32_t vector, uint64_t frame_end, bool nmi) {
   if (s_hooks && s_hooks->interrupt_entry) s_hooks->interrupt_entry(nmi);
   cpu_push_interrupt_frame_at(&g_cpu, s_resume_pc);
   g_cpu.cycles += BFD_INTERRUPT_CYCLES;
-  g_cpu.master_cycles += BFD_INTERRUPT_CLOCKS;
+  g_cpu.master_cycles += snes_irq_rule_bsnes() ? snes_bus_clocks(s_resume_pc) + 54u
+                                               : BFD_INTERRUPT_CLOCKS;
   snes_refresh_charge(); /* a refresh point inside the sequence stalls it */
   if (nmi && s_hooks && s_hooks->nmi_taken) s_hooks->nmi_taken();
   if (nmi) {
@@ -267,7 +312,11 @@ static void take_interrupt(uint32_t vector, uint64_t frame_end, bool nmi) {
   } else {
     set_slice_deadline(frame_end, frame_end, frame_end);
     interp_bridge_set_irq_deadline(next_irq_latch); /* as in run_interrupt */
+    s_prev_pc_hook = g_interp_bridge_pc_hook;
+    g_interp_bridge_pc_hook = record_pc;
+    s_last_pc = 0;
     (void)interp_bridge_run_interrupt(&g_cpu, vector);
+    g_interp_bridge_pc_hook = s_prev_pc_hook;
     interp_bridge_set_irq_deadline(NULL);
   }
   set_slice_deadline(0, 0, 0);
@@ -275,8 +324,29 @@ static void take_interrupt(uint32_t vector, uint64_t frame_end, bool nmi) {
   update_resume_pc();
   /* The handler stopped at a WAI (see run_interrupt): halt until the next
    * interrupt line asserts instead of running the handler's tail now. */
-  if (interp_bridge_lle_took_wai())
+  if (interp_bridge_lle_took_wai()) {
     s_wai_halted = true;
+    note_wai();
+  }
+}
+
+/* bsnes rule: the slice stopped at the first boundary past the IRQ
+ * transition. When the last instruction's last cycle started before the
+ * transition, bsnes tests too early to see it there and runs one instruction
+ * more, as finish_nmi_approach does for the NMI. The line is held off for that
+ * one instruction so the bridge runs it instead of yielding at once. (An
+ * acknowledging read of $4211 in it would see the line low, where bsnes reads
+ * it high.) */
+static void finish_irq_approach(void) {
+  if (!snes_irq_rule_bsnes() || !s_last_pc || s_wai_halted || !g_snes->inIrq || g_cpu._flag_I)
+    return;
+  const uint64_t dma = g_snes_dma_charged - s_last_dma;
+  const unsigned last = snes_last_cycle_clocks(s_last_pc, s_resume_pc);
+  if (g_cpu.master_cycles - dma - last >= snes_irq_latch_clock()) return;
+  g_snes->inIrq = false;
+  (void)run_slice(g_cpu.master_cycles + 1u, g_cpu.master_cycles + 1u, g_cpu.master_cycles + 1u);
+  if (g_snes->hIrqEnabled || g_snes->vIrqEnabled)
+    g_snes->inIrq = true;
 }
 
 static void take_nmi(uint64_t frame_end) {
@@ -313,10 +383,36 @@ static uint64_t clocks_to_field_end(void) {
          BFD_MASTER_CYCLES_PER_LINE;
 }
 
+/* One run_frame per field (snes_beam_frame_driver_set_frame_per_field). */
+static bool s_frame_per_field;
+static uint64_t s_prev_frame_end;
+void snes_beam_frame_driver_set_frame_per_field(bool on) { s_frame_per_field = on; }
+
+/* This frame's V=225. Normally the beam's next one. With one frame per field,
+ * when the CPU ran the beam through a whole field past the last boundary (an
+ * atomic general DMA longer than the rest of the field: Final Fantasy Mystic
+ * Quest clears VRAM with a 64 KiB DMA, ~384 lines), it is the boundary after
+ * the last one even though the beam is past it: the frame is empty -- no CPU,
+ * no NMI, the line still owed is taken in the next frame -- and the host's
+ * frames stay one per field, as an emulator's do. Frame-fed input then lands
+ * in the same field it would on bsnes; otherwise every such DMA shifted all
+ * later input one field. */
+static uint64_t next_frame_end(void) {
+  uint64_t end = g_snes->beamMasterLast + clocks_to_field_end();
+  if (s_frame_per_field && s_prev_frame_end && g_snes->beamMasterLast > s_prev_frame_end) {
+    const uint64_t grid = snes_next_field_end(g_snes, s_prev_frame_end);
+    if (grid < end) end = grid;
+  }
+  s_prev_frame_end = end;
+  return end;
+}
+
 static void run_frame_exact(void) {
   const bool booting = s_resume_pc == 0;
   int slices = 0, late_steps = 0;
-  uint64_t frame_end = g_snes->beamMasterLast + clocks_to_field_end();
+  uint64_t frame_end = next_frame_end();
+  /* The beam already passed this field's end (next_frame_end): nothing runs. */
+  const bool empty = !booting && g_snes->beamMasterLast >= frame_end;
   if (s_hooks && s_hooks->frame_start) s_hooks->frame_start(frame_end, booting);
   if (booting) {
     s_resume_pc = reset_vector();
@@ -328,14 +424,16 @@ static void run_frame_exact(void) {
   snes_set_raster_irq_beam_enabled(true);
   ppu_rasterBeginPicture(g_ppu);
   if (booting) ppu_runLineState(g_ppu, 0);
-  if (!booting && g_snes->nmiEnabled &&
+  if (!booting && !empty && g_snes->nmiEnabled &&
       !(s_hooks && s_hooks->field_nmi && s_hooks->field_nmi(frame_end)))
     take_nmi(frame_end);
 
   const uint64_t cpu_end = frame_end + BFD_NMI_SEEN_CLOCKS;
   while (g_cpu.master_cycles < cpu_end && slices++ < BFD_MAX_SLICES_PER_FIELD) {
-    if (s_wai_halted && irq_line_asserted())
+    if (s_wai_halted && irq_line_asserted()) {
+      bsnes_wai_wake();
       s_wai_halted = false;
+    }
     if (!s_wai_halted && !irq_wanted()) {
       /* While a late NMI is possible, one instruction per slice. */
       const bool watch = !booting && late_nmi_possible() && late_steps < BFD_MAX_LATE_NMI_STEPS;
@@ -348,6 +446,7 @@ static void run_frame_exact(void) {
       if (run_slice(deadline, hard, deadline < frame_end ? frame_end : hard))
         slices--;
       if (!s_wai_halted) finish_nmi_approach(frame_end);
+      if (g_cpu.master_cycles < frame_end) finish_irq_approach();
       if (watch && g_cpu.master_cycles > before && g_cpu.master_cycles < frame_end) {
         late_steps++;
         slices--;
@@ -450,7 +549,7 @@ static void run_frame_body(void) {
    * previous frame happened to stop: Doom brackets each VRAM upload with
    * INIDISP=$80 ... $0F in vblank, the $80 landed before a raster walk and the
    * $0F after it, and two of every seven gameplay frames drew black. */
-  frame_end = g_snes->beamMasterLast + clocks_to_field_end();
+  frame_end = next_frame_end();
 
   if (booting) {
     s_resume_pc = reset_vector();
@@ -467,7 +566,7 @@ static void run_frame_body(void) {
 
   /* NMITIMEN gates NMI; nothing is delivered before reset has run, since
    * there is no instruction stream to interrupt yet. */
-  if (!booting && g_snes->nmiEnabled) {
+  if (!booting && g_snes->nmiEnabled && g_snes->beamMasterLast < frame_end) {
     g_snes->inNmi = true;
     s_wai_halted = false;
     run_interrupt(nmi_vector(), frame_end);
@@ -583,6 +682,7 @@ void snes_beam_frame_driver_draw_ppu_frame_observed(
 void snes_beam_frame_driver_reset(void) {
   s_resume_pc = 0;
   s_wai_halted = false;
+  s_prev_frame_end = 0;
 }
 
 void snes_beam_frame_driver_get_position(uint32_t *pc, bool *wai) {

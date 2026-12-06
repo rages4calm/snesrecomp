@@ -76,6 +76,8 @@ static unsigned speed(uint32_t bank, uint32_t addr) {
   return (bank & 0x80) && g_memsel ? 6 : 8;
 }
 
+unsigned snes_bus_clocks(uint32_t addr24) { return speed(addr24 >> 16, addr24); }
+
 /* A read with no side effect: I/O registers (some clear on read) count as 0. */
 static uint8_t peek(uint32_t bank, uint32_t addr) {
   bank &= 0xFF;

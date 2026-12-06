@@ -225,6 +225,28 @@ bool snes_refresh_at_beam(void);
 /* The first refresh point after master clock `after`. */
 uint64_t snes_next_refresh(const Snes *snes, uint64_t after);
 /* The first HDMA run point (H=1104, V<225) after master clock `after`. */
+/* The first V=225 H=0 after master clock `after`. */
+uint64_t snes_next_field_end(const Snes *snes, uint64_t after);
+
+/* IRQ comparator timing. Off (the default): the comparator fires when the beam
+ * crosses H = HTIME*4 (H=0 for a V-only IRQ). On: bsnes v115's rule
+ * (sfc/cpu/irq.cpp). Its IRQ unit sees the H/V counters 10 clocks late,
+ * compares H against (HTIME+1)*4, and polls every 4 clocks. The poll that sees
+ * the match raises the line, and the next poll makes it a transition the CPU
+ * acts on. That puts the transition at H = (HTIME+1)*4 + 14, or H = 14 for a
+ * V-only IRQ, which is where the beam walk latches it in this mode. Only the
+ * unreachable-column edge differs: an H match whose transition would fall on
+ * the next line (HTIME >= 337) does not fire here.
+ * A host opts in once, before running; the setting is not saved. The beam
+ * frame driver's matching recognition, WAI wake and interrupt-sequence rules
+ * key off the same switch (beam_frame_driver.h). */
+void snes_set_irq_rule_bsnes(bool on);
+bool snes_irq_rule_bsnes(void);
+/* The beam column the comparator latches at under the current rule. */
+uint32_t snes_irq_target_col(const Snes *snes);
+/* The master clock of the most recent comparator latch (the beam AT the
+ * target column; the walk stops one clock past it). */
+uint64_t snes_irq_latch_clock(void);
 uint64_t snes_next_hdma_master(const Snes *snes, uint64_t after);
 
 /* Freeze (1) / release (0) the beam across an IRQ handler dispatch — see the

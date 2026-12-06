@@ -45,6 +45,12 @@ void snes_beam_frame_driver_draw_ppu_frame_observed(
  *    instructions, and keeps the beam where the CPU is after each slice. */
 bool snes_beam_frame_driver_exact(void);
 
+/* One run_frame per PPU field, even when the CPU ran the beam through a whole
+ * field inside one atomic operation (a long general DMA): that frame runs
+ * empty instead of the host dropping it. Off by default; a host whose frame
+ * count must match an emulator's (frame-fed input, TAS replay) turns it on. */
+void snes_beam_frame_driver_set_frame_per_field(bool on);
+
 /* Host hooks for the exact rules, all optional: instrumentation and host
  * features, never needed for correctness. */
 typedef struct SnesBeamFrameHooks {

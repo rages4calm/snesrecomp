@@ -6,4 +6,7 @@
  * and left the CPU at next_pc24 (a conditional branch: taken or not). */
 unsigned snes_last_cycle_clocks(uint32_t pc24, uint32_t next_pc24);
 
+/* Master clocks of one CPU bus access at addr24 (WSEL region speed). */
+unsigned snes_bus_clocks(uint32_t addr24);
+
 #endif
