@@ -155,6 +155,7 @@ uint64_t spc_interpreted_probe_instructions(void) { abort(); }
 uint64_t superfx_interpreted_instructions(void) { abort(); }
 uint64_t cx4_interpreted_instructions(void) { abort(); }
 uint64_t superfx_native_hook_entries(void) { abort(); }
+void cx4_report_services(FILE *stream) { (void)stream; abort(); }
 
 static int check(int condition, const char *message) {
   if (!condition)
