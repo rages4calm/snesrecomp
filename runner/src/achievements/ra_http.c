@@ -9,6 +9,8 @@
 
 #if defined(SNESRECOMP_RA_CURL)
 #include <curl/curl.h>
+#elif defined(SNESRECOMP_RA_CURL_DLOPEN)
+#include <dlfcn.h>
 #elif defined(_WIN32)
 #include <windows.h>
 #include <winhttp.h>
@@ -90,7 +92,75 @@ static int buf_append(RaBuf *b, const void *p, size_t n) {
 }
 
 /* ---- backends ------------------------------------------------------------ */
-#if defined(SNESRECOMP_RA_CURL)
+#if defined(SNESRECOMP_RA_CURL_DLOPEN)
+/* libcurl opened at run time, for a build made where curl's headers are not
+ * installed. Only what this file calls, with curl.h's own values: libcurl.so.4
+ * has kept them since 2006. */
+typedef void CURL;
+typedef int CURLcode;
+struct curl_slist;
+enum {
+  CURLE_OK = 0, CURL_GLOBAL_DEFAULT = 3, CURLINFO_RESPONSE_CODE = 0x200002,
+  CURLOPT_WRITEDATA = 10001, CURLOPT_URL = 10002, CURLOPT_TIMEOUT = 13,
+  CURLOPT_POSTFIELDS = 10015, CURLOPT_USERAGENT = 10018, CURLOPT_HTTPHEADER = 10023,
+  CURLOPT_FOLLOWLOCATION = 52, CURLOPT_CONNECTTIMEOUT = 78, CURLOPT_NOSIGNAL = 99,
+  CURLOPT_WRITEFUNCTION = 20011
+};
+static struct {
+  CURLcode (*global_init)(long);
+  void (*global_cleanup)(void);
+  CURL *(*easy_init)(void);
+  CURLcode (*easy_setopt)(CURL *, int, ...);
+  CURLcode (*easy_perform)(CURL *);
+  CURLcode (*easy_getinfo)(CURL *, int, ...);
+  const char *(*easy_strerror)(CURLcode);
+  void (*easy_cleanup)(CURL *);
+  struct curl_slist *(*slist_append)(struct curl_slist *, const char *);
+  void (*slist_free_all)(struct curl_slist *);
+} s_curl;
+#define curl_global_init s_curl.global_init
+#define curl_global_cleanup s_curl.global_cleanup
+#define curl_easy_init s_curl.easy_init
+#define curl_easy_setopt s_curl.easy_setopt
+#define curl_easy_perform s_curl.easy_perform
+#define curl_easy_getinfo s_curl.easy_getinfo
+#define curl_easy_strerror s_curl.easy_strerror
+#define curl_easy_cleanup s_curl.easy_cleanup
+#define curl_slist_append s_curl.slist_append
+#define curl_slist_free_all s_curl.slist_free_all
+
+static int curl_open(void) {
+  static int state;   /* 0 not tried, 1 open, -1 not there */
+  static const char *const names[] = {
+    "libcurl.so.4", "libcurl-gnutls.so.4", "libcurl-nss.so.4", NULL
+  };
+  if (state) return state > 0;
+  state = -1;
+  void *lib = NULL;
+  for (int i = 0; names[i] && !lib; ++i) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+  if (!lib) {
+    fprintf(stderr, "[ra] libcurl is not installed; RetroAchievements needs it\n");
+    return 0;
+  }
+#define LOAD(field, name) \
+  if (!(*(void **)&s_curl.field = dlsym(lib, name))) { dlclose(lib); return 0; }
+  LOAD(global_init, "curl_global_init")
+  LOAD(global_cleanup, "curl_global_cleanup")
+  LOAD(easy_init, "curl_easy_init")
+  LOAD(easy_setopt, "curl_easy_setopt")
+  LOAD(easy_perform, "curl_easy_perform")
+  LOAD(easy_getinfo, "curl_easy_getinfo")
+  LOAD(easy_strerror, "curl_easy_strerror")
+  LOAD(easy_cleanup, "curl_easy_cleanup")
+  LOAD(slist_append, "curl_slist_append")
+  LOAD(slist_free_all, "curl_slist_free_all")
+#undef LOAD
+  state = 1;
+  return 1;
+}
+#endif
+
+#if defined(SNESRECOMP_RA_CURL) || defined(SNESRECOMP_RA_CURL_DLOPEN)
 static size_t curl_write(char *p, size_t size, size_t n, void *ud) {
   return buf_append((RaBuf *)ud, p, size * n) ? size * n : 0;
 }
@@ -129,6 +199,9 @@ static int do_request(const RaReq *r, RaBuf *out) {
 static int net_init(void) {
 #if defined(__SWITCH__)
   if (R_FAILED(socketInitializeDefault())) return 0;
+#endif
+#if defined(SNESRECOMP_RA_CURL_DLOPEN)
+  if (!curl_open()) return 0;
 #endif
   return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
 }
@@ -219,6 +292,8 @@ static void net_exit(void) {}
 int RaHttp_Available(void) {
 #if defined(SNESRECOMP_RA_CURL) || defined(SNESRECOMP_RA_WINHTTP)
   return 1;
+#elif defined(SNESRECOMP_RA_CURL_DLOPEN)
+  return curl_open();
 #else
   return 0;
 #endif

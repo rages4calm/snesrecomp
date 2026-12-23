@@ -770,7 +770,9 @@ function(snesrecomp_target_mod_catalog target preloaded_dir)
         # but a catalog that arrives incomplete (a package removed from the
         # source tree between configure and build, a destination someone else's
         # POST_BUILD wiped) looks exactly like a title with fewer mods.
-        list(JOIN _ids "|" _ids_arg)
+        # A comma: cmd.exe reads "|" as a pipe when CMake runs this step inline
+        # (only a long POST_BUILD goes through a quoted .bat file).
+        list(JOIN _ids "," _ids_arg)
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND ${CMAKE_COMMAND}
                 "-DSNES_MOD_DEST=$<TARGET_FILE_DIR:${target}>/${SNESRECOMP_MOD_CATALOG_DEST}"
@@ -1297,6 +1299,12 @@ function(snesrecomp_target_retroachievements target)
             target_compile_definitions(${target} PRIVATE SNESRECOMP_RA_CURL=1)
             target_link_libraries(${target} PRIVATE CURL::libcurl)
             set(_backend "libcurl")
+        elseif(UNIX AND NOT APPLE)
+            # No curl to build against (the portable tools pack has none): the
+            # player's own libcurl.so.4 is opened when it is first needed.
+            target_compile_definitions(${target} PRIVATE SNESRECOMP_RA_CURL_DLOPEN=1)
+            target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+            set(_backend "the system's libcurl, opened at run time")
         endif()
     endif()
     message(STATUS "${target}: RetroAchievements network backend: ${_backend}")
