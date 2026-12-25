@@ -999,9 +999,9 @@ int ppu_wlog_collect(uint32_t frame, PpuWlogEntry *out, int cap, int *lost) {
  * (8bpp with offset-per-tile, and the two 512-pixel hi-res modes) came out
  * as mode-7 garbage (a mode 5 menu with hi-res text over a 4bpp background
  * showed up as vertical colour stripes). Those modes take the
- * compatibility renderer's scanline until the optimized one grows them;
- * it samples the main screen from the odd hi-res column, as it always did
- * with NewRenderer=0. Regression: tests/ppu/ppu_hires_mode_test.c. */
+ * compatibility renderer's scanline until the optimized one grows them. No
+ * dot is lost: the odd hi-res column goes to renderBuffer, the even one to
+ * the bound hi-res surface. Regression: tests/ppu/ppu_hires_mode_test.c. */
 static bool PpuOptimizedRendererHandlesMode(uint mode) {
   return mode <= 3 || mode == 7;
 }
