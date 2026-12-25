@@ -669,6 +669,11 @@ int snes_savestate_menu_open(uint32_t inputs)
     return 1;
 }
 
+void snes_savestate_menu_note_held(uint32_t inputs)
+{
+    if (s_open) s_prev_inputs |= inputs;
+}
+
 void snes_savestate_menu_poll_nav(uint32_t inputs, uint32_t ticks_ms)
 {
     uint32_t prev = s_prev_inputs;

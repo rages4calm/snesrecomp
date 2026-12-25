@@ -63,6 +63,10 @@ int  snes_savestate_menu_poll_open(uint32_t inputs);
 /* Open on a host-owned shortcut edge. Prime actual held navigation buttons,
  * so the opening chord cannot also load/save/close a slot. */
 int  snes_savestate_menu_open(uint32_t inputs);
+/* Buttons that are down as the menu opens, from the device rather than from a
+ * word the host has already masked. None of them is a press in the menu until
+ * it is let go. Nothing while the menu is closed. */
+void snes_savestate_menu_note_held(uint32_t inputs);
 
 /* Gamepad navigation while open: Up/Down pick a slot (with key repeat),
  * A loads, X saves, B closes. ticks_ms is a free-running millisecond clock. */

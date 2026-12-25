@@ -4127,18 +4127,24 @@ static void StateMenuPadPoll(void) {
 }
 
 static int StateMenuPollOpen(uint32_t human) {
+  int opened = 0;
   if (g_game->editable_state_menu_controller) {
     const bool request = g_savestate_menu_hotkey || g_state_menu_pad_hotkey;
     g_savestate_menu_hotkey = 0;
     g_state_menu_pad_hotkey = false;
-    return request ? snes_savestate_menu_open(human) : 0;
+    if (request) opened = snes_savestate_menu_open(human);
+  } else {
+    opened = snes_savestate_menu_poll_open(human);
+    if (g_savestate_menu_hotkey) {
+      g_savestate_menu_hotkey = 0;
+      if (!snes_savestate_menu_is_open())
+        opened = snes_savestate_menu_poll_open(SNES_PAD_SELECT | SNES_PAD_R);
+    }
   }
-  int opened = snes_savestate_menu_poll_open(human);
-  if (g_savestate_menu_hotkey) {
-    g_savestate_menu_hotkey = 0;
-    if (!snes_savestate_menu_is_open())
-      opened = snes_savestate_menu_poll_open(SNES_PAD_SELECT | SNES_PAD_R);
-  }
+  /* `human` lacks the buttons masked since the last panel closed. The A that
+   * picked SAVE STATES in the settings menu is one: still down, it would load
+   * the selected slot as the list appears. */
+  if (opened) snes_savestate_menu_note_held(OverlayNavInputs());
   return opened;
 }
 
@@ -4980,8 +4986,13 @@ static void TitlePanelKeyDown(int key, int repeat) {
   else if (!repeat && (key == (int)SDLK_ESCAPE || key == (int)SDLK_BACKSPACE))
     TitlePanelClose();   /* a panel with no keyboard handler still closes */
 }
+/* Buttons down when the panel opened, kept from it until each is let go: the
+ * A that picked its settings row is not a press in the panel. */
+static uint32_t g_panel_held_at_open;
 static void TitlePanelPollNav(uint32_t inputs, uint32_t ticks_ms) {
   static uint32_t previous;
+  g_panel_held_at_open &= inputs;
+  inputs &= ~g_panel_held_at_open;
   const SnesOverlayPanel *p = snes_overlay_panel_current();
   if (p && p->poll_nav) p->poll_nav(inputs, ticks_ms);
   else if ((inputs & ~previous) & SNES_PAD_B)
@@ -5107,6 +5118,7 @@ static void RunTitlePanelLoop(bool *running) {
     g_panel_script.dump_prefix = HostGetenv("PANEL_DUMP");
   }
   g_panel_mouse_buttons = 0;
+  g_panel_held_at_open = OverlayNavInputs();
   g_panel_geom.valid = 0;
   g_panel_text = p ? p->handle_text : NULL;
 #ifndef __ANDROID__   /* there the panel asks: the keyboard covers half of it */
