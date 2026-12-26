@@ -241,6 +241,7 @@ static void HandleGamepadInput(GamepadInfo *gi, int button, bool pressed);
 static void EndPadTap(void);
 static void HandleInput(int keyCode, int keyMod, bool pressed);
 static void HandleCommand(uint32 j, bool pressed);
+static bool KeyRunsWhileHeld(int cmd);
 static void PollLocalControls(const uint8_t *keys);
 static uint16_t PollTitleActions(void);
 static void RequestScreenshot(void);
@@ -9131,6 +9132,9 @@ error_reading:;
           break;
         }
 #endif
+        if (SNESRECOMP_SDL_EVENT_REPEAT(event) &&
+            !KeyRunsWhileHeld(FindCmdForSdlKey(SNESRECOMP_SDL_EVENT_KEY(event), SNESRECOMP_SDL_EVENT_MOD(event))))
+          break;
         HandleInput(SNESRECOMP_SDL_EVENT_KEY(event),
                     SNESRECOMP_SDL_EVENT_MOD(event), true);
         break;
@@ -10280,6 +10284,15 @@ static void HandleCommand(uint32 j, bool pressed) {
   }
 }
 
+/* The keyboard repeats a held key. Volume and window size may run on and the
+ * controls and Turbo are levels; any other command (pause, fullscreen, a state
+ * save) is one press. */
+static bool KeyRunsWhileHeld(int cmd) {
+  return cmd == kKeys_VolumeUp || cmd == kKeys_VolumeDown ||
+         cmd == kKeys_WindowBigger || cmd == kKeys_WindowSmaller || cmd == kKeys_Turbo ||
+         ConfigSeatForControl(cmd) >= 0;
+}
+
 static void HandleInput(int keyCode, int keyMod, bool pressed) {
   if (g_game && g_game->quick_state_actions) {
     SDL_Scancode scan = snesrecomp_sdl_scancode_from_key((SDL_Keycode)keyCode);
@@ -10288,9 +10301,15 @@ static void HandleInput(int keyCode, int keyMod, bool pressed) {
         return; /* The shared quick action owns this key, ahead of slot keys. */
   }
   int j = FindCmdForSdlKey(keyCode, (SDL_Keymod)keyMod);
-  if (pressed && j != 0 && ConfigSeatForControl(j) < 0 && (keyMod & (KMOD_ALT | KMOD_CTRL | KMOD_SHIFT))) {
-    const SDL_Scancode sc = snesrecomp_sdl_scancode_from_key((SDL_Keycode)keyCode);
-    if (sc > SDL_SCANCODE_UNKNOWN && sc < SDL_SCANCODE_COUNT)
+  const SDL_Scancode sc = snesrecomp_sdl_scancode_from_key((SDL_Keycode)keyCode);
+  if (sc > SDL_SCANCODE_UNKNOWN && sc < SDL_SCANCODE_COUNT) {
+    /* A release ends what the press started. With a Shift, Alt or Ctrl taken
+     * up meanwhile (Select is Right Shift) it looks up another command or
+     * none, and a held one (Turbo) would stay on. */
+    static uint16 started[SDL_SCANCODE_COUNT];
+    if (pressed && j != 0) started[sc] = (uint16)j;
+    if (!pressed && started[sc]) j = started[sc], started[sc] = 0;
+    if (pressed && j != 0 && ConfigSeatForControl(j) < 0 && (keyMod & (KMOD_ALT | KMOD_CTRL | KMOD_SHIFT)))
       g_hotkey_keys[sc] = 1, g_hotkey_keys_any = true;
   }
   if (j != 0)
@@ -10605,8 +10624,12 @@ static void HandleGamepadAxisInput(GamepadInfo *gi, int axis, Sint16 value) {
   if (axis == SDL_CONTROLLER_AXIS_LEFTX || axis == SDL_CONTROLLER_AXIS_LEFTY) {
     *(axis == SDL_CONTROLLER_AXIS_LEFTX ? &gi->last_axis_x : &gi->last_axis_y) = value;
     int buttons = 0;
-    int deadzone = ConfigPlayerDeadzone((int)(gi - g_gamepad));
-    if (gi->last_axis_x * gi->last_axis_x + gi->last_axis_y * gi->last_axis_y >= deadzone * deadzone) {
+    const int deadzone = ConfigPlayerDeadzone((int)(gi - g_gamepad));
+    /* 64 bits: with both axes at -32768 the sum does not fit an int. A stick
+     * at rest points nowhere, also with a deadzone of 0. */
+    const int64_t radius2 = (int64_t)gi->last_axis_x * gi->last_axis_x +
+                            (int64_t)gi->last_axis_y * gi->last_axis_y;
+    if (radius2 > 0 && radius2 >= (int64_t)deadzone * deadzone) {
       // in the non deadzone part, divide the circle into eight 45 degree
       // segments rotated by 22.5 degrees that control which direction to move.
       static const uint8 kSegmentToButtons[8] = {

@@ -417,3 +417,37 @@ def test_state_keys_do_not_press_game_buttons_on_the_same_key(tmp_path):
     _build_and_run(tmp_path, cc, 'state_keys', text + STATE_KEYS_MAIN +
                    _functions('KeysForGame', 'PollLocalControls', 'KeyIsPadControl', 'PumpOverlayEventsEx',
                               'PumpOverlayEvents', 'HandleInput', 'SavestateMenuKeyDown') + STATE_KEYS_TEST)
+
+
+HELD_COMMAND_TEST = r'''
+int main(void) {
+  /* Y is Turbo, a command that lasts while its key is down; Shift+Y is
+   * nothing. Shift (Select) taken up while Y is held must not keep it on. */
+  HandleInput('y', 0, true);
+  assert(turbo == 1);
+  HandleInput('y', KMOD_SHIFT, false);
+  assert(turbo == 0 && "Turbo stayed on after its key was let go");
+  /* Nothing is left over for the next press. */
+  HandleInput('y', KMOD_SHIFT, true);
+  HandleInput('y', KMOD_SHIFT, false);
+  assert(turbo == 0);
+  puts("ok");
+  return 0;
+}
+'''
+
+
+def test_a_held_command_ends_with_its_key(tmp_path):
+    cc = _compiler()
+    stubs = ''.join(line for line in STUBS.splitlines(True)
+                    if not line.startswith('static void HandleInput('))
+    text = '#pragma GCC diagnostic ignored "-Wunused-function"\n' \
+           '#pragma GCC diagnostic ignored "-Wunused-variable"\n' + stubs + HOTKEY_MAIN
+    text = text.replace('static void RewindKeyDown(int key, int repeat);\n', '')
+    text = text.replace('#define FindCmdForSdlKey(key, mod) HotkeyCmd(key, mod)\n',
+                        '#define FindCmdForSdlKey(key, mod) ((key) == \'y\' && !(mod) ? 600 : 0)\n')
+    text = text.replace('#define HandleCommand(cmd, pressed) (hotkeys += (cmd) == 500 && (pressed))\n',
+                        'static int turbo;\n'
+                        '#define HandleCommand(cmd, pressed) ((cmd) == 600 ? (void)(turbo = (pressed)) : (void)0)\n')
+    _build_and_run(tmp_path, cc, 'held_command', text + _functions('KeysForGame', 'PollLocalControls', 'HandleInput')
+                   + HELD_COMMAND_TEST)
