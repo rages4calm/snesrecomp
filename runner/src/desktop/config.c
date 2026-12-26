@@ -538,7 +538,8 @@ static int GetIniSection(const char *s) {
    * "Invalid .ini section" on every start. A section this core has no
    * business parsing is not a malformed file. */
   if (StringEqualsNoCase(s, "[Video]") ||
-      StringEqualsNoCase(s, "[Emulation]"))
+      StringEqualsNoCase(s, "[Emulation]") ||
+      StringEqualsNoCase(s, "[Messages]"))   /* what the player was already told */
     return 9;
   if (StringEqualsNoCase(s, "[Rewind]"))
     return 10;
@@ -668,7 +669,7 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
       while (*end == ' ' || *end == '\t') ++end;
       bool pad = StringEqualsNoCase(key + 7, "Pad");
       if (errno == ERANGE || end == value || (*end && *end != '#' && *end != ';') ||
-          value_number < 0 || value_number > INT_MAX ||
+          value_number < (pad ? -1 : 0) || value_number > INT_MAX ||   /* pad -1: taken away on purpose */
           (!pad && (value_number > 517 || value_number == 512)) ||
           (pad && !SnesHostPadBindingValid((int)value_number))) return false;
       (pad ? g_config.input_action_pad : g_config.input_action_key)[key[6]-'1'] = (int)value_number;
@@ -1678,6 +1679,159 @@ int ConfigSetKey(const char *filename, const char *section, const char *key,
   kv.key = key;
   snprintf(kv.val, sizeof(kv.val), "%s", value);
   return CfgMergeFile(filename, &kv, 1, false) ? 1 : -1;
+}
+
+/* ---------------------------------------------------------------------------
+ * One binding at a time (config.h): the in-game Controls page. Lines are
+ * rebuilt from the live key map, so a file that names nothing, a key a
+ * default lost and an old spelling all come out as what really happens.
+ * ------------------------------------------------------------------------- */
+
+static uint16 KeyOfSdl(SDL_Keycode code, int mod) {
+  if (code == SDLK_UNKNOWN || (code & ~(SDL_Keycode)(SDLK_SCANCODE_MASK | 0x1ff))) return 0;
+  return (uint16)(REMAP_SDL_KEYCODE(code) | (mod & KMOD_SHIFT ? kKeyMod_Shift : 0) |
+                  (mod & KMOD_CTRL ? kKeyMod_Ctrl : 0) | (mod & KMOD_ALT ? kKeyMod_Alt : 0));
+}
+
+/* Row of kKeyNameId for a hotkey, 0 for a game control or no command. */
+static int HotkeyRow(int cmd) {
+  for (int i = 1; i < countof(kKeyNameId); i++)
+    if (cmd >= kKeyNameId[i].id && cmd < kKeyNameId[i].id + kKeyNameId[i].size)
+      return ConfigSeatForControl(cmd) >= 0 ? 0 : i;
+  return 0;
+}
+
+bool ConfigKeyOfCmd(int cmd, SDL_Keycode *code, int *mod) {
+  for (int i = 0; i < keymap_hash_size; i++) {
+    const uint16 key = keymap_hash[i].key;
+    if (keymap_hash[i].cmd != cmd) continue;
+    *code = (SDL_Keycode)(key & (kKeyMod_ScanCode - 1)) | (key & kKeyMod_ScanCode ? SDLK_SCANCODE_MASK : 0);
+    *mod = (key & kKeyMod_Shift ? KMOD_SHIFT : 0) | (key & kKeyMod_Ctrl ? KMOD_CTRL : 0) |
+           (key & kKeyMod_Alt ? KMOD_ALT : 0);
+    return true;
+  }
+  return false;
+}
+
+void ConfigKeyText(SDL_Keycode code, int mod, char *out, size_t size) {
+  const uint16 key = KeyOfSdl(code, mod);
+  if (key) KeyLabel(key, out, size);
+  else if (size) out[0] = 0;
+}
+
+const char *ConfigCmdName(int cmd, char *out, size_t size) {
+  return CmdLabel(cmd, out, size);
+}
+
+/* The [KeyMap] line of `row` as it is live, without `drop`, and with `cmd`
+ * holding `key` alone when `cmd` is one of the row's. */
+static void HotkeyLine(int row, int cmd, uint16 key, uint16 drop, char *out, size_t size) {
+  const int first = kKeyNameId[row].id;
+  const int count = kKeyNameId[row].size > kSlotHotkeys ? kSlotHotkeys : kKeyNameId[row].size;
+  size_t n = 0;
+  out[0] = 0;
+  for (int c = first; c < first + count; c++) {
+    int listed = 0;
+    for (int i = -1; i < keymap_hash_size; i++) {
+      /* -1 is the new key; the map's own count only where it is not replaced. */
+      const uint16 k = i < 0 ? (c == cmd ? key : 0) : c != cmd && keymap_hash[i].cmd == c ? keymap_hash[i].key : 0;
+      char text[64];
+      if (!k || k == drop || (count > 1 && listed)) continue;
+      n += (size_t)snprintf(out + n, size - n, "%s%s", n ? ", " : "", KeyLabel(k, text, sizeof(text)));
+      if (n >= size) n = size - 1;
+      listed = 1;
+    }
+    if (!listed && (count > 1 || c == first)) {
+      n += (size_t)snprintf(out + n, size - n, "%sNone", n ? ", " : "");
+      if (n >= size) n = size - 1;
+    }
+  }
+}
+
+static bool WriteHotkeys(const char *filename, CfgKV *kvs, int n) {
+  /* Without the version, a file from before it has F11 and F12 moved. */
+  memset(&kvs[n], 0, sizeof(kvs[n]));
+  kvs[n].section = "KeyMap";
+  kvs[n].key = "KeyMapVersion";
+  snprintf(kvs[n].val, sizeof(kvs[n].val), "%d", KEYMAP_VERSION);
+  const bool ok = CfgMergeFile(filename, kvs, n + 1, false);
+  if (ok) ConfigReloadKeyMap(filename);
+  return ok;
+}
+
+static bool WriteHotkey(const char *filename, int row, const char *line) {
+  CfgKV *kvs = (CfgKV *)calloc(2, sizeof(*kvs));
+  if (!kvs) return false;
+  kvs[0].section = "KeyMap";
+  kvs[0].key = kKeyNameId[row].name;
+  snprintf(kvs[0].val, sizeof(kvs[0].val), "%s", line);
+  const bool ok = WriteHotkeys(filename, kvs, 1);
+  free(kvs);
+  return ok;
+}
+
+int ConfigBindKey(const char *filename, int cmd, SDL_Keycode code, int mod) {
+  const int row = HotkeyRow(cmd);
+  const uint16 key = KeyOfSdl(code, mod);
+  char line[1024], was[1024], text[64];
+  if (filename == NULL) filename = "config.ini";
+  if (!row || (code != SDLK_UNKNOWN && !key)) return 0;
+  if (kKeyNameId[row].size > 1 && cmd - kKeyNameId[row].id >= kSlotHotkeys) return 0;
+  if (key) {
+    /* The file must be able to hold it: a comma parts keys, # starts a comment. */
+    KeyLabel(key, text, sizeof(text));
+    if (strpbrk(text, ",#") || ParseKeyCombo(text) != key) return 0;
+  }
+  HotkeyLine(row, 0, 0, 0, was, sizeof(was));
+  HotkeyLine(row, cmd, key, 0, line, sizeof(line));
+  if (!WriteHotkey(filename, row, line)) return 0;
+  if (!key || KeyMapHash_Find(key) == cmd) return 1;
+  WriteHotkey(filename, row, was);
+  return 0;
+}
+
+int ConfigFreeKey(const char *filename, SDL_Keycode code, int mod) {
+  const uint16 key = KeyOfSdl(code, mod);
+  const int row = key ? HotkeyRow(KeyMapHash_Find(key)) : 0;
+  char line[1024];
+  if (!row) return 1;
+  HotkeyLine(row, 0, 0, key, line, sizeof(line));
+  return WriteHotkey(filename ? filename : "config.ini", row, line);
+}
+
+int ConfigResetKeys(const char *filename) {
+  CfgKV *kvs = (CfgKV *)calloc(countof(kKeyNameId) + 1, sizeof(*kvs));
+  int n = 0;
+  if (!kvs) return 0;
+  if (filename == NULL) filename = "config.ini";
+  for (int i = 1; i < countof(kKeyNameId); i++) {
+    const int count = kKeyNameId[i].size > kSlotHotkeys ? kSlotHotkeys : kKeyNameId[i].size;
+    if (!has_keynameid[i] || ConfigSeatForControl(kKeyNameId[i].id) >= 0 || !kDefaultKbdControls[kKeyNameId[i].id])
+      continue;
+    size_t at = 0;
+    kvs[n].section = "KeyMap";
+    kvs[n].key = kKeyNameId[i].name;
+    for (int c = 0; c < count; c++) {
+      char text[64];
+      const uint16 key = kDefaultKbdControls[kKeyNameId[i].id + c];
+      at += (size_t)snprintf(kvs[n].val + at, sizeof(kvs[n].val) - at, "%s%s", c ? ", " : "",
+                             key ? KeyLabel(key, text, sizeof(text)) : "None");
+    }
+    n++;
+  }
+  const bool ok = WriteHotkeys(filename, kvs, n);
+  free(kvs);
+  return ok;
+}
+
+int ConfigWritePadLine(const char *filename, const char *key, const char *value) {
+  CfgKV kv;
+  if (!CfgNameOk(key, 64, false) || !CfgValueOk(value)) return 0;
+  memset(&kv, 0, sizeof(kv));
+  kv.section = "GamepadMap";
+  kv.key = key;
+  snprintf(kv.val, sizeof(kv.val), "%s", value);
+  return CfgMergeFile(filename ? filename : "config.ini", &kv, 1, false);
 }
 
 /* The value as the writer would put it there now, if the writer owns it. */

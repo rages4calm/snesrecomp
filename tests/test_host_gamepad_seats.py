@@ -316,7 +316,7 @@ int main(void) {
     assert run.returncode == 0, run.stdout + run.stderr
 
 
-def _run_with_sdl3(tmp_path, name, code):
+def _run_with_sdl3(tmp_path, name, code, extra=()):
     """Compile `code` with the real config.c, run it, and check it returned 0."""
     cc = os.environ.get('CC') or shutil.which('cc') or shutil.which('gcc')
     # PKG_CONFIG: pkg-config executable used to find SDL3 flags; falls back to pkg-config on PATH.
@@ -339,7 +339,7 @@ def _run_with_sdl3(tmp_path, name, code):
                            '-I' + str(ROOT / 'external/shared-cores/recomp-input-core/include'),
                            str(cfile), str(ROOT / 'runner/src/desktop/config.c'),
                            str(ROOT / 'external/shared-cores/recomp-input-core/src/recomp_input.c'),
-                           str(ROOT / 'runner/src/util.c'), *sdl_flags, '-o', str(exe)],
+                           str(ROOT / 'runner/src/util.c'), *map(str, extra), *sdl_flags, '-o', str(exe)],
                            capture_output=True, text=True)
     assert build.returncode == 0, build.stdout + build.stderr
     run = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True)

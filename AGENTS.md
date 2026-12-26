@@ -10,6 +10,12 @@ Before writing a tool, a widescreen helper or a host feature, check
 [What this fork adds](README.md#what-this-fork-adds): it lists every feature and
 tool with its guide, and which ones are on without being asked for.
 
+## What a player needs is in the game
+
+Many players start a port without its own launcher (RecompLauncher, Steam, a
+shortcut). Nothing a player needs may live only in the launcher: put it in the
+[in-game settings menu](docs/SETTINGS_MENU.md#what-a-player-needs-is-in-the-game) as well.
+
 ## Optimization scope (owner direction, 2026-10-28)
 
 Prioritize game-agnostic mechanisms in the shared snesrecomp engine. Each game

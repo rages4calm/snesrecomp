@@ -329,6 +329,30 @@ void ConfigReloadKeyMap(const char *filename);
 // rebuilt; every scalar setting, EnableGamepadN and the deadzone included,
 // keeps its live value.
 void ConfigReloadGamepadMap(const char *filename);
+
+/* One binding at a time, for the in-game Controls page (controls_panel.h).
+ * The keyboard calls change the command's [KeyMap] line in `filename`, every
+ * other line kept, and read the section again, so the change counts at once;
+ * each returns 1, or 0 when the file could not be written or the binding did
+ * not take. Load and Save hold one key for each of their first slots.
+ *
+ * ConfigKeyOfCmd: the first key a command answers to now; false for none.
+ * ConfigKeyText: "Ctrl+Alt+Shift+Key", as [KeyMap] spells it.
+ * ConfigCmdName: the command's [KeyMap] name, with the slot for Load/Save.
+ * ConfigBindKey: `code` becomes the command's only key (SDLK_UNKNOWN: none).
+ *   The caller frees the key first; one that is still taken changes nothing.
+ * ConfigFreeKey: whatever hotkey has the key loses it; its other keys stay.
+ * ConfigResetKeys: every hotkey line the file has names its default again;
+ *   one with no default (WindowBigger) is left alone.
+ * ConfigWritePadLine: a [GamepadMap] line, written only. The caller reads the
+ *   section again with ConfigReloadGamepadMap, or the title does. */
+bool ConfigKeyOfCmd(int cmd, SDL_Keycode *code, int *mod);
+void ConfigKeyText(SDL_Keycode code, int mod, char *out, size_t size);
+const char *ConfigCmdName(int cmd, char *out, size_t size);
+int ConfigBindKey(const char *filename, int cmd, SDL_Keycode code, int mod);
+int ConfigFreeKey(const char *filename, SDL_Keycode code, int mod);
+int ConfigResetKeys(const char *filename);
+int ConfigWritePadLine(const char *filename, const char *key, const char *value);
 /* True when ParseConfigFile read a [KeyMap] line that carried a former
  * generated default and mapped it to the current one; WriteConfigFile then
  * rewrites that line. The host writes the file once when this is set. */

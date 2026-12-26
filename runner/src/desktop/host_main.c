@@ -118,6 +118,7 @@ static void StandardReviewPresented(void);
 #include "snes_overlay_panel.h"
 #include "problem_report.h"
 #include "snes_report_panel.h"
+#include "controls_panel.h"
 #include "snes_hud.h"
 #include "snes_osd.h"
 #include "sram_autosave.h"
@@ -3934,6 +3935,20 @@ static void PadGestureConfigure(PadGesture *g, const char *configured,
   g->ok = true;
 }
 
+/* The three pairs as config.ini has them now. One held at this moment is not
+ * a press: it counts once it has been let go. */
+static void ConfigurePadGestures(void) {
+  PadGestureConfigure(&g_rewind_gesture, g_config.rewind_gesture, "Select+R3",
+                      "rewind", "RewindGesture");
+  if (g_game->in_game_launcher)
+    PadGestureConfigure(&g_launcher_gesture, g_config.launcher_gesture,
+                        "Select+L3", "launcher", "LauncherGesture");
+  if (g_game->settings_menu)
+    PadGestureConfigure(&g_settings_gesture, g_config.settings_gesture,
+                        "Select+L", "settings", "SettingsGesture");
+  g_rewind_gesture.was_held = g_launcher_gesture.was_held = g_settings_gesture.was_held = true;
+}
+
 /* Edge-triggered: true on the frame the whole gesture becomes held. */
 static bool PadGesturePressed(PadGesture *g) {
   if (!g->ok) return false;
@@ -5344,6 +5359,10 @@ static void ApplyColorFilterConfig(void) {
  * effect is not read straight from g_config. */
 int snesrecomp_desktop_config_set(const char *section, const char *key, const char *value) {
   const int r = ConfigSetKey(snesrecomp_desktop_config_path(), section, key, value);
+  if (r != 0 && StringEqualsNoCase(section, "Controller") &&
+      (StringEqualsNoCase(key, "SettingsGesture") || StringEqualsNoCase(key, "RewindGesture") ||
+       StringEqualsNoCase(key, "LauncherGesture")))
+    ConfigurePadGestures();
   if (r != 0 && StringEqualsNoCase(section, "Graphics") &&
       (StringEqualsNoCase(key, "ColorFilter") || StringEqualsNoCase(key, "ColorFilterStrength")))
     ApplyColorFilterConfig();
@@ -5712,6 +5731,41 @@ static void ReportNoteInput(uint32 word) {
   snes_report_note_input(pads);
 }
 
+/* The Controls page (controls_panel.h), for every title with this menu. */
+static int g_controls_panel = -1;
+static void ControlsStart(void) {
+  if (!g_game->settings_menu || (g_game->controls && g_game->controls->off)) return;
+  const SnesControlsHost host = {
+    .title = g_game->controls,
+    .action_labels = g_game->input_action_labels, .action_count = g_game->input_action_count,
+    .state_pad_editable = g_game->editable_state_menu_controller,
+    .launcher_pair = g_game->in_game_launcher,
+    .report = g_report_panel >= 0,
+  };
+  g_controls_panel = snes_controls_panel_register(&host);
+}
+static void SetActControls(void *ud) {
+  (void)ud;
+  snes_settings_menu_close();
+  snes_overlay_panel_open(g_controls_panel);
+}
+
+/* The first three starts say how the settings open. A player who started the
+ * game without the port's launcher has been told nowhere else. */
+static void SayHowSettingsOpen(void) {
+#if !defined(__ANDROID__)   /* a phone has its own settings button */
+  char text[160], count[16] = "";
+  if (g_controls_panel < 0 || (g_game->controls && g_game->controls->no_start_message)) return;
+  snesrecomp_desktop_config_get("Messages", "SettingsKeyShown", count, sizeof(count));
+  const int shown = atoi(count);
+  snes_controls_panel_hint(text, sizeof(text));
+  if (shown >= 3 || !text[0]) return;
+  snprintf(count, sizeof(count), "%d", shown + 1);
+  /* A file that cannot be written would bring it back at every start. */
+  if (snesrecomp_desktop_config_set("Messages", "SettingsKeyShown", count) == 1) snes_osd_push(text, 9000);
+#endif
+}
+
 static void SetActReset(void *ud) { (void)ud; snes_settings_menu_close(); g_settings_reset = true; }
 static void SetActQuit(void *ud) { (void)ud; snes_settings_menu_close(); g_settings_quit = true; }
 
@@ -5840,6 +5894,12 @@ static void RegisterHostTailSettings(void) {
   it.help = "CLOSES THIS MENU. B OR ESCAPE DO THE SAME.";
   snes_settings_menu_add(&it);
   memset(&it, 0, sizeof(it));
+  if (g_controls_panel >= 0) {
+    it.kind = kSnesSetting_Action; it.label = "CONTROLS"; it.action = SetActControls;
+    it.help = "CHANGE ANY KEY OR CONTROLLER BUTTON, WITH FAST-FORWARD, REWIND AND SAVE STATES.";
+    snes_settings_menu_add(&it);
+    memset(&it, 0, sizeof(it));
+  }
   it.kind = kSnesSetting_Action; it.label = "SAVE STATES"; it.action = SetActSaveStates;
   it.help = "OPENS THE SAVE-STATE BROWSER.";
   snes_settings_menu_add(&it);
@@ -8274,14 +8334,7 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv) 
                            "paths with non-ASCII characters may fail",
                            (unsigned)GetACP());
 #endif
-  PadGestureConfigure(&g_rewind_gesture, g_config.rewind_gesture, "Select+R3",
-                      "rewind", "RewindGesture");
-  if (game->in_game_launcher)
-    PadGestureConfigure(&g_launcher_gesture, g_config.launcher_gesture,
-                        "Select+L3", "launcher", "LauncherGesture");
-  if (game->settings_menu)
-    PadGestureConfigure(&g_settings_gesture, g_config.settings_gesture,
-                        "Select+L", "settings", "SettingsGesture");
+  ConfigurePadGestures();
   tier2_capture_configure(args.expose_coverage_mod || g_config.expose_coverage_mod,
                           g_config.coverage_capture, args.coverage_capture);
 
@@ -8764,6 +8817,7 @@ error_reading:;
   if (game->settings_menu) RegisterHostSettings();
   if (game->on_machine_ready) game->on_machine_ready();
   ReportStart();   /* after the title's panels, before the row that opens it */
+  ControlsStart();
   if (game->settings_menu) RegisterHostTailSettings();
 #if defined(SNES_HAS_LOBBY_CLIENT)
   if (g_netplay_pending) {
@@ -9054,6 +9108,14 @@ error_reading:;
   const char *run_frames_env = HostGetenv("RUN_FRAMES");
   unsigned run_frames = run_frames_env ? (unsigned)strtoul(run_frames_env, NULL, 10) : 0;
   if (HeadlessCapture_ExitFrame()) run_frames = HeadlessCapture_ExitFrame();
+  {
+    /* Never in a run nobody watches: its pictures and its config.ini stay the same. */
+    const char *video = SDL_GetCurrentVideoDriver();
+    const bool unseen = !video || !strcmp(video, "dummy") || !strcmp(video, "offscreen");
+    if (!unseen && !g_scripted_run && !capture_mode && !run_frames && !framedump_dir && !g_unpaced &&
+        !g_netplay_session && !args.resume_state && !args.load_state)
+      SayHowSettingsOpen();
+  }
   /* SNESRECOMP_STATE_TRACE=<path>: write one CSV line per frame (frame, WRAM CRC32, CPU
    * registers) to this file. */
   const char *trace_path = HostGetenv("STATE_TRACE");

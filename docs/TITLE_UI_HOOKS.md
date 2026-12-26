@@ -217,7 +217,9 @@ applies a line at start-up:
 - any other key in the title's own section is stored as given.
 
 `[KeyMap]`, `[GamepadMap]` and the launcher's `[Controller.<guid>]` profiles
-are refused: they are bindings, not one-key settings. Section and key names
+are refused: they are bindings, not one-key settings (the settings menu's
+[Controls page](SETTINGS_MENU.md#controls-every-key-and-button-changed-in-the-game)
+changes them). Section and key names
 may not contain `#`, `[`, `]` or a line break (a key not `=`, nor start with
 `!`), and a value may not contain `#` (the parser starts a comment there), a
 line break, or leading or trailing blanks; those are refused rather than

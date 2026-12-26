@@ -51,6 +51,70 @@ nesting, back, `page_left` and a flat menu (run by `tests/run_c_tests.sh`
 where SDL headers are found; `SNESRECOMP_TEST_SDL3_INCLUDE=<dir>` supplies
 them without pkg-config).
 
+## Controls: every key and button, changed in the game
+
+Every title with the settings menu has a **CONTROLS** row under SYSTEM, with
+nothing to write (`runner/src/desktop/controls_panel.h`). It lists player 1's
+twelve buttons, the title's `input_action_labels`, fast-forward, rewind, the
+settings, the save-state list, save and load state 1, pause, fullscreen,
+screenshot and "Report a problem", each with its key and its controller button.
+Pick one and press the new one: it counts at once and is saved, in
+`keybinds.ini` and `config.ini`, where a launcher finds it too.
+
+- Two of the game's own buttons that want the same key or button change places.
+  A shortcut cannot take one the game needs; taken from another shortcut, the
+  page says which one has none now.
+- A shortcut can be a key with Shift, Ctrl or Alt, or two controller buttons
+  held together. The built-in pairs (Select+L, Select+R3, the save-state list's)
+  are shown on their rows and stop when the row gets another button.
+- The settings can be moved to another key or button, never left without one.
+- Esc, or eight seconds without a press, keeps the old one.
+- "Everything back to default" is asked twice.
+
+The first three starts also show "Esc or Select+LB: settings and controls. Tab:
+fast-forward.", with the keys the player really has, counted in `config.ini`
+`[Messages] SettingsKeyShown`. It never shows in a scripted, captured, unpaced
+or unseen run, nor on Android.
+
+`SnesDesktopHostGame.controls` points to a `SnesControlsTitle` when a title
+wants to change something; every member is optional:
+
+```c
+static const char *const kButtons[12] = {
+    "A (confirm)", "B (cancel)", "X (menu)" /* , Y L R Start Select Up Down Left Right */ };
+static const SnesControlsTitle kControls = {
+    .button_labels = kButtons,
+    .action_default = {{SDL_SCANCODE_E, 9}},   /* what "back to default" gives action 1 */
+};
+```
+
+| Member | Use |
+|---|---|
+| `off` | No page and no start message, for a port that adds nothing to its game |
+| `no_start_message` | The page alone |
+| `button_labels` | What the buttons do in this game |
+| `action_default` | The default key and pad button of each `input_action_labels` row |
+| `state_pad_default` | The default of `SaveStateMenuPad`, when it is not both sticks |
+| `own_key`, `set_own_key` | An action's key the title keeps in a file of its own |
+| `key_taken` | Keys the title reads itself; the page refuses them and says why |
+| `pad_slot`, `reload_pad` | For a title that exchanges two buttons on top of `[GamepadMap]` |
+| `changed`, `on_reset` | Called after a change, and at the end of a reset |
+
+A button the player took away from an action is saved as `-1`, a key as `0`. A
+title that fills in a default must therefore do it for a key only when
+`config.ini` does not name `ActionNKey`.
+
+`snes_controls_panel_is_open()` answers whether the page is on screen.
+
+Not on the page: player 2 and up, mouse buttons, and the sticks.
+
+### What a player needs is in the game
+
+A port's own launcher is not the only way in. RecompLauncher, Steam or a
+shortcut start the game with `--no-launcher`, and that player never sees it. So
+**nothing a player needs may live only in the launcher**: put it in this menu as
+well, and let the launcher read what was changed in the game.
+
 ## Audio while the menu is open
 
 By default the host pauses the audio device while the menu is open. A title

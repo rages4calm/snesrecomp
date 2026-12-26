@@ -508,6 +508,10 @@ typedef struct SnesDesktopHostGame {
    * send. The host keeps those seconds in memory while [General]
    * ProblemReports is on, as it is by default. NULL costs nothing. */
   const struct SnesProblemReportTitle *problem_report;
+  /* The settings menu's Controls page (controls_panel.h): every key and
+   * controller button, changed inside the game. NULL: the page with the
+   * button's own names, which is what most titles want. */
+  const struct SnesControlsTitle *controls;
 } SnesDesktopHostGame;
 
 /* The whole program. Returns the process exit code. */
