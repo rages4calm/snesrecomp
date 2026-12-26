@@ -1215,7 +1215,7 @@ void ConfigReloadGamepadMap(const char *filename) {
 typedef struct CfgKV {
   const char *section, *key;
   char        val[1024];
-  int         done;
+  int         done;       /* 0: to write; 1: leave the file's own; 2: written */
 } CfgKV;
 
 typedef struct CfgBuf { char *p; size_t len, cap; } CfgBuf;
@@ -1245,7 +1245,7 @@ static void CfgFlushSection(CfgBuf *out, CfgKV *kvs, int n, const char *sec) {
   for (int i = 0; i < n; i++)
     if (!kvs[i].done && StringEqualsNoCase(sec, kvs[i].section)) {
       CfgBuf_EmitKV(out, &kvs[i]);
-      kvs[i].done = 1;
+      kvs[i].done = 2;
     }
 }
 
@@ -1546,9 +1546,12 @@ static bool CfgMergeFile(const char *filename, CfgKV *kvs, int N, bool full) {
     int matched = 0;
     if (*cur) {
       for (int i = 0; i < N; i++)
-        if (!kvs[i].done && StringEqualsNoCase(cur, kvs[i].section) && CfgLineIsKey(line, kvs[i].key)) {
+        /* The parser takes the last live line, so one after the written line
+         * (commented out above it, or typed twice) must not keep the old value. */
+        if ((!kvs[i].done || (kvs[i].done == 2 && *t != '#')) &&
+            StringEqualsNoCase(cur, kvs[i].section) && CfgLineIsKey(line, kvs[i].key)) {
           CfgBuf_EmitKV(&out, &kvs[i]);
-          kvs[i].done = 1;
+          kvs[i].done = 2;
           matched = 1;
           break;
         }
