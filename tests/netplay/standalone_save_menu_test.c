@@ -38,6 +38,7 @@ bool RtlSaveSnapshot(const char *path)
     saved++;
     return true;
 }
+void RtlNoteStateLoadSource(int source) { (void)source; }
 bool RtlLoadSnapshot(const char *path)
 {
     check(strcmp(path, state_path) == 0, "local snapshot path");

@@ -176,9 +176,146 @@ def scan_idle_loops(rom: bytes) -> list:
     return [out[k] for k in sorted(out)]
 
 
+# ── Scan loops (docs/IDLE_POLL.md, "Scan loops") ───────────────────────────
+# A longer wait loop that walks a few slots and may write, such as a task
+# scheduler that finds no runnable task: it counts down a slot counter, walks
+# an index, and closes with a JMP (or a branch) back to a head that resets the
+# counter. One pass from the head is a function of the registers and the
+# memory it touches, so when a whole pass ends in exactly the state it began
+# in (registers and every byte it wrote) and read nothing but WRAM and ROM,
+# every later pass repeats it until something outside the loop changes that
+# state: an interrupt, DMA or a coprocessor, all of which the runtime's limit
+# already stops before. The scanner proves only the static part:
+#
+# - the region from the head to the closing JMP abs / branch is decoded
+#   straight through, each branch inside it lands on an instruction boundary
+#   of that decode, and a branch out of it is an exit;
+# - every instruction is a read (the table-loop reads, ADC and SBC), a
+#   register op (transfer, INX INY DEX DEY XBA, an accumulator INC DEC ASL
+#   LSR ROL ROR, CLC SEC CLV NOP), a branch, or a write to a fixed direct-page
+#   or absolute address (STA STX STY STZ INC DEC ASL LSR ROL ROR TSB TRB);
+# - nothing pushes, pulls, calls, returns, jumps elsewhere, moves blocks,
+#   waits, or changes M/X/E/I/D or the direct-page/bank registers;
+# - it reads memory at least once and writes at most 16 bytes.
+#
+# The written addresses are fixed given D and DB, so the runtime can check that
+# a pass left them as it found them. Everything else (a whole pass seen from
+# the same registers, only WRAM written, no device read, no hook on the path)
+# it checks before a skip.
+STEP_WRITE = 0x20     # a scan loop's write (cpu_state.h IDLE_STEP_WRITE)
+SCAN_MAX_BYTES = 64
+SCAN_MAX_WRITE_BYTES = 16
+_JMP_ABS = 0x4C
+_SCAN_READ_MNEMS = _READ_MNEMS | {'ADC', 'SBC'}
+_SCAN_WRITE_MNEMS = {'STA', 'STX', 'STY', 'STZ', 'INC', 'DEC', 'ASL', 'LSR',
+                     'ROL', 'ROR', 'TSB', 'TRB'}
+_SCAN_WRITE_MODES = {d.DP, d.ABS}
+_SCAN_REG_MNEMS = {'INX', 'INY', 'DEX', 'DEY', 'XBA'}
+_SCAN_ACC_MNEMS = {'INC', 'DEC', 'ASL', 'LSR', 'ROL', 'ROR'}
+
+
+def _scan_at(rom: bytes, head: int, close: int, m: int, x: int):
+    """The writes of the scan loop head..close (close = the instruction back to
+    the head), as table steps, and its length; or None."""
+    boundaries = set()
+    targets = []
+    writes = []
+    reads = 0
+    cur = head
+    while cur <= close:
+        insn = _decode(rom, cur, m, x)
+        if insn is None:
+            return None
+        boundaries.add(cur)
+        op = insn.opcode
+        mnem = insn.mnem
+        if cur == close:
+            if op == _JMP_ABS:
+                if (insn.operand & 0x7FFF) != (head & 0x7FFF):
+                    return None
+            elif op in _CONDITIONAL or op == _BRA:
+                disp = rom[cur + 1]
+                if cur + 2 + (disp - 256 if disp >= 128 else disp) != head:
+                    return None
+            else:
+                return None
+        elif op in _CONDITIONAL or op == _BRA:
+            disp = rom[cur + 1]
+            targets.append((op, cur + 2 + (disp - 256 if disp >= 128 else disp)))
+        elif (op in _PLAIN_OPS or mnem in _SCAN_REG_MNEMS or
+              (mnem in _SCAN_ACC_MNEMS and insn.mode == d.ACC)):
+            pass
+        elif mnem in _SCAN_READ_MNEMS and insn.mode in _READ_MODES:
+            if insn.mode != d.IMM:
+                reads += 1
+        elif mnem in _SCAN_WRITE_MNEMS and insn.mode in _SCAN_WRITE_MODES:
+            width = (1 if x else 2) if mnem in ('STX', 'STY') else (1 if m else 2)
+            writes.append((cur - head, op, insn.length, 0, STEP_WRITE, width,
+                           insn.mode, insn.operand))
+            if mnem not in ('STA', 'STX', 'STY', 'STZ'):
+                reads += 1
+        else:
+            return None
+        cur += insn.length
+    length = cur - head
+    if (close not in boundaries or length > SCAN_MAX_BYTES or not reads or
+            sum(w[5] for w in writes) > SCAN_MAX_WRITE_BYTES):
+        return None
+    for op, target in targets:
+        if head <= target < cur:
+            if target not in boundaries:
+                return None           # into an instruction
+        elif op == _BRA:
+            return None               # always leaves: never a pass
+    return writes, length
+
+
+def scan_scan_loops(rom: bytes) -> list:
+    """Every scan loop in `rom` that is not a table loop, for every M/X width
+    the bytes decode as one. Returns sorted (offset, mx, length, hash, steps)."""
+    out = {}
+    size = len(rom)
+    for close in range(size - 1):
+        op = rom[close]
+        if op == _JMP_ABS:
+            if close + 2 >= size:
+                continue
+            target = rom[close + 1] | (rom[close + 2] << 8)
+            head = (close & ~(WINDOW - 1)) | (target & (WINDOW - 1))
+        elif op in _CONDITIONAL or op == _BRA:
+            disp = rom[close + 1]
+            head = close + 2 + (disp - 256 if disp >= 128 else disp)
+        else:
+            continue
+        # The runtime looks for a loop head at a backward transfer of less
+        # than 64 bytes within one bank.
+        if head < 0 or head > close or close - head >= 64:
+            continue
+        if head // WINDOW != close // WINDOW:
+            continue
+        for m in (0, 1):
+            for x in (0, 1):
+                if op != _JMP_ABS and _loop_at(rom, head, close, m, x) is not None:
+                    continue          # a table loop already
+                got = _scan_at(rom, head, close, m, x)
+                if got is None:
+                    continue
+                steps, length = got
+                if (head + length - 1) // WINDOW != head // WINDOW:
+                    continue
+                key = (head, (m << 1) | x, length)
+                out[key] = (head, (m << 1) | x, length,
+                            fnv1a32(rom[head:head + length]), steps)
+    return [out[k] for k in sorted(out)]
+
+
 def emit_idle_loop_table(rom: bytes) -> str:
     """C source of `g_idle_loops` (cpu_state.h IdleLoopTable)."""
-    loops = scan_idle_loops(rom)
+    # A scan loop's steps are its writes (STEP_WRITE); cpu_state.h tells the
+    # kinds apart by that flag, so the entry layout is unchanged.
+    loops = sorted(scan_idle_loops(rom) + scan_scan_loops(rom),
+                   key=lambda e: (e[0], e[1], e[2], len(e[4]) == 0 or
+                                  bool(e[4][0][4] & STEP_WRITE)))
     lines = ["", ('/* Wait loops the runtime may fast-forward '
              '(docs/IDLE_POLL.md, "Table loops"). */')]
     lines.append("static const IdleLoopStep k_idle_loop_steps[] = {")

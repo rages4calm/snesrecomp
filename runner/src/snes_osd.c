@@ -16,6 +16,7 @@
  */
 
 #include "snes_osd.h"
+#include "save_state_slots.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -23,6 +24,10 @@
 #include "desktop/sdl_compat.h"
 
 #define OSD_MAX_CHARS  64
+/* A toast wraps: this many columns fit the stock 256-pixel picture, where a
+ * host draws the image at half size. */
+#define OSD_TOAST_COLS 31
+#define OSD_TOAST_ROWS 4
 #define OSD_PAD_X      2
 #define OSD_PAD_Y      2
 #define OSD_SCALE      2
@@ -136,18 +141,20 @@ static const uint8_t FONT8X8[95][8] = {
 
 /* ---- state -------------------------------------------------------------- */
 
-static char     s_msg[OSD_MAX_CHARS];
+static char     s_msg[OSD_TOAST_ROWS * (OSD_TOAST_COLS + 1)];
 static Uint32   s_expire_ms;
 static int      s_msg_active;
 
 static int      s_fps_visible;
 static int      s_turbo;
 
-static float    s_fps_history[OSD_FPS_HISTORY];
-static float    s_fps_average;
-static int      s_fps_pos;
-static int      s_fps_filled;
-static Uint64   s_fps_last_tick;
+typedef struct {
+    Uint64 intervals[OSD_FPS_HISTORY];
+    Uint64 total, last_tick;
+    unsigned pos, count;
+} FpsWindow;
+static FpsWindow s_simulation, s_presentation;
+static int s_show_presentation;
 
 /* Composed status line ("60 FPS", "60 FPS  TURBO"), rebuilt only when one of
  * its inputs actually changes — a per-frame snprintf into the toast path
@@ -159,7 +166,7 @@ static int      s_img_dirty = 1;
 static int      s_needs_clear;
 
 #define OSD_IMG_W  ((OSD_PAD_X * 2 + OSD_MAX_CHARS * OSD_GLYPH_W) * OSD_SCALE)
-#define OSD_IMG_H  ((OSD_PAD_Y * 2 + OSD_GLYPH_H * 2 + 1) * OSD_SCALE)
+#define OSD_IMG_H  ((OSD_PAD_Y * 2 + (OSD_TOAST_ROWS + 1) * (OSD_GLYPH_H + 1) - 1) * OSD_SCALE)
 static uint32_t s_img[OSD_IMG_W * OSD_IMG_H];
 static int      s_img_w;
 static int      s_img_h;
@@ -168,11 +175,30 @@ static SDL_Texture  *s_tex;
 static int           s_tw, s_th;
 static SDL_Renderer *s_ren;
 
+/* Wall clock unless the host installs one (snes_osd_set_clock). */
+static uint64_t (*s_clock_us)(void);
+
+static Uint32 osd_now_ms(void) {
+    return s_clock_us ? (Uint32)(s_clock_us() / 1000u) : (Uint32)SDL_GetTicks();
+}
+static Uint64 fps_ticks(void) {
+    return s_clock_us ? s_clock_us() : SDL_GetPerformanceCounter();
+}
+static Uint64 fps_ticks_per_second(void) {
+    return s_clock_us ? 1000000u : SDL_GetPerformanceFrequency();
+}
+
+void snes_osd_set_clock(uint64_t (*now_us)(void)) {
+    s_clock_us = now_us;
+    /* The FPS window measured intervals on the old clock. */
+    s_simulation.last_tick = s_presentation.last_tick = 0;
+}
+
 /* ---- helpers ------------------------------------------------------------ */
 
 static int msg_visible(void) {
     if (!s_msg_active) return 0;
-    if ((int32_t)(SDL_GetTicks() - s_expire_ms) >= 0) {
+    if ((int32_t)(osd_now_ms() - s_expire_ms) >= 0) {
         s_msg_active = 0;
         s_msg[0] = '\0';
         s_needs_clear = 1;
@@ -182,22 +208,19 @@ static int msg_visible(void) {
     return 1;
 }
 
-/* Defined below; the status line must use the WINDOW-CORRECTED average, not
- * the raw accumulator. The raw one is diluted by the still-zeroed history
- * slots for the first 64 frames, which is why the readout used to climb from
- * 0 to 60 over its first second instead of simply being right. */
-float snes_osd_fps(void);
-
 /* Rebuild the status line from fps + turbo. Marks the image dirty only when
  * the text actually changed, so a steady 60 fps rasterizes once. */
 static void status_refresh(void) {
     char next[OSD_MAX_CHARS];
     if (!s_fps_visible && !s_turbo) {
         next[0] = '\0';
-    } else if (s_fps_visible && s_turbo) {
-        snprintf(next, sizeof(next), "%d FPS  TURBO", (int)(snes_osd_fps() + 0.5f));
     } else if (s_fps_visible) {
-        snprintf(next, sizeof(next), "%d FPS", (int)(snes_osd_fps() + 0.5f));
+        const int fps = (int)(snes_osd_fps() + 0.5f);
+        if (s_show_presentation)
+            snprintf(next, sizeof(next), "%d FPS (%d interp)%s", fps,
+                     (int)(snes_osd_interpolated_fps() + 0.5f), s_turbo ? "  TURBO" : "");
+        else
+            snprintf(next, sizeof(next), "%d FPS%s", fps, s_turbo ? "  TURBO" : "");
     } else {
         snprintf(next, sizeof(next), "TURBO");
     }
@@ -224,45 +247,55 @@ void snes_osd_set_fps_visible(int on) {
         /* Start from a clean window. Showing an average built partly from
          * before the readout was opened reports a number for frames the
          * player never saw. */
-        s_fps_pos = 0;
-        s_fps_filled = 0;
-        s_fps_average = 0.0f;
-        s_fps_last_tick = 0;
-        memset(s_fps_history, 0, sizeof(s_fps_history));
+        snes_osd_reset_fps();
     }
     status_refresh();
 }
 
-void snes_osd_note_frame(void) {
-    const Uint64 now = SDL_GetPerformanceCounter();
-    const Uint64 freq = SDL_GetPerformanceFrequency();
-    if (s_fps_last_tick && freq) {
-        const Uint64 delta = now - s_fps_last_tick;
-        if (delta > 0) {
-            const float inst = (float)((double)freq / (double)delta);
-            /* Rolling mean over the window. Subtracting the slot being
-             * overwritten keeps this O(1) rather than re-summing 64 floats
-             * every frame. */
-            s_fps_average += (inst - s_fps_history[s_fps_pos]) /
-                             (float)OSD_FPS_HISTORY;
-            s_fps_history[s_fps_pos] = inst;
-            s_fps_pos = (s_fps_pos + 1) % OSD_FPS_HISTORY;
-            if (s_fps_pos == 0) s_fps_filled = 1;
-            if (s_fps_visible) status_refresh();
-        }
-    }
-    s_fps_last_tick = now;
+void snes_osd_reset_fps(void) {
+    memset(&s_simulation, 0, sizeof(s_simulation));
+    memset(&s_presentation, 0, sizeof(s_presentation));
+    status_refresh();
 }
 
-float snes_osd_fps(void) {
-    /* Before the window has filled once the mean is diluted by the zeroed
-     * slots, so scale it up rather than under-report during the first second. */
-    if (!s_fps_filled) {
-        if (s_fps_pos == 0) return 0.0f;
-        return s_fps_average * (float)OSD_FPS_HISTORY / (float)s_fps_pos;
+static void note_frame(FpsWindow *window) {
+    const Uint64 now = fps_ticks();
+    const Uint64 freq = fps_ticks_per_second();
+    /* A pause, a menu or a load, not a slow frame: start a new window. Kept,
+     * the one long interval would hold the average near zero for the next
+     * OSD_FPS_HISTORY frames. */
+    if (window->last_tick && now > window->last_tick && now - window->last_tick > freq / 4)
+        memset(window, 0, sizeof(*window));
+    if (window->last_tick && freq && now > window->last_tick) {
+        const Uint64 delta = now - window->last_tick;
+        /* Count / elapsed time stays accurate when simulation catches up in
+         * a batch or presentation intervals jitter. Averaging instantaneous
+         * reciprocal intervals would overstate the actual throughput. */
+        window->total -= window->intervals[window->pos];
+        window->total += delta;
+        window->intervals[window->pos] = delta;
+        window->pos = (window->pos + 1) % OSD_FPS_HISTORY;
+        if (window->count < OSD_FPS_HISTORY) ++window->count;
     }
-    return s_fps_average;
+    window->last_tick = now;
+    if (s_fps_visible) status_refresh();
 }
+
+void snes_osd_note_frame(void) { note_frame(&s_simulation); }
+
+void snes_osd_note_presentation(void) {
+    s_show_presentation = 1;
+    note_frame(&s_presentation);
+}
+
+static float window_fps(const FpsWindow *window) {
+    return window->total ? (float)((double)window->count *
+        (double)fps_ticks_per_second() / (double)window->total) : 0.0f;
+}
+
+float snes_osd_fps(void) { return window_fps(&s_simulation); }
+float snes_osd_interpolated_fps(void) { return window_fps(&s_presentation); }
+const char *snes_osd_status_text(void) { return s_status; }
 
 /* ---- turbo -------------------------------------------------------------- */
 
@@ -281,27 +314,33 @@ void snes_osd_push(const char *msg, int duration_ms) {
     if (!msg || !msg[0]) return;
     if (duration_ms <= 0) duration_ms = OSD_DEFAULT_MS;
     snprintf(s_msg, sizeof(s_msg), "%s", msg);
-    s_expire_ms = SDL_GetTicks() + (Uint32)duration_ms;
+    s_expire_ms = osd_now_ms() + (Uint32)duration_ms;
     s_msg_active = 1;
     s_needs_clear = 0;
     s_img_dirty = 1;
 }
 
+/* Toasts number slots as the save-state menu does: SLOT 01 is index 0. */
+static void slot_toast(char *buf, size_t cap, int slot, const char *verb) {
+    if (slot == SNES_SAVESTATE_QUICK_SLOT) snprintf(buf, cap, "Quick slot %s", verb);
+    else snprintf(buf, cap, "Slot %02d %s", slot + 1, verb);
+}
+
 void snes_osd_push_slot_saved(int slot) {
     char buf[OSD_MAX_CHARS];
-    snprintf(buf, sizeof(buf), "Slot %d saved", slot);
+    slot_toast(buf, sizeof(buf), slot, "saved");
     snes_osd_push(buf, 0);
 }
 
 void snes_osd_push_slot_loaded(int slot) {
     char buf[OSD_MAX_CHARS];
-    snprintf(buf, sizeof(buf), "Slot %d loaded", slot);
+    slot_toast(buf, sizeof(buf), slot, "loaded");
     snes_osd_push(buf, 0);
 }
 
 void snes_osd_push_slot_empty(int slot) {
     char buf[OSD_MAX_CHARS];
-    snprintf(buf, sizeof(buf), "Slot %d empty", slot);
+    slot_toast(buf, sizeof(buf), slot, "empty");
     snes_osd_push(buf, 0);
 }
 
@@ -390,12 +429,12 @@ void snes_osd_note_volume(int percent) {
     if (percent != s_vol_percent) s_vol_dirty = 1;
     s_vol_percent = percent;
     s_vol_active = 1;
-    s_vol_expire_ms = SDL_GetTicks() + VOL_SHOW_MS;
+    s_vol_expire_ms = osd_now_ms() + VOL_SHOW_MS;
 }
 
 static int volume_visible(void) {
     if (!s_vol_active) return 0;
-    if ((int32_t)(SDL_GetTicks() - s_vol_expire_ms) >= 0) {
+    if ((int32_t)(osd_now_ms() - s_vol_expire_ms) >= 0) {
         s_vol_active = 0;
         s_needs_clear = 1;
         return 0;
@@ -417,23 +456,93 @@ int snes_osd_volume_image(const uint32_t **pixels, int *w, int *h) {
     return 1;
 }
 
+/* ---- text panel ---------------------------------------------------------- */
+
+#define PANEL_COLS  28
+#define PANEL_ROWS  8
+#define PANEL_IMG_W ((OSD_PAD_X * 2 + PANEL_COLS * OSD_GLYPH_W) * OSD_SCALE)
+#define PANEL_IMG_H ((OSD_PAD_Y * 2 + PANEL_ROWS * (OSD_GLYPH_H + 1)) * OSD_SCALE)
+static uint32_t s_panel_img[PANEL_IMG_W * PANEL_IMG_H];
+static char     s_panel_text[PANEL_ROWS * (PANEL_COLS + 1) + 1];
+static int      s_panel_w, s_panel_h;   /* 0: nothing to show */
+
+void snes_osd_set_panel(const char *text) {
+    if (!text) text = "";
+    char line[PANEL_ROWS][PANEL_COLS + 1];
+    char next[sizeof(s_panel_text)];
+    int rows = 0, cols = 0, used = 0;
+    while (*text && rows < PANEL_ROWS) {
+        int n = 0;
+        for (; *text && *text != '\n'; text++)
+            if (n < PANEL_COLS) line[rows][n++] = *text;
+        line[rows][n] = '\0';
+        if (*text) text++;
+        memcpy(next + used, line[rows], (size_t)n);
+        used += n;
+        next[used++] = '\n';
+        if (n > cols) cols = n;
+        rows++;
+    }
+    next[used] = '\0';
+    if (strcmp(next, s_panel_text) == 0) return;
+    memcpy(s_panel_text, next, (size_t)used + 1);
+    if (!cols) {
+        s_panel_w = s_panel_h = 0;
+        s_needs_clear = 1;
+        return;
+    }
+    s_panel_w = (OSD_PAD_X * 2 + cols * OSD_GLYPH_W) * OSD_SCALE;
+    s_panel_h = (OSD_PAD_Y * 2 + rows * (OSD_GLYPH_H + 1) - 1) * OSD_SCALE;
+    /* The volume bar's translucent grey. */
+    fill_rect_into(s_panel_img, s_panel_w, s_panel_h, 0, 0, s_panel_w, s_panel_h, 0xC0202020u);
+    for (int r = 0; r < rows; r++)
+        draw_text_into(s_panel_img, s_panel_w, s_panel_h, OSD_PAD_X,
+                       OSD_PAD_Y + r * (OSD_GLYPH_H + 1), line[r], 0xFFFFFFFFu);
+}
+
+int snes_osd_panel_image(const uint32_t **pixels, int *w, int *h) {
+    if (pixels) *pixels = s_panel_w ? s_panel_img : NULL;
+    if (w) *w = s_panel_w;
+    if (h) *h = s_panel_h;
+    return s_panel_w != 0;
+}
+
+/* The toast in lines, broken at spaces where there are any. */
+static int wrap_toast(char line[OSD_TOAST_ROWS][OSD_TOAST_COLS + 1]) {
+    const char *p = s_msg;
+    int rows = 0;
+    while (*p && rows < OSD_TOAST_ROWS) {
+        size_t n = strlen(p);
+        if (n > OSD_TOAST_COLS) {
+            n = OSD_TOAST_COLS;
+            while (n > 0 && p[n] != ' ') n--;
+            if (n == 0) n = OSD_TOAST_COLS;   /* one long word */
+        }
+        memcpy(line[rows], p, n);
+        line[rows++][n] = '\0';
+        p += n;
+        while (*p == ' ') p++;
+    }
+    return rows;
+}
+
 /*
  * The status line and a toast can be visible at once (turbo held while a slot
- * is saved), so the image is up to two rows tall and sized to the longer of
- * the two. psxrecomp's original is single-row because its host owns the status
- * string and never shows both.
+ * is saved), so the image has a row for each line and is sized to the longest.
+ * psxrecomp's original is single-row because its host owns the status string
+ * and never shows both.
  */
 static void rasterize(void) {
-    const int show_msg = msg_visible();
+    char line[OSD_TOAST_ROWS][OSD_TOAST_COLS + 1];
+    const int msg_rows = msg_visible() ? wrap_toast(line) : 0;
     const int show_status = s_status_active;
-    const size_t msg_len = show_msg ? strlen(s_msg) : 0;
-    const size_t status_len = show_status ? strlen(s_status) : 0;
-    size_t widest = msg_len > status_len ? msg_len : status_len;
-    if (widest > OSD_MAX_CHARS) widest = OSD_MAX_CHARS;
+    size_t widest = show_status ? strlen(s_status) : 0;
+    for (int i = 0; i < msg_rows; i++)
+        if (strlen(line[i]) > widest) widest = strlen(line[i]);
 
-    const int rows = (show_msg ? 1 : 0) + (show_status ? 1 : 0);
+    const int rows = msg_rows + (show_status ? 1 : 0);
     s_img_w = (int)((OSD_PAD_X * 2 + widest * OSD_GLYPH_W) * OSD_SCALE);
-    s_img_h = (OSD_PAD_Y * 2 + rows * OSD_GLYPH_H + (rows > 1 ? 1 : 0)) * OSD_SCALE;
+    s_img_h = (OSD_PAD_Y * 2 + rows * (OSD_GLYPH_H + 1) - 1) * OSD_SCALE;
     if (s_img_w < 1) s_img_w = 1;
     if (s_img_h < 1) s_img_h = 1;
     if (s_img_w > OSD_IMG_W) s_img_w = OSD_IMG_W;
@@ -444,14 +553,14 @@ static void rasterize(void) {
 
     int y = OSD_PAD_Y;
     if (show_status) { draw_text_row(s_status, y); y += OSD_GLYPH_H + 1; }
-    if (show_msg)    { draw_text_row(s_msg, y); }
+    for (int i = 0; i < msg_rows; i++, y += OSD_GLYPH_H + 1) draw_text_row(line[i], y);
     s_img_dirty = 0;
 }
 
 /* ---- presenting ---------------------------------------------------------- */
 
 int snes_osd_needs_present(void) {
-    if (msg_visible() || s_status_active || volume_visible()) return 1;
+    if (msg_visible() || s_status_active || volume_visible() || s_panel_w) return 1;
     return s_needs_clear;
 }
 

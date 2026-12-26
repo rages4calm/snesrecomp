@@ -36,6 +36,7 @@
 
 #include "beam_frame_driver.h"
 #include "common_rtl.h"
+#include "snes/interp_bridge.h"
 
 void GameRunOneFrame(void)
 {
@@ -55,6 +56,10 @@ void GameDrawPpuFrame(void)
 static void GameInitialize(void)
 {
     RtlApuUseMasterClock(true, 0);
+    /* Wait loops the recompiler found in the ROM are charged whole passes at a
+     * time instead of being interpreted, with the same result (docs/IDLE_POLL.md).
+     * SNESRECOMP_IDLE_FF=0 turns it off for a comparison. */
+    interp_bridge_set_idle_ff(true);
 }
 
 void GameSessionReset(void)

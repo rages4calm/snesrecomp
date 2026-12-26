@@ -181,6 +181,46 @@ static void test_vsync_tristate(void) {
   }
 }
 
+/* [Graphics] FramePacing: absent means auto and stays absent until the
+ * player picks something; every value survives a restart. */
+static void test_frame_pacing(void) {
+  write_file(kBaseIni);
+  ParseConfigFile(kPath);
+  CHECK(g_config.frame_pacing == kSnesFramePacing_Auto, "default pacing: got %d",
+        g_config.frame_pacing);
+  WriteConfigFile(kPath);
+  const char *out = read_file();
+  CHECK(out && !strstr(out, "FramePacing"), "auto pacing was written into a file without it");
+
+  static const uint8 kModes[] = {kSnesFramePacing_Lock, kSnesFramePacing_Vrr,
+                                 kSnesFramePacing_Auto};
+  for (size_t i = 0; i < sizeof(kModes); i++) {
+    g_config.frame_pacing = kModes[i];
+    WriteConfigFile(kPath);
+    g_config.frame_pacing = 0xEE;
+    ParseConfigFile(kPath);
+    CHECK(g_config.frame_pacing == kModes[i], "pacing %d came back as %d",
+          kModes[i], g_config.frame_pacing);
+  }
+  out = read_file();   /* chosen once, kept: auto is now written back */
+  CHECK(out && strstr(out, "FramePacing = auto"), "auto did not replace an earlier choice");
+
+  static const struct { const char *text; uint8 want; } kSpell[] = {
+    {"lock", kSnesFramePacing_Lock}, {"LOCK", kSnesFramePacing_Lock},
+    {"vrr", kSnesFramePacing_Vrr}, {"timer", kSnesFramePacing_Auto},
+    {"1", kSnesFramePacing_Lock}, {"2", kSnesFramePacing_Vrr},
+  };
+  for (size_t i = 0; i < sizeof(kSpell) / sizeof(kSpell[0]); i++) {
+    char body[128];
+    snprintf(body, sizeof(body), "[Graphics]\nFramePacing = %s\n", kSpell[i].text);
+    write_file(body);
+    g_config.frame_pacing = 0xEE;
+    ParseConfigFile(kPath);
+    CHECK(g_config.frame_pacing == kSpell[i].want, "FramePacing = %s: got %d",
+          kSpell[i].text, g_config.frame_pacing);
+  }
+}
+
 /* A config.ini with none of these sections must still come back complete:
  * WriteConfigFile appends what it owns rather than losing it. */
 static void test_written_from_nothing(void) {
@@ -321,6 +361,27 @@ static void test_multitap_seats_roundtrip(void) {
   ConfigSetPadSeats(2);
 }
 
+static void test_pad_state_shortcuts(void) {
+  write_file("[GamepadMap]\nSave = Back+X, Back+Y\nLoad = Back+A, Back+B\n");
+  ConfigReloadGamepadMap(kPath);
+  const uint32 back = 1u << kGamepadBtn_Back;
+  const struct { int button, cmd; } want[] = {
+    { kGamepadBtn_X, kKeys_Save }, { kGamepadBtn_Y, kKeys_Save + 1 },
+    { kGamepadBtn_A, kKeys_Load }, { kGamepadBtn_B, kKeys_Load + 1 },
+  };
+  for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+    CHECK(FindCmdForGamepadButton(want[i].button, back) == want[i].cmd,
+          "Back + button %d is not its state slot", want[i].button);
+    CHECK(ConfigSeatForControl(FindCmdForGamepadButton(want[i].button, 0)) == 0,
+          "button %d alone lost its control", want[i].button);
+    CHECK(!GamepadButtonStartsShortcut(want[i].button), "button %d is not held first",
+          want[i].button);
+  }
+  CHECK(GamepadButtonStartsShortcut(kGamepadBtn_Back), "Back starts the shortcuts");
+  CHECK(!GamepadButtonStartsShortcut(kGamepadBtn_Back + kGamepadBtn_Count),
+        "player 1's shortcuts withheld player 2's Back");
+}
+
 static void test_state_menu_binding(void) {
   const uint32_t gameplay = (1u << 4) | (1u << 10); /* Back + right shoulder */
   const uint32_t sticks = (1u << 7) | (1u << 8);
@@ -384,6 +445,335 @@ static void test_guid_preference_roundtrip(void) {
   CHECK(!strcmp(g_config.player_guid[1], second), "second preference survives restart");
 }
 
+/* ConfigSetKey / ConfigGetKey, behind snesrecomp_desktop_config_set/get: a
+ * title's own key and an engine key, set one at a time, applied live and
+ * merged into the file alone, surviving the host's own full write and a
+ * restart, with the rest of the file kept. */
+/* A number stored as a word, with no format: the word survives a rewrite. */
+static uint8 s_voice = 0;
+static int parse_voice(void *data, const char *value) {
+  if (!strcmp(value, "none")) *(uint8 *)data = 0;
+  else if (!strcmp(value, "Zira")) *(uint8 *)data = 2;
+  else return 0;
+  return 1;
+}
+static void test_binding_text_kept(void) {
+  static const SnesConfigBinding kBind[] = {
+      {"MyTitle", "Voice", SNES_CONFIG_U8, &s_voice, 0, parse_voice, NULL}};
+  char v[64];
+  ConfigSetBindings(kBind, 1);
+  write_file("[MyTitle]\nVoice = Zira\n");
+  ParseConfigFile(kPath);
+  WriteConfigFile(kPath);
+  s_voice = 0;
+  ParseConfigFile(kPath);
+  CHECK(s_voice == 2, "the word was lost in a rewrite: %d", s_voice);
+  CHECK(ConfigSetKey(kPath, "MyTitle", "Voice", "none") == 1 && s_voice == 0, "voice set");
+  WriteConfigFile(kPath);
+  CHECK(ConfigGetKey(kPath, "MyTitle", "Voice", v, sizeof(v)) == 1 && !strcmp(v, "none"),
+        "the new word was lost: %s", v);
+  s_voice = 7;                       /* changed in memory: a number, as before */
+  WriteConfigFile(kPath);
+  CHECK(ConfigGetKey(kPath, "MyTitle", "Voice", v, sizeof(v)) == 1 && !strcmp(v, "7"),
+        "a changed value was not saved: %s", v);
+  ConfigSetBindings(NULL, 0);
+}
+
+/* More settings than any title has yet: each one is written and read back, and
+ * the kept words follow the list, whatever its size. */
+static void test_many_bindings(void) {
+  enum { kMany = 300 };
+  static int value[kMany];
+  static uint8 voice;
+  static char key[kMany][16];
+  static SnesConfigBinding bind[kMany + 1];
+  char v[64];
+  for (int i = 0; i < kMany; i++) {
+    snprintf(key[i], sizeof(key[i]), "Option%d", i);
+    bind[i] = (SnesConfigBinding){"Gameplay", key[i], SNES_CONFIG_INT, &value[i], 0, NULL, NULL};
+    value[i] = 1000 + i;
+  }
+  bind[kMany] = (SnesConfigBinding){"Gameplay", "Voice", SNES_CONFIG_U8, &voice, 0,
+                                    parse_voice, NULL};
+  ConfigSetBindings(bind, kMany + 1);
+  write_file("[Gameplay]\nVoice = Zira\n");
+  ParseConfigFile(kPath);
+  WriteConfigFile(kPath);
+  memset(value, 0, sizeof(value));
+  voice = 0;
+  ParseConfigFile(kPath);
+  for (int i = 0; i < kMany; i++)
+    CHECK(value[i] == 1000 + i, "%s came back as %d", key[i], value[i]);
+  CHECK(voice == 2, "the last binding's word was lost: %d", voice);
+  CHECK(ConfigGetKey(kPath, "Gameplay", "Option299", v, sizeof(v)) == 1 && !strcmp(v, "1299"),
+        "the last number reads as %s", v);
+  ConfigSetBindings(bind, 1);        /* a shorter list, then none */
+  WriteConfigFile(kPath);
+  ConfigSetBindings(NULL, 0);
+  WriteConfigFile(kPath);
+}
+
+static int s_title_level = 3;
+static void test_title_config_keys(void) {
+  static const SnesConfigBinding kBind[] = {
+      {"MyTitle", "Level", SNES_CONFIG_INT, &s_title_level, 0, NULL, NULL}};
+  ConfigSetBindings(kBind, 1);
+  /* Every ParseConfigFile appends the default pad binds to a map only a
+   * reload clears (the host parses once); the tests before this one take it
+   * close to its cap, so start from the defaults. */
+  write_file("[General]\n");
+  ConfigReloadGamepadMap(kPath);
+  write_file("# keep me\n[General]\nSkipLauncher = 0\nAutosave = 1\n"
+             "[MyTitle]\n# title comment\nLevel = 3\nFlavour = mint # trailing\n"
+             "[Video]\nFrameBlend = 1\n");
+  ParseConfigFile(kPath);
+  char v[64];
+
+  /* A free key in the title's own section, read back from the file. */
+  CHECK(ConfigGetKey(kPath, "MyTitle", "Flavour", v, sizeof(v)) == 1 &&
+        !strcmp(v, "mint"), "free title key read: %s", v);
+  CHECK(ConfigSetKey(kPath, "MyTitle", "Flavour", "lime") == 1, "free key set");
+  CHECK(ConfigSetKey(kPath, "MyTitle", "Jukebox", "on") == 1, "new key set");
+  CHECK(ConfigSetKey(kPath, "Brand New", "Thing", "7") == 1, "new section set");
+
+  /* A binding: live at once, and what the full writer emits. */
+  CHECK(ConfigSetKey(kPath, "MyTitle", "Level", "9") == 1 && s_title_level == 9,
+        "binding not applied live: %d", s_title_level);
+  CHECK(ConfigSetKey(kPath, "MyTitle", "Level", "nine") == 0 && s_title_level == 9,
+        "binding accepted a value it cannot parse");
+
+  /* Engine keys: applied to g_config, refused when the engine refuses. */
+  g_config.turbo_speed = 0;
+  CHECK(ConfigSetKey(kPath, "General", "TurboSpeed", "4") == 1 && g_config.turbo_speed == 4,
+        "TurboSpeed not live: %d", g_config.turbo_speed);
+  CHECK(!g_config.auto_frame_delay, "AutoFrameDelay is not off by default");
+  CHECK(ConfigSetKey(kPath, "General", "AutoFrameDelay", "1") == 1 && g_config.auto_frame_delay,
+        "AutoFrameDelay not live");
+  CHECK(!g_config.frame_time_panel, "FrameTimePanel is not off by default");
+  CHECK(ConfigSetKey(kPath, "General", "FrameTimePanel", "1") == 1 && g_config.frame_time_panel,
+        "FrameTimePanel not live");
+  CHECK(ConfigSetKey(kPath, "Graphics", "Fullscreen", "1") == 1 && g_config.fullscreen == 1,
+        "Fullscreen not live");
+  CHECK(ConfigGetKey(kPath, "Graphics", "Fullscreen", v, sizeof(v)) == 1 && !strcmp(v, "1"),
+        "live engine key read: %s", v);
+  g_config.fullscreen = 0;   /* changed by the host since: get follows it */
+  CHECK(ConfigGetKey(kPath, "Graphics", "Fullscreen", v, sizeof(v)) == 1 && !strcmp(v, "0"),
+        "get did not follow the live value: %s", v);
+  CHECK(ConfigSetKey(kPath, "General", "NoSuchEngineKey", "1") == 0, "unknown engine key taken");
+  CHECK(ConfigSetKey(kPath, "Graphics", "VSync", "sometimes") == 0, "bad engine value taken");
+  CHECK(ConfigSetKey(kPath, "KeyMap", "Pause", "P") == 0, "[KeyMap] taken");
+  CHECK(ConfigSetKey(kPath, "GamepadMap", "EnableGamepad1", "false") == 0, "[GamepadMap] taken");
+  CHECK(ConfigSetKey(kPath, "MyTitle", "a=b", "1") == 0, "key with = taken");
+  CHECK(ConfigSetKey(kPath, "MyTitle", "x", "1 # no") == 0, "value with # taken");
+  CHECK(ConfigSetKey(kPath, "MyTitle", "x", "two\nlines") == 0, "value with a newline taken");
+  CHECK(ConfigSetKey(kPath, "My]Title", "x", "1") == 0, "section with ] taken");
+  CHECK(ConfigSetKey(kPath, "MyTitle", " x", "1") == 0, "padded key taken");
+  CHECK(ConfigSetKey(kPath, "MyTitle", "x", NULL) == 0, "NULL value taken");
+
+  const char *out = read_file();
+  CHECK(out && strstr(out, "# keep me") && strstr(out, "# title comment") &&
+        strstr(out, "Autosave = 1"), "partial write dropped a line");
+  CHECK(out && strstr(out, "Flavour = lime") && !strstr(out, "mint"), "free key not replaced");
+  CHECK(out && strstr(out, "TurboSpeed = 4"), "TurboSpeed not written");
+  CHECK(out && strstr(out, "[Video]\nFrameBlend = 1"),
+        "partial write touched a legacy line only the full writer re-emits");
+  CHECK(out && strstr(out, "[Brand New]\nThing = 7"), "new section not appended");
+  CHECK(out && !strstr(out, "Fullscreen = 0") , "partial write wrote an engine key it was not given");
+
+  /* The host's own full write keeps them all, then a restart reads them. */
+  WriteConfigFile(kPath);
+  s_title_level = 0;
+  g_config.turbo_speed = 0;
+  g_config.auto_frame_delay = false;
+  ParseConfigFile(kPath);
+  CHECK(s_title_level == 9, "binding lost: %d", s_title_level);
+  CHECK(g_config.turbo_speed == 4, "TurboSpeed lost: %d", g_config.turbo_speed);
+  CHECK(g_config.auto_frame_delay, "AutoFrameDelay lost");
+  CHECK(ConfigGetKey(kPath, "MyTitle", "Flavour", v, sizeof(v)) == 1 && !strcmp(v, "lime"),
+        "free key lost: %s", v);
+  CHECK(ConfigGetKey(kPath, "MyTitle", "Jukebox", v, sizeof(v)) == 1 && !strcmp(v, "on"),
+        "new key lost: %s", v);
+  CHECK(ConfigGetKey(kPath, "Brand New", "Thing", v, sizeof(v)) == 1 && !strcmp(v, "7"),
+        "new section lost: %s", v);
+  CHECK(ConfigGetKey(kPath, "MyTitle", "Missing", v, sizeof(v)) == 0, "missing key found");
+  out = read_file();
+  CHECK(out && strstr(out, "# keep me") && strstr(out, "# title comment"),
+        "full write dropped a comment");
+  ConfigSetBindings(NULL, 0);
+}
+
+static int cmd_for(SDL_Keycode key, SDL_Keymod mod) { return FindCmdForSdlKey(key, mod); }
+
+/* What config.ini files of the earlier versions say, one per shipped kind. */
+#define OLD_SAVE "Save = Shift+F1,Shift+F2,Shift+F3,Shift+F4,Shift+F5,Shift+F6,Shift+F7,Shift+F8,Shift+F9,Shift+F10\n"
+#define OLD_LOAD "Load =      F1,     F2,     F3,     F4,     F5,     F6,     F7,     F8,     F9,     F10\n"
+#define OLD_LOAD_MOVED "Load = F1,F2,F3,F4,F5,F6,F11,F12,F9,F10\n"
+
+static void read_keys(const char *text) {
+  write_file(text);
+  ParseConfigFile(kPath);
+  ConfigReloadKeyMap(kPath);
+}
+
+/* F1-F4 and Shift+F1-F4 for slots 1-4, F7 panel, F8 rewind, and no key for
+ * any other slot. */
+static void check_state_keys(const char *what) {
+  const SDL_Keycode f[12] = { SDLK_F1, SDLK_F2, SDLK_F3, SDLK_F4, SDLK_F5, SDLK_F6,
+                              SDLK_F7, SDLK_F8, SDLK_F9, SDLK_F10, SDLK_F11, SDLK_F12 };
+  for (int i = 0; i < 12; i++) {
+    const int load = cmd_for(f[i], 0), save = cmd_for(f[i], KMOD_LSHIFT);
+    const int want = i < 4 ? kKeys_Load + i : i == 6 ? kKeys_SaveStateMenu : i == 7 ? kKeys_Rewind : 0;
+    CHECK(load == want, "%s: F%d is %d, not %d", what, i + 1, load, want);
+    CHECK(save == (i < 4 ? kKeys_Save + i : 0), "%s: Shift+F%d is %d", what, i + 1, save);
+  }
+}
+
+static void test_state_keys(void) {
+  read_keys("[General]\nAutosave = 0\n");
+  check_state_keys("new file");
+  CHECK(!ConfigStateKeysMigrated(), "a new file was migrated");
+
+  /* Old files. Slots 5 and up lose their keys; the file is left alone when
+   * nothing else in it is old. */
+  static const struct { const char *what, *text, *title_rewind; int moved; } old[] = {
+    { "no panel or rewind line", "[KeyMap]\n" OLD_LOAD OLD_SAVE, NULL, 0 },
+    { "engine default", "[KeyMap]\nSaveStateMenu = F11\nRewind = F12\n" OLD_LOAD OLD_SAVE, NULL, 1 },
+    { "Super Metroid", "[KeyMap]\n" OLD_LOAD OLD_SAVE "SaveStateMenu = F11\nRewind = Shift+F12\n", "Shift+F12", 1 },
+    { "F-Zero", "[KeyMap]\nRewind = R\nToggleRenderer = None\nSaveStateMenu = F7\n" OLD_LOAD_MOVED, "R", 1 },
+    { "Mega Man X", "[KeyMap]\nSaveStateMenu = F7\nRewind = F8\n" OLD_LOAD_MOVED OLD_SAVE, NULL, 0 },
+  };
+  for (size_t i = 0; i < sizeof(old) / sizeof(old[0]); i++) {
+    ConfigSetOldRewindKey(old[i].title_rewind);
+    read_keys(old[i].text);
+    check_state_keys(old[i].what);
+    CHECK(ConfigStateKeysMigrated() == old[i].moved, "%s: migrated %d", old[i].what, !old[i].moved);
+    CHECK(!strcmp(read_file(), old[i].text), "%s: reading rewrote the file", old[i].what);
+    /* The host writes once when it moved a key. The slot lines stay. */
+    WriteConfigFile(kPath);
+    char *now = read_file();
+    CHECK(strstr(now, "Load =") && strstr(now, "F9,") &&
+          !strstr(now, "SaveStateMenu = F11") && !strstr(now, "Rewind = F12") &&
+          !strstr(now, "Rewind = Shift+F12") && !strstr(now, "Rewind = R") &&
+          strstr(now, "KeyMapVersion = 2"), "%s: the file does not name the new keys", old[i].what);
+    CHECK(!ConfigStateKeysMigrated(), "%s: migrated twice", old[i].what);
+    ConfigReloadKeyMap(kPath);
+    check_state_keys(old[i].what);
+  }
+  ConfigSetOldRewindKey(NULL);
+
+  /* The rewrite touches those two lines only: comments, spacing, order, slot
+   * lines and unknown keys stay byte for byte. */
+  read_keys("[KeyMap]\nKeyMapVersion = 2\n");
+  WriteConfigFile(kPath);          /* every line the host writes by itself */
+  char base[8192], text[9000];
+  snprintf(base, sizeof(base), "%s", read_file());
+  static const char kMine[] =
+      "# my keys   \n; another comment\nTurbo   =  Tab\n" OLD_LOAD OLD_SAVE "MyOwnKey = 1  # note\n\n";
+  const char *after = strstr(base, "[KeyMap]\nKeyMapVersion = 2\n");
+  CHECK(after != NULL, "no [KeyMap] section in the host's own file");
+  if (after) {
+    after += strlen("[KeyMap]\nKeyMapVersion = 2\n");
+    const int head = (int)(after - base) - (int)strlen("[KeyMap]\nKeyMapVersion = 2\n");
+    snprintf(text, sizeof(text), "%.*s[KeyMap]\nSaveStateMenu = F11\n%sRewind = F12\n%s", head, base, kMine, after);
+    read_keys(text);
+    CHECK(ConfigStateKeysMigrated(), "the full old file was not migrated");
+    WriteConfigFile(kPath);
+    char want[9000];
+    snprintf(want, sizeof(want), "%.*s[KeyMap]\nSaveStateMenu = F7\n%sRewind = F8\n", head, base, kMine);
+    const char *got = read_file();
+    CHECK(!strncmp(got, want, strlen(want)), "the rewrite changed another line");
+    char *version = strstr((char *)got, "KeyMapVersion = 2\n");
+    CHECK(version != NULL, "no version line");
+    if (version) {   /* take the one new line out: the rest is the old rest */
+      const size_t len = strlen("KeyMapVersion = 2\n");
+      memmove(version, version + len, strlen(version + len) + 1);
+      CHECK(!strcmp(got + strlen(want), after), "the rewrite changed the rest of the file");
+    }
+  }
+
+  /* Chosen keys stay: other keys in an old file, R where the title never
+   * shipped it, and a former default set after the move. */
+  read_keys("[KeyMap]\nSaveStateMenu = F9\nRewind = R\nToggleRenderer = None\nLoad = F5,F6,F3,F4,F10\n");
+  CHECK(cmd_for(SDLK_F9, 0) == kKeys_SaveStateMenu && cmd_for(SDLK_r, 0) == kKeys_Rewind &&
+        cmd_for(SDLK_F5, 0) == kKeys_Load && cmd_for(SDLK_F6, 0) == kKeys_Load + 1 &&
+        !cmd_for(SDLK_F1, 0) && !cmd_for(SDLK_F10, 0) && !cmd_for(SDLK_F7, 0),
+        "a key the player chose moved");
+  read_keys("[KeyMap]\nKeyMapVersion = 2\nSaveStateMenu = F11\nRewind = F12\n");
+  CHECK(cmd_for(SDLK_F11, 0) == kKeys_SaveStateMenu && cmd_for(SDLK_F12, 0) == kKeys_Rewind &&
+        !ConfigStateKeysMigrated(), "a key chosen after the move was moved");
+
+  /* Set in the launcher while the game runs: the first read saw no old key. */
+  read_keys("[General]\nAutosave = 0\n");
+  write_file("[KeyMap]\nSaveStateMenu = F11\n");
+  ConfigReloadKeyMap(kPath);
+  CHECK(cmd_for(SDLK_F11, 0) == kKeys_SaveStateMenu, "the launcher's choice was moved");
+
+  /* Duplicate keys. F7 already does something else: the old panel key stays,
+   * so the panel does not lose its key. */
+  read_keys("[KeyMap]\nTurbo = F7\nSaveStateMenu = F11\n");
+  CHECK(cmd_for(SDLK_F7, 0) == kKeys_Turbo && cmd_for(SDLK_F11, 0) == kKeys_SaveStateMenu &&
+        !ConfigStateKeysMigrated(), "F7 was taken from the player, or the panel lost its key");
+  /* A default never takes a key the file uses, for a slot or anything else. */
+  read_keys("[KeyMap]\nTurbo = F8\nLoad = F7\n");
+  CHECK(cmd_for(SDLK_F8, 0) == kKeys_Turbo && cmd_for(SDLK_F7, 0) == kKeys_Load,
+        "a default took a key the file uses");
+  /* The panel and slot 1 on one key: the panel, in either order. */
+  read_keys("[KeyMap]\nSaveStateMenu = F9\nLoad = F9,F2\n");
+  CHECK(cmd_for(SDLK_F9, 0) == kKeys_SaveStateMenu && cmd_for(SDLK_F2, 0) == kKeys_Load + 1, "slot hid the panel");
+  read_keys("[KeyMap]\nLoad = F9,F2\nSaveStateMenu = F9\n");
+  CHECK(cmd_for(SDLK_F9, 0) == kKeys_SaveStateMenu, "slot hid the panel");
+
+  /* Pads: the same four slots. */
+  write_file("[GamepadMap]\nLoad = Back+A,Back+B,Back+X,Back+Y,Back+L1\nSave = ,,,,Back+R1\n");
+  ConfigReloadGamepadMap(kPath);
+  const uint32 back = 1u << kGamepadBtn_Back;
+  CHECK(FindCmdForGamepadButton(kGamepadBtn_Y, back) == kKeys_Load + 3 &&
+        FindCmdForGamepadButton(kGamepadBtn_L1, back) != kKeys_Load + 4 &&
+        FindCmdForGamepadButton(kGamepadBtn_R1, back) != kKeys_Save + 4, "a pad button loads slot 5");
+}
+
+/* A file without these keys, switched off and back on before a restart: the
+ * second write must undo the first. */
+static void test_off_then_on_in_one_session(void) {
+  ConfigReloadGamepadMap(NULL);   /* each parse adds to the map; a run has one */
+  remove(kPath);
+  ParseConfigFile(kPath);
+  g_config.problem_reports = false;
+  g_config.color_filter_strength = 30;
+  WriteConfigFile(kPath);
+  g_config.problem_reports = true;
+  g_config.color_filter_strength = 70;
+  WriteConfigFile(kPath);
+  ParseConfigFile(kPath);
+  CHECK(g_config.problem_reports, "problem reports stayed off after off, then on");
+  CHECK(g_config.color_filter_strength == 70, "colour filter strength kept its first change");
+}
+
+/* The player kept the old value as a comment, or typed a key twice: the last
+ * live line is the one that counts, so it has to take the new value too. */
+static void test_a_key_that_stands_twice(void) {
+  static const char *const bodies[] = {
+      "[Graphics]\n# Fullscreen = 0\nFullscreen = 1\n[Sound]\n# Volume = 100\nVolume = 40\n",
+      "[Graphics]\nFullscreen = 0\nFullscreen = 1\n[Sound]\nVolume = 100\nVolume = 40\n",
+      "[Graphics]\nVSync = 1\n[Sound]\nVolume = 100\n[Graphics]\nFullscreen = 1\n[Sound]\nVolume = 40\n",
+  };
+  for (int i = 0; i < 3; i++) {
+    write_file(bodies[i]);
+    ParseConfigFile(kPath);
+    CHECK(g_config.fullscreen == 1 && g_config.volume == 40, "file %d: seeded %d %d", i,
+          g_config.fullscreen, g_config.volume);
+    /* The launcher: windowed, volume 70. */
+    g_config.fullscreen = 0;
+    g_config.volume = 70;
+    WriteConfigFile(kPath);
+    ParseConfigFile(kPath);
+    CHECK(g_config.fullscreen == 0, "file %d: Fullscreen set to 0, the next start reads %d", i,
+          g_config.fullscreen);
+    CHECK(g_config.volume == 70, "file %d: Volume set to 70, the next start reads %d", i,
+          g_config.volume);
+  }
+}
+
 int main(void) {
   test_guid_preference_roundtrip();
   ConfigEnableInputActions(1);
@@ -401,13 +791,21 @@ int main(void) {
         "cleared title action did not survive restart");
   test_fullscreen_roundtrip();
   test_player_sources_roundtrip();
+  test_a_key_that_stands_twice();
   test_vsync_tristate();
+  test_frame_pacing();
   test_written_from_nothing();
+  test_off_then_on_in_one_session();
   test_video_settings_roundtrip();
   test_multitap_seats_roundtrip();
+  test_pad_state_shortcuts();
   /* Last: it flips the process-wide opt-in and never flips it back. */
   test_rewind_opt_in();
   test_state_menu_binding();
+  test_binding_text_kept();
+  test_many_bindings();
+  test_title_config_keys();
+  test_state_keys();
   remove(kPath);
   if (g_failures) {
     fprintf(stderr, "config round-trip: %d failure(s)\n", g_failures);

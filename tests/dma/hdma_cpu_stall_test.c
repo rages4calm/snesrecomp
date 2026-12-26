@@ -64,9 +64,7 @@ static uint64_t stall_walk(Snes *s) {
   return execute(s, 1);
 }
 
-#include "irq_hw_rules.h"
 int main(void) {
-  test_enable_irq_hw_rules(1);   /* its H-IRQ timing is #365's */
   Snes s; Dma d;
   setup(&s, &d);
   ram[0x100] = 0x82; ram[0x101] = 0x11; ram[0x102] = 0x22;
@@ -200,6 +198,12 @@ int main(void) {
   d.channel[0].hdmaActive = true;
   s.vPos = 261; s.hPos = 1360;
   CHECK(snes_next_beam_stall(&s) == s.beamMasterLast + 4, "the field's HDMA set-up at its start");
+  /* A walk that stops in line 0 before the deferred set-up: that set-up is the
+   * next point, for the per-instruction bound as for the exact one. */
+  s.vPos = 0; s.hPos = 4; s.hdmaSetupWork = 26; s.hdmaSetupH = 16;
+  CHECK(snes_next_beam_stall(&s) == s.beamMasterLast + 12 &&
+        snes_next_beam_point(&s) == s.beamMasterLast + 12, "line 0's pending set-up");
+  s.hdmaSetupWork = 0;
   s.hdmaBeamOff = true;
   CHECK(snes_next_beam_stall(&s) == UINT64_MAX && snes_next_beam_point(&s) == UINT64_MAX,
         "no beam-owned HDMA: no stall ahead");

@@ -4,7 +4,11 @@
  * Kept separate from launcher.c because config, saves, mods, and command-line
  * paths all need this policy even when a game supplies its own ROM launcher.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE /* readlink, realpath */
+#endif
 #include "host_paths.h"
+#include "appimage_path.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,10 +44,10 @@ static int get_exe_path(char *out, size_t max_len, int user_visible) {
     return _NSGetExecutablePath(out, &size) == 0 ? 1 : 0;
 #elif defined(__linux__)
     /* Inside an AppImage, /proc/self/exe resolves inside the read-only mount.
-     * $APPIMAGE instead identifies the user-visible file beside config.ini,
-     * rom.cfg, and saves. */
-    const char *appimg = getenv("APPIMAGE");
-    if (user_visible && appimg && appimg[0]) {
+     * The .AppImage file is the user-visible one, beside config.ini, rom.cfg
+     * and saves. */
+    const char *appimg = user_visible ? snesrecomp_appimage_path() : NULL;
+    if (appimg) {
         size_t len = strlen(appimg);
         if (len >= max_len) return 0;
         memcpy(out, appimg, len + 1);

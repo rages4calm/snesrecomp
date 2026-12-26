@@ -63,7 +63,7 @@ static inline int32_t cpu_wram_offset(uint8 bank, uint16 addr) {
  * unusual. A false reject would refuse a legitimate resume, which is worse
  * than the miss it is trying to catch.
  */
-static inline int cpu_pc24_resumable(uint32_t pc24) {
+static inline int cpu_pc24_resumable_with_vector_mirror(uint32_t pc24, bool mirror) {
     uint8 bank = (uint8)((pc24 >> 16) & 0xFF);
     uint16 addr = (uint16)(pc24 & 0xFFFF);
     if (pc24 == 0)
@@ -75,9 +75,13 @@ static inline int cpu_pc24_resumable(uint32_t pc24) {
         (bank <= 0x3F || (bank >= 0x80 && bank <= 0xBF)))
         return 0;
     /* The vector table itself is data; resuming there means executing it. */
-    if ((bank == 0x00 || bank == 0x80) && addr >= 0xFFE0)
+    if ((bank == 0x00 || (mirror && bank == 0x80)) && addr >= 0xFFE0)
         return 0;
     return 1;                           /* ROM window, SRAM window, HiROM */
+}
+
+static inline int cpu_pc24_resumable(uint32_t pc24) {
+    return cpu_pc24_resumable_with_vector_mirror(pc24, true);
 }
 
 /* ── Register / flag state ─────────────────────────────────────────────── */
@@ -424,6 +428,53 @@ uint16 cpu_read16(CpuState *cpu, uint8 bank, uint16 addr);
 void   cpu_write8 (CpuState *cpu, uint8 bank, uint16 addr, uint8  v);
 void   cpu_write16(CpuState *cpu, uint8 bank, uint16 addr, uint16 v);
 
+/* Regenerated banks and the interpreter report the cycle following MDMAEN.
+ * Existing modules keep the synchronous byte/word ABI and CpuState layout. */
+extern uint8 g_cpu_dma_pending;
+void cpu_guest_write8(CpuState *cpu, uint8 bank, uint16 addr, uint8 value);
+void cpu_guest_write16(CpuState *cpu, uint8 bank, uint16 addr, uint16 value);
+
+/* The first fetch of a compiled instruction while a $420B write waits for its
+ * DMA: the fetch runs it. Its clocks are kept in g_cpu_aot_fetch_dma, because
+ * they come before cpu_aot_insn_begin although they belong to this instruction. */
+extern uint64_t g_cpu_aot_fetch_dma;
+void cpu_aot_fetch_dma(CpuState *cpu, uint16 pc);
+static inline void cpu_aot_fetch(CpuState *cpu, uint16 pc, uint8 last, bool has_operand) {
+#ifdef SNESRECOMP_AOT_DMA_CYCLES
+    if (g_cpu_dma_pending) {
+        cpu_aot_fetch_dma(cpu, pc);
+        if (!has_operand) return;
+    }
+#else
+    (void)pc; (void)has_operand;
+#endif
+    cpu->open_bus = last;
+}
+
+#ifdef SNESRECOMP_AOT_DMA_CYCLES
+#define cpu_write8 cpu_guest_write8
+#define cpu_write16 cpu_guest_write16
+#endif
+
+/* Data operands with a 24-bit effective address advance into the next
+ * bank for their high byte. Pointer and bank-local words retain read16 /
+ * write16 semantics. Keep device-specific word handling within a bank. */
+static inline uint16 cpu_read16_linear(CpuState *cpu, uint8 bank, uint16 addr) {
+    if (addr != 0xffff) return cpu_read16(cpu, bank, addr);
+    uint8 lo = cpu_read8(cpu, bank, addr);
+    uint8 hi = cpu_read8(cpu, (uint8)(bank + 1), 0);
+    return (uint16)lo | ((uint16)hi << 8);
+}
+
+static inline void cpu_write16_linear(CpuState *cpu, uint8 bank, uint16 addr, uint16 v) {
+    if (addr != 0xffff) {
+        cpu_write16(cpu, bank, addr, v);
+        return;
+    }
+    cpu_write8(cpu, bank, addr, (uint8)v);
+    cpu_write8(cpu, (uint8)(bank + 1), 0, (uint8)(v >> 8));
+}
+
 /* Region-paced AOT bus: opt-in region-paced emission accounts for fetch and
  * internal clocks separately, and uses these helpers for supported data/stack
  * accesses. Unsupported instructions retain interpreter ownership. Default
@@ -446,6 +497,12 @@ void cpu_aot_instruction_boundary(CpuState *cpu);
 /* SNESRECOMP_WLOG_ADDR hook for direct-WRAM stores that bypass cpu_write8/16
  * (DMA A-bus writes in snes_write, WMDATA $2180). wa = g_ram offset. */
 void wlog_addr_note_direct(uint32_t wa, uint8_t v, const char *via);
+/* Observer of every CPU bus access outside WRAM (hardware registers,
+ * coprocessor windows, cartridge RAM), one byte at a time in bus order; a word
+ * access reports its low byte, then its high byte. NULL unless a tool installs
+ * it (SNESRECOMP_FUNCDIFF, docs/FUNC_DIFF.md). write: 0 read, 1 write, 2 read of
+ * an unmapped cartridge window (open bus). */
+extern void (*g_cpu_bus_observer)(uint8 bank, uint16 addr, uint8 value, int write);
 /* Optional interp step-ring dump used by the WLOG_ADDR_HALT path; installed
  * by interp_bridge.c at load when that TU is linked, NULL otherwise. */
 #include <stdio.h>
@@ -454,6 +511,21 @@ uint8  cpu_read8_paced (CpuState *cpu, uint8 bank, uint16 addr);
 uint16 cpu_read16_paced(CpuState *cpu, uint8 bank, uint16 addr);
 void   cpu_write8_paced (CpuState *cpu, uint8 bank, uint16 addr, uint8  v);
 void   cpu_write16_paced(CpuState *cpu, uint8 bank, uint16 addr, uint16 v);
+/* A region-paced instruction that may reach an I/O register stays compiled
+ * and is timed as the interpreter times it: between
+ * interp_bridge_aot_io_begin and _end its accesses go through this bus (the
+ * interpreter's, which tells each device the clock of its own bus cycle), and
+ * the clocks it credits wait for the instruction's end, so every access sees
+ * the instruction's start plus its lead, as an interpreted one does. NULL
+ * outside such an instruction. */
+typedef struct CpuAotIoBus {
+    uint8  (*read8)  (CpuState *cpu, uint8 bank, uint16 addr);
+    uint16 (*read16) (CpuState *cpu, uint8 bank, uint16 addr);
+    void   (*write8) (CpuState *cpu, uint8 bank, uint16 addr, uint8  v);
+    void   (*write16)(CpuState *cpu, uint8 bank, uint16 addr, uint16 v);
+} CpuAotIoBus;
+extern const CpuAotIoBus *g_cpu_aot_io;
+extern uint64 g_cpu_aot_io_deferred;   /* clocks credited inside it, charged at its end */
 
 /* ── Interrupt-frame ABI (Option-1 cpu->S model) ────────────────────────── */
 
@@ -720,6 +792,11 @@ extern const unsigned g_aot_resume_count;
 #define IDLE_STEP_INDEX_X 0x04u  /* data read indexed by X */
 #define IDLE_STEP_INDEX_Y 0x08u  /* data read indexed by Y */
 #define IDLE_STEP_CLOSING 0x10u  /* the branch back to the head, taken */
+#define IDLE_STEP_WRITE   0x20u  /* a scan loop's write to a fixed address */
+/* A table loop's steps are its path, ending with IDLE_STEP_CLOSING. A scan
+ * loop's (docs/IDLE_POLL.md, "Scan loops") are its writes, each flagged
+ * IDLE_STEP_WRITE with a direct-page or absolute operand and a width; one
+ * that writes nothing has no steps. */
 typedef struct IdleLoopStep {
     uint8 off;      /* bytes from the head */
     uint8 op;
@@ -761,6 +838,9 @@ RecompReturn (*cpu_aot_resume_variant(CpuState *cpu, uint32 pc24,
  * other frame. */
 extern RecompReturn (*g_cpu_entry_fn[])(CpuState *);
 RecompReturn (*cpu_entry_frame_fn(int slot))(CpuState *);
+/* Cheap filter before cpu_aot_resume_fn: could any variant resume at pc24
+ * (either LoROM half)? Used by frameless entry (build option SNESRECOMP_AOT_FRAMELESS). */
+int cpu_aot_resume_maybe(uint32 pc24);
 /* Run `fn` from the instruction at pc24 as the frame (entry_s, hrv): a paired
  * call like cpu_dispatch_pc_paired, whose RTS/RTL host-returns once the
  * frame's own return frame (at entry_s + 1) is popped. */
@@ -770,6 +850,9 @@ RecompReturn cpu_dispatch_resume_paired(CpuState *cpu, uint32 pc24,
 /* A generated resume switch found no case for the armed instruction: the table
  * and the switch disagree. Fatal. */
 void cpu_aot_resume_miss(CpuState *cpu, uint32 key);
+/* A callee returned with other widths than its cfg declared. Generated code
+ * then continues at `next` in the interpreter; this reports each callee once. */
+void cpu_declared_exit_miss(CpuState *cpu, uint32 callee, uint32 next);
 
 /* Read-only exact-AOT probe used by interpreter bounce and RTS rewriting.
  * A known LLE-only row intentionally returns false. */
@@ -917,6 +1000,11 @@ int interp_bridge_lle_master_deadline_reached(const CpuState *cpu);
  * poll at the next boundary uses it instead of the live I (interp_bridge.h). */
 void interp_bridge_irq_poll_sampled(CpuState *cpu, uint8 i);
 int interp_bridge_lle_unwind_pending(void);
+/* Region-paced code around an instruction that may reach an I/O register
+ * (CpuAotIoBus): `fetch` is the region speed of its opcode and operand bytes.
+ * 0 when no bridge owns the code: the instruction then goes to the interpreter. */
+int  interp_bridge_aot_io_begin(CpuState *cpu, uint32 fetch, unsigned fetch_bytes);
+void interp_bridge_aot_io_end(CpuState *cpu);
 RecompReturn interp_bridge_lle_yield_unwind(CpuState *cpu, uint32 resume_pc24);
 /* A compiled RTI. Under a host-delivered interrupt (interp_bridge_run_interrupt) the RTI is the host boundary:
  * RECOMP_RETURN_NORMAL. Under the scheduler (an NMI run as an ordinary slice) it goes on at the popped PB:PC, as

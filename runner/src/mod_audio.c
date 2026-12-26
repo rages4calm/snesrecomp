@@ -275,11 +275,8 @@ static int16_t clamp_s16(int64_t value) {
     return (int16_t)value;
 }
 
-void snes_mod_audio_mix(int16_t *dst, int frame_count, uint32_t output_rate,
-                        uint32_t output_channels) {
-    if (!dst || frame_count <= 0 || output_rate < 8000 || output_rate > 192000 ||
-        (output_channels != 1 && output_channels != 2))
-        return;
+static void mix_clips(int16_t *dst, int frame_count, uint32_t output_rate,
+                      uint32_t output_channels) {
     for (int frame = 0; frame < frame_count; ++frame) {
         int64_t mixed[2] = { dst[(size_t)frame * output_channels], 0 };
         if (output_channels == 2) mixed[1] = dst[(size_t)frame * 2 + 1];
@@ -324,4 +321,196 @@ void snes_mod_audio_mix(int16_t *dst, int frame_count, uint32_t output_rate,
         for (uint32_t channel = 0; channel < output_channels; ++channel)
             dst[(size_t)frame * output_channels + channel] = clamp_s16(mixed[channel]);
     }
+}
+
+/* ── Streaming voices ──────────────────────────────────────────────────── */
+
+/* Source frames buffered per stream between pulls (plus one carried over
+ * for interpolation across a refill). 512 frames is 16 ms at 32 kHz. */
+#define STREAM_BUFFER_FRAMES 512
+
+typedef struct StreamVoice {
+    SNESModAudioPull pull;
+    void *user;
+    uint32_t sample_rate;
+    uint32_t channels;
+    int gain_percent;     /* target */
+    int applied_gain;     /* gain at the end of the last mixed block */
+    uint32_t generation;
+    uint32_t underruns;
+    uint32_t avail;       /* valid frames in buffer */
+    uint64_t phase;       /* position in buffer, unsigned 32.32 */
+    int16_t buffer[(STREAM_BUFFER_FRAMES + 1) * 2];
+} StreamVoice;
+
+static StreamVoice s_streams[SNES_MOD_AUDIO_MAX_STREAMS];
+static uint32_t s_stream_generation;
+
+static SNESModAudioStream stream_handle(int slot) {
+    return (SNESModAudioStream)(((s_streams[slot].generation & 0x07ffffffu) << 4) |
+                                (unsigned)(slot + 1));
+}
+
+static StreamVoice *stream_from_handle(SNESModAudioStream handle) {
+    if (handle <= 0) return NULL;
+    const int slot = (int)((unsigned)handle & 0xfu) - 1;
+    if (slot < 0 || slot >= SNES_MOD_AUDIO_MAX_STREAMS) return NULL;
+    StreamVoice *s = &s_streams[slot];
+    if (!s->pull) return NULL;
+    if ((s->generation & 0x07ffffffu) != ((unsigned)handle >> 4)) return NULL;
+    return s;
+}
+
+static int clamp_gain(int gain_percent) {
+    return gain_percent < 0 ? 0 : gain_percent > 200 ? 200 : gain_percent;
+}
+
+SNESModAudioStream snes_mod_audio_play_stream(SNESModAudioPull pull, void *user,
+                                              uint32_t sample_rate,
+                                              uint32_t channels,
+                                              int gain_percent) {
+    if (!pull || sample_rate < 8000 || sample_rate > 192000 ||
+        (channels != SNES_MOD_AUDIO_CHANNELS_MONO &&
+         channels != SNES_MOD_AUDIO_CHANNELS_STEREO))
+        return SNES_MOD_AUDIO_STREAM_INVALID;
+    RtlApuLock();
+    int slot;
+    for (slot = 0; slot < SNES_MOD_AUDIO_MAX_STREAMS; ++slot)
+        if (!s_streams[slot].pull) break;
+    if (slot == SNES_MOD_AUDIO_MAX_STREAMS) {
+        RtlApuUnlock();
+        return SNES_MOD_AUDIO_STREAM_INVALID;
+    }
+    StreamVoice *s = &s_streams[slot];
+    memset(s, 0, sizeof(*s));
+    s->pull = pull;
+    s->user = user;
+    s->sample_rate = sample_rate;
+    s->channels = channels;
+    s->gain_percent = s->applied_gain = clamp_gain(gain_percent);
+    s->generation = ++s_stream_generation;
+    if ((s->generation & 0x07ffffffu) == 0) s->generation = ++s_stream_generation;
+    const SNESModAudioStream handle = stream_handle(slot);
+    RtlApuUnlock();
+    return handle;
+}
+
+int snes_mod_audio_set_stream_gain(SNESModAudioStream stream, int gain_percent) {
+    RtlApuLock();
+    StreamVoice *s = stream_from_handle(stream);
+    if (s) s->gain_percent = clamp_gain(gain_percent);
+    RtlApuUnlock();
+    return s != NULL;
+}
+
+static void end_stream_locked(StreamVoice *s) {
+    const uint32_t generation = s->generation;
+    memset(s, 0, sizeof(*s));
+    s->generation = generation; /* keeps stale handles stale */
+}
+
+void snes_mod_audio_stop_stream(SNESModAudioStream stream) {
+    RtlApuLock();
+    StreamVoice *s = stream_from_handle(stream);
+    if (s) end_stream_locked(s);
+    RtlApuUnlock();
+}
+
+int snes_mod_audio_stream_active(SNESModAudioStream stream) {
+    RtlApuLock();
+    const int active = stream_from_handle(stream) != NULL;
+    RtlApuUnlock();
+    return active;
+}
+
+uint32_t snes_mod_audio_stream_underruns(SNESModAudioStream stream) {
+    RtlApuLock();
+    StreamVoice *s = stream_from_handle(stream);
+    const uint32_t n = s ? s->underruns : 0;
+    RtlApuUnlock();
+    return n;
+}
+
+/* Make frames idx and idx+1 available (idx = phase >> 32). Keeps the frame at
+ * idx, moves it to the front and pulls more behind it. Returns 0 when the
+ * stream came up short (underrun) or ended. */
+static int stream_refill(StreamVoice *s) {
+    uint32_t idx = (uint32_t)(s->phase >> 32);
+    if (idx > s->avail) idx = s->avail;
+    const uint32_t keep = s->avail - idx;
+    if (idx > 0 && keep > 0)
+        memmove(s->buffer, s->buffer + (size_t)idx * s->channels,
+                (size_t)keep * s->channels * sizeof(int16_t));
+    s->avail = keep;
+    s->phase -= (uint64_t)idx << 32;
+    const int room = (int)(STREAM_BUFFER_FRAMES + 1 - keep);
+    const int got = s->pull(s->user, s->buffer + (size_t)keep * s->channels, room);
+    if (got < 0) {
+        end_stream_locked(s);
+        return 0;
+    }
+    s->avail += (uint32_t)(got > room ? room : got);
+    return (s->phase >> 32) + 1 < s->avail;
+}
+
+static int32_t stream_sample(const StreamVoice *s, uint32_t frame,
+                             uint32_t fraction, uint32_t channel) {
+    const size_t first = (size_t)frame * s->channels + channel;
+    const int32_t s0 = s->buffer[first];
+    const int32_t s1 = s->buffer[first + s->channels];
+    return s0 + (int32_t)(((int64_t)(s1 - s0) * fraction) / 4294967296LL);
+}
+
+static void mix_stream(StreamVoice *s, int16_t *dst, int frame_count,
+                       uint32_t output_rate, uint32_t output_channels) {
+    const uint64_t step = ((uint64_t)s->sample_rate << 32) / output_rate;
+    const int from = s->applied_gain, to = s->gain_percent;
+    int starved = 0;
+    for (int frame = 0; frame < frame_count; ++frame) {
+        if ((s->phase >> 32) + 1 >= s->avail) {
+            if (starved || !stream_refill(s)) {
+                if (!s->pull) return; /* ended */
+                starved = 1;
+                s->underruns += (uint32_t)(frame_count - frame);
+                break;
+            }
+        }
+        const int64_t gain = from == to ? to
+            : from + ((int64_t)(to - from) * (frame + 1)) / frame_count;
+        const uint32_t idx = (uint32_t)(s->phase >> 32);
+        const uint32_t fraction = (uint32_t)s->phase;
+        int16_t *out = dst + (size_t)frame * output_channels;
+        if (output_channels == 1) {
+            int32_t v = stream_sample(s, idx, fraction, 0);
+            if (s->channels == 2)
+                v = (v + stream_sample(s, idx, fraction, 1)) / 2;
+            out[0] = clamp_s16(out[0] + (v * gain) / 100);
+        } else {
+            const int32_t l = stream_sample(s, idx, fraction, 0);
+            const int32_t r = s->channels == 2 ? stream_sample(s, idx, fraction, 1) : l;
+            out[0] = clamp_s16(out[0] + (l * gain) / 100);
+            out[1] = clamp_s16(out[1] + (r * gain) / 100);
+        }
+        s->phase += step;
+    }
+    s->applied_gain = to;
+}
+
+void snes_mod_audio_mix_streams(int16_t *dst, int frame_count,
+                                uint32_t output_rate, uint32_t output_channels) {
+    if (!dst || frame_count <= 0 || output_rate < 8000 || output_rate > 192000 ||
+        (output_channels != 1 && output_channels != 2))
+        return;
+    for (int i = 0; i < SNES_MOD_AUDIO_MAX_STREAMS; ++i)
+        if (s_streams[i].pull)
+            mix_stream(&s_streams[i], dst, frame_count, output_rate, output_channels);
+}
+
+void snes_mod_audio_mix(int16_t *dst, int frame_count, uint32_t output_rate,
+                        uint32_t output_channels) {
+    if (!dst || frame_count <= 0 || output_rate < 8000 || output_rate > 192000 ||
+        (output_channels != 1 && output_channels != 2))
+        return;
+    mix_clips(dst, frame_count, output_rate, output_channels);
+    snes_mod_audio_mix_streams(dst, frame_count, output_rate, output_channels);
 }

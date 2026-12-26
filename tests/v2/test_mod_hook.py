@@ -377,6 +377,7 @@ bool interp_bridge_remove_pre_opcode_hook(uint32_t pc24, InterpPreOpcodeHook h) 
   (void)pc24; (void)h; g_removes++; return true;
 }
 void interp_bridge_pre_opcode_redirect(uint32_t pc24) { (void)pc24; abort(); }
+uint32_t g_interp_bridge_state_loads;
 '''
 
 _COMPILED_PRELUDE = r'''
@@ -412,6 +413,7 @@ static void prepare(CpuState *cpu, const Scenario *s, int deadline_at) {
   g_tc_valid = 0; g_recomp_stack_top = 0;
   g_other_exits = 0; g_other_target = 0;
   g_deadline_n = 0; g_deadline_at = deadline_at;
+  ++g_interp_bridge_state_loads;    /* a new machine: the cycles restart */
   snes_mod_hook_disarm_all();
   if (s->arm && !snes_mod_hook_arm(s->arm, true)) abort();
   cpu_push_jsr_return_frame(cpu);
@@ -450,6 +452,23 @@ int main(int argc, char **argv) {
     Loop_M1X1(&cpu);
     printf("%s yield=%06X exits=%d ", s.name, g_other_target, g_other_exits);
     report("", &cpu);
+  }
+  /* One call per execution: a second call for the instruction before it
+   * runs (it changed tier) is not repeated; one after its cycles are charged,
+   * or after a state load took them back, is a new execution. */
+  {
+    const Scenario s = {"once", 0x009300, 0x009300, 0, 0};
+    prepare(&cpu, &s, 0);
+    snes_mod_hook_dispatch(&cpu, 3u, 0x009300u);
+    snes_mod_hook_dispatch(&cpu, 3u, 0x809300u);     /* the other tier, alias */
+    const unsigned same = g_calls[3];
+    cpu.cycles += 2;
+    snes_mod_hook_dispatch(&cpu, 3u, 0x009300u);
+    const unsigned charged = g_calls[3];
+    cpu.cycles -= 2;
+    ++g_interp_bridge_state_loads;
+    snes_mod_hook_dispatch(&cpu, 3u, 0x009300u);
+    printf("once same=%u charged=%u loaded=%u\n", same, charged, g_calls[3]);
   }
   /* Arming API: aliases, registration and removal. */
   snes_mod_hook_disarm_all();
@@ -579,6 +598,7 @@ def test_compiled_hooks_mutate_redirect_and_disarm(tmp_path):
     # arm via the $80 alias, armed at $00, unknown PC refused; one interpreter
     # registration per alias, none added twice, both removed on disarm.
     assert api == 'api 1 1 0 adds=2 adds=2 armed=0 removes=2 count=5'
+    assert 'once same=1 charged=2 loaded=3' in run.stdout.splitlines()
 
 
 @pytest.mark.parametrize('mode, what', [
@@ -616,6 +636,7 @@ int main(void) {
     load_rom(0x00); load_rom(0x80);
     memset(&g_c, 0, sizeof g_c);
     memset(g_calls, 0, sizeof g_calls);
+    ++g_interp_bridge_state_loads;  /* a new machine: the cycles restart */
     g_c.S = 0x01FF; g_c.m_flag = 1; g_c.x_flag = 1; g_c.ram = RAM;
     g_c.PB = (uint8)(s->entry >> 16);
     cpu_mirrors_to_p(&g_c);
@@ -672,6 +693,103 @@ def test_interpreter_tier_matches_compiled_tier(tmp_path):
     compiled_rows = _lines(compiled.stdout)
     for name in _EXPECT:
         assert interp_rows[name][0] == compiled_rows[name][0], name
+
+
+_TIER_CHANGE_MAIN = r"""
+#include "mod_hook.h"
+static unsigned g_hits[2];
+static uint32 HRoot(CpuState *cpu, uint32 pc24) {
+  (void)cpu; (void)pc24; g_hits[0]++; return 0;
+}
+static uint32 HChild(CpuState *cpu, uint32 pc24) {
+  (void)cpu; (void)pc24; g_hits[1]++; return 0;
+}
+static const SnesModHookDecl k_decls[] = {
+  { HRoot, "HRoot", {0x008100u, 0x808100u}, 2u, NULL, 0u, 0u },
+  { HChild, "HChild", {0x008200u, 0x808200u}, 2u, NULL, 0u, 1u },
+};
+static uint8 k_armed[2];
+/* What a generated block does: test the flag, call the dispatcher. */
+static uint32 block_hook(CpuState *cpu, uint32 pc24) {
+  const SnesModHookDecl *d = &k_decls[(pc24 & 0xFFFFu) == 0x8200u];
+  return k_armed[d->slot] ? snes_mod_hook_invoke(cpu, d, pc24) : 0;
+}
+int main(void) {
+  RAM = malloc(MEMSZ);
+  g_test_cart.type = CART_LOROM;
+  g_test_snes.cart = &g_test_cart;
+  snes_mod_hook_register_program(k_decls, 2u, k_armed);
+  g_s8u_mod_hook = block_hook;
+  /* bridge_test's S8u. Mode 2: a deadline at the child's first instruction;
+   * the interpreter resumes at $8200, then continues the child compiled.
+   * Mode 3: the compiled root hands its first instruction, $8100, back to
+   * the interpreter. Either way the hooked instruction reaches both tiers
+   * before it executes once. */
+  for (int mode = 2; mode <= 3; mode++) {
+    memset(RAM, 0, MEMSZ); init_cpu(); g_aot_called = 0;
+    g_c.emulation = 0; cpu_mirrors_to_p(&g_c);
+    memset(g_test_entry_fn, 0, sizeof g_test_entry_fn);
+    memset(g_entry_frame_valid, 0, sizeof g_entry_frame_valid);
+    memset(g_hits, 0, sizeof g_hits);
+    ++g_interp_bridge_state_loads;
+    g_s8u = mode; g_s8u_root_resumed = g_s8u_child_resumed = 0;
+    g_test_resume_count = 1;
+    snes_mod_hook_disarm_all();
+    if (!snes_mod_hook_arm(mode == 2 ? 0x008200u : 0x008100u, true)) abort();
+    static const uint8_t sched[] = {0x22,0x00,0x81,0x00, 0xAD,0x20,0x00, 0xF0,0xFB};
+    static const uint8_t root[] = {0x20,0x00,0x82, 0xEA, 0x6B};
+    static const uint8_t child[] = {0xA9,0x11, 0x85,0x30, 0x60};
+    load(0x8000, sched, sizeof sched); load(0x8100, root, sizeof root);
+    load(0x8200, child, sizeof child);
+    interp_bridge_set_master_deadline(mode == 3 ? 1000000 : 150);
+    int rc = interp_bridge_run_until_quiescent(&g_c, 0x008000);
+    if (mode == 2) {
+      if (rc != 1 || interp_bridge_lle_resume_pc() != 0x008200) abort();
+      interp_bridge_set_master_deadline(1000000);
+      rc = interp_bridge_run_until_quiescent(&g_c, 0x008200);
+    }
+    printf("mode%d rc=%d root=%u child=%u resumed=%d,%d $30=%02X S=%04X\n",
+           mode, rc, g_hits[0], g_hits[1], g_s8u_child_resumed,
+           g_s8u_root_resumed, RAM[0x30], g_c.S);
+    interp_bridge_set_master_deadline(0);
+    g_s8u = 0; g_test_resume_count = 0;
+  }
+  snes_mod_hook_disarm_all();
+  return 0;
+}
+"""
+
+
+def test_one_call_when_the_hooked_instruction_changes_tier(tmp_path):
+    """A compiled block that hands its hooked instruction back to the
+    interpreter, and an interpreted hooked instruction that resumes a compiled
+    frame, each run the callback once (Breath of Fire's text-to-speech hooks
+    spoke "aacqquirredd" when both tiers ran it)."""
+    bridge = (_REPO / 'tests' / 'interp816' / 'bridge_test.c').read_text(
+        encoding='utf-8')
+    prelude = bridge.split('static int g_fail = 0, g_check = 0;')[0]
+    fixtures = bridge.split('static int g_fail = 0, g_check = 0;')[1]
+    init = fixtures[fixtures.index('static void init_cpu(void) {'):
+                    fixtures.index('static unsigned hook_order')]
+    c_file = tmp_path / 'mod_hook_tiers.c'
+    c_file.write_text(prelude + init + _TIER_CHANGE_MAIN, encoding='utf-8')
+    src = _REPO / 'runner' / 'src'
+    exe = _build(tmp_path, 'mod_hook_tiers', [
+        c_file, src / 'snes' / 'interp816.c', src / 'snes' / 'interp_bridge.c',
+        src / 'snes' / 'tier2_capture.c', src / 'sha256.c',
+        src / 'snes' / 'cx4.c', src / 'mod_hook.c',
+        *link_flags()],
+        ('-DSNESRECOMP_TIER2_TEST=1',
+         '-I' + str(_REPO / 'external/shared-cores/recomp-mod-core/include')))
+    env = dict(os.environ, SNESRECOMP_TIER2_JOURNAL=str(tmp_path / 'j.jsonl'))
+    run = subprocess.run([str(exe)], capture_output=True, text=True,
+                         cwd=tmp_path, env=env)
+    assert run.returncode == 0, run.stdout + run.stderr
+    rows = _lines(run.stdout)
+    # Mode 2: the child ran compiled from $8200 after the interpreter's hook.
+    assert rows['mode2'] == ['mode2 rc=1 root=0 child=1 resumed=1,1 $30=22 S=01FF']
+    # Mode 3: the root's $8100 ran interpreted after the compiled block's hook.
+    assert rows['mode3'] == ['mode3 rc=1 root=1 child=0 resumed=0,1 $30=11 S=01FF']
 
 
 # ── Program emission ────────────────────────────────────────────────────────

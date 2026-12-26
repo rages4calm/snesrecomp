@@ -27,6 +27,11 @@ layout; it is not a parser for every historical version. Historical formats need
 their own format-aware validation. Guard identities continue to provide their
 existing envelope integrity checks.
 
+A state file in layout 19 still loads: the runner rewrites it in the current
+layout first, so the preflight and `state_load_extra` see a current stream and
+its version number. Title chunks are passed on unchanged. A title that must not
+accept such files sets `minimum_state_version`.
+
 No new callback or purity requirement is imposed on existing save/load hooks.
 There is no automatic validation of arbitrary legacy title chunks. This change
 establishes guest-prefix rejection and preserves consumer compatibility; title

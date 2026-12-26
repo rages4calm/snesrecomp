@@ -1,5 +1,6 @@
 """Compiled resume (generate --aot-resume): every region-paced instruction is also an entry."""
 import re
+import shutil
 from pathlib import Path
 import subprocess
 
@@ -20,6 +21,13 @@ def _emit(code, m=1, x=1, **options):
                              instruction_blocks=True, region_paced=True, **options)
     finally:
         set_rom_mapping(old)
+
+
+# The bridge's SNESRECOMP_AOT_RESUME_TRACE helpers, off, for extracted code.
+_AOTR_OFF = r"""
+static int aotr_on(uint32_t pc24) { (void)pc24; return 0; }
+static void aotr_log(uint32_t pc24, uint16_t s, const char *fmt, ...) { (void)pc24; (void)s; (void)fmt; }
+"""
 
 
 # LDA $00 / INC A / STA $02 / RTS
@@ -44,6 +52,20 @@ def test_prologue_records_its_variant():
     # A deadline unwind records which variant each frame was running.
     source = _emit(_CODE, aot_resume=True)
     assert "g_cpu_entry_fn[g_recomp_stack_top - 1] = Case_M1X1;" in source
+
+
+def test_variant_recorded_before_the_entry_deadline_check():
+    # A deadline at the frame's first instruction (the prologue's check)
+    # suspends it in this variant, not without one (Breath of Fire's OAM
+    # builder ran each such callee interpreted to its return).
+    source = _emit(_CODE, aot_resume=True)
+    record = "g_cpu_entry_fn[g_recomp_stack_top - 1] = Case_M1X1;"
+    assert source.index(record) < source.index("interp_bridge_lle_master_deadline_reached")
+    # With an entry-S offset the slot's seeded entry S is not the frame's:
+    # only the later record, after _entry_s, is emitted.
+    offset = _emit(_CODE, aot_resume=True, entry_s_offset=2)
+    assert offset.count(record) == 1
+    assert offset.index(record) > offset.index("interp_bridge_lle_master_deadline_reached")
 
 
 def test_setup_host_defines_empty_resume_table(tmp_path):
@@ -77,6 +99,7 @@ def test_mirrored_handback_uses_the_dispatch_identity_provider(tmp_path):
 static uint32_t s_aot_resume_skip = 0xffffffffu, target, site;
 static int enabled = 1, same, queried;
 static int aot_resume_on(void) { return enabled; }
+''' + _AOTR_OFF + r'''
 int cpu_dispatch_pc_matches(uint32_t a, uint32_t b) {
   assert(a == target && b == site); queried++; return same;
 }
@@ -121,6 +144,16 @@ def test_whole_variant_fallback_hands_back_the_resume_point():
     take = source.index("cpu_take_aot_resume")
     resume = source.index("if (_aot_resume) return interp_tier_dispatch_tail(cpu, _aot_resume, _aot_resume,")
     assert take < resume < guard
+
+
+def test_prologue_look_at_the_return_frame_starts_no_dma():
+    # A frame resumed right after a $420B write has a DMA waiting for the next
+    # instruction's first fetch. The host's read of the return frame is not a
+    # CPU cycle: it puts the request aside and gives it back.
+    source = _emit(_CODE, aot_resume=True)
+    aside = source.index("uint8 _host_entry_dma = g_cpu_dma_pending; g_cpu_dma_pending = 0;")
+    back = source.index("g_cpu_dma_pending = _host_entry_dma;")
+    assert aside < source.index("_host_rpcl = cpu_read8") < source.index("_host_rpb = (_hrv == 3)") < back
 
 
 def test_compiled_instructions_report_themselves():
@@ -222,6 +255,155 @@ void cpu_aot_resume_miss(CpuState *cpu, uint32 key) {
                      harness_transform=instrument)
 
 
+def test_jsr_cross_bank_resume_rtl_uses_hardware_bank_and_stack(tmp_path):
+    """PHK; JSR trampoline; JML bank 3; deadline loop; resumed RTL.
+
+    The interpreter supplies the entry and the expected return. Exercise the
+    generated body and real resume API, then the bridge's continuation helper.
+    The JSR contract describes entry, not how many bytes RTL actually pops.
+    """
+    from test_region_pacing import _c_function, run_region_cases
+    repo = Path(__file__).resolve().parents[2]
+    infra = (repo / 'runner/src/common_cpu_infra.c').read_text(encoding='utf-8')
+    runtime = (repo / 'runner/src/cpu_state.c').read_text(encoding='utf-8')
+    bridge = (repo / 'runner/src/snes/interp_bridge.c').read_text(encoding='utf-8')
+    rom = bytearray(0x20000)
+    rom[0x19000:0x19006] = bytes.fromhex('A2 03 CA D0 FD 6B')
+    old = get_rom_mapping()
+    try:
+        set_rom_mapping(ROM_MAP_LOROM)
+        emitted = emit_function(bytes(rom), 3, 0x9000, 1, 1, func_name='CrossBank',
+                                instruction_blocks=True, region_paced=True, aot_resume=True)
+    finally:
+        set_rom_mapping(old)
+    helpers = r'''
+static uint32_t g_aot_resume_pc;
+static uint16_t g_aot_resume_entry_s;
+static uint8_t g_aot_resume_hrv, g_cpu_entry_hrv[64];
+RecompReturn (*g_cpu_entry_fn[64])(CpuState *);
+'''
+    helpers += _c_function(infra, 'cpu_arm_aot_resume')
+    helpers += _c_function(infra, 'cpu_take_aot_resume')
+    helpers += _c_function(runtime, 'cpu_dispatch_resume_paired')
+    definition = bridge.index('static uint32_t aot_resume_return_pc(',
+                              bridge.index('static uint32_t aot_resume_return_pc(') + 1)
+    helpers += _c_function(bridge[definition:], 'aot_resume_return_pc')
+    helpers += 'void cpu_aot_resume_miss(CpuState *cpu, uint32 key) { (void)cpu; (void)key; abort(); }\n'
+    helpers += emitted
+
+    def instrument(source):
+        source = 'static unsigned long long resume_deadline;\n' + source
+        old = '(void)cpu; return 0;\n}\nint interp_bridge_lle_unwind_pending'
+        assert old in source
+        source = source.replace(old, 'return resume_deadline && cpu->master_cycles >= resume_deadline;\n}\nint interp_bridge_lle_unwind_pending')
+        # The fixture's dispatch double must publish PB like the real miss path.
+        old = '(void)site; g_other_exits++; g_other_target = pc24; cpu->S = restore;'
+        return source.replace(old, old + ' cpu->PB = (uint8)(pc24 >> 16);')
+
+    main = r'''
+  {
+    const uint8_t program[] = {0x4b,0x20,0x10,0x80,0xea};
+    const uint8_t jump[] = {0x5c,0x00,0x90,0x03};
+    const uint8_t loop[] = {0xa2,0x03,0xca,0xd0,0xfd,0x6b};
+    CpuState memory, native; Interp816 ref = {0};
+    prepare(&memory, program, sizeof program, 1, 1, 0); memory.S=0x01ff;
+    memcpy(g_ram+0x8010,jump,sizeof jump); memcpy(g_ram+0x9000,loop,sizeof loop);
+    ref.mem=&memory; ref.read=reference_read; ref.write=reference_write;
+    ref.a=memory.A; ref.x=memory.X; ref.y=memory.Y; ref.sp=memory.S;
+    ref.pc=0x8000; ref.k=0; ref.db=memory.DB; ref.dp=memory.D;
+    interp816_setFlags(&ref,memory.P); ref.e=false;
+    for (unsigned i=0;i<3;i++) interp816_runOpcode(&ref);
+    if (ref.k!=3 || ref.pc!=0x9000 || ref.sp!=0x01fc) abort();
+    native=memory; native.A=ref.a; native.X=ref.x; native.Y=ref.y;
+    native.S=ref.sp; native.PB=ref.k; native.P=interp816_getFlags(&ref);
+    native.host_return_valid=2; cpu_p_to_mirrors(&native);
+    resume_deadline=1; g_other_exits=0;
+    CrossBank_M1X1(&native);
+    if (g_other_exits!=1 || g_other_target!=0x039002 || native.X!=3) fails++;
+    resume_deadline=native.master_cycles+1; g_other_exits=0;
+    cpu_dispatch_resume_paired(&native,0x039002,0x01fc,2,CrossBank_M1X1);
+    if (g_other_exits!=1 || g_other_target!=0x039003 || native.X!=2) fails++;
+    resume_deadline=0; g_other_exits=0;
+    cpu_dispatch_resume_paired(&native,0x039003,0x01fc,2,CrossBank_M1X1);
+    cpu_mirrors_to_p(&native);
+    while (ref.k!=0 || ref.pc!=0x8004) interp816_runOpcode(&ref);
+    uint32_t returned=aot_resume_return_pc(&native,0x01fc,2,0x039002);
+    if (returned!=0x008004 || native.S!=ref.sp || native.PB!=ref.k ||
+        native.A!=ref.a || native.X!=ref.x || native.Y!=ref.y || native.D!=ref.dp ||
+        native.DB!=ref.db || native.P!=interp816_getFlags(&ref)) {
+      fprintf(stderr,"cross-bank resumed return=%06x expected=%06x S=%04x/%04x\n",
+              returned,((unsigned)ref.k<<16)|ref.pc,native.S,ref.sp); fails++;
+    }
+  }
+'''
+    run_region_cases(tmp_path, cases=[], extra_emitted=helpers, extra_main=main,
+                     harness_transform=instrument)
+
+
+def test_resume_walk_binds_actual_pop_instead_of_jsr_width(tmp_path):
+    from test_hle_func_seam import _compiler
+    from test_region_pacing import _c_function
+    cc = _compiler()
+    if not cc:
+        pytest.skip('C compiler required')
+    repo = Path(__file__).resolve().parents[2]
+    bridge = (repo / 'runner/src/snes/interp_bridge.c').read_text(encoding='utf-8')
+    source = r'''
+#include <stdint.h>
+#include <string.h>
+#include <assert.h>
+typedef int RecompReturn;
+typedef struct CpuState CpuState;
+typedef struct AotResumeRec {
+  uint32_t pc; uint16_t s, entry_s; uint8_t hrv;
+  RecompReturn (*fn)(CpuState *);
+} AotResumeRec;
+static RecompReturn (*cpu_entry_frame_fn(int slot))(CpuState *) {
+  (void)slot; return NULL;
+}
+#define AOT_RESUME_RECS 64
+static AotResumeRec s_aot_resume[64];
+static int s_aot_resume_n, s_interp_bounce_recomp_base;
+static int cpu_entry_frame(int slot, uint16_t *entry, uint8_t *hrv, int *tail) {
+  if (slot<0 || slot>1) return 0;
+  *entry=slot==1 ? 0x1fa : 0x1fd; *hrv=2; *tail=0; return 1;
+}
+''' + _AOTR_OFF
+    # Skip the forward declaration when extracting the real implementation.
+    at = bridge.index('static void aot_resume_push(', bridge.index('static void aot_resume_push(')+1)
+    source += _c_function(bridge[at:], 'aot_resume_push')
+    source += _c_function(bridge, 'aot_resume_walk')
+    if 'static void aot_resume_note_return(' in bridge:
+        source += _c_function(bridge, 'aot_resume_note_return')
+    else:
+        source += 'static void aot_resume_note_return(uint32_t pc, uint16_t sp) { (void)pc; (void)sp; }\n'
+    source += r'''
+int main(void) {
+  AotResumeRec chain[64];
+  aot_resume_walk(1,0x039002,0x1fa,chain,0);
+  assert(s_aot_resume_n==2);
+  /* The child resumes, yields again at its entry S, and is captured again.
+   * Its pending caller must survive even though the bounds are equal. */
+  --s_aot_resume_n;
+  aot_resume_walk(1,0x039003,0x1fa,chain,0);
+  assert(s_aot_resume_n==2);
+  --s_aot_resume_n;
+  /* An internal return below the child entry cannot bind the parent. */
+  aot_resume_note_return(0x039004,0x1f9);
+  assert(s_aot_resume_n==1 && !s_aot_resume[0].pc);
+  /* PHK plus JSR is consumed by RTL: actual pop is three bytes. */
+  aot_resume_note_return(0x008004,0x1fd);
+  assert(s_aot_resume_n==1 && s_aot_resume[0].s==0x1fd);
+  assert(s_aot_resume[0].pc==0x008004 && s_aot_resume[0].entry_s==0x1fd);
+  return 0;
+}
+'''
+    main = tmp_path / 'resume_walk.c'; main.write_text(source)
+    exe = tmp_path / 'resume_walk.exe'
+    subprocess.run([cc, '-std=c11', str(main), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+
 def _c_definition(source, head):
     """The C definition that starts with `head` (a function returning a function
     pointer, which _c_function's pattern does not cover)."""
@@ -264,7 +446,7 @@ int cpu_entry_frame(int slot, uint16_t *entry_s, uint8_t *hrv, int *tail) {
   *entry_s = g_cpu_entry_s[slot]; *hrv = 2; *tail = 0; return slot == 0;
 }
 static int s_interp_bounce_recomp_base;
-"""
+""" + _AOTR_OFF
     helpers += _c_function(infra, "cpu_arm_aot_resume")
     helpers += _c_function(infra, "cpu_take_aot_resume")
     helpers += _c_function(runtime, "cpu_dispatch_resume_paired")
@@ -292,6 +474,7 @@ static int dispatch_has_rom_mirror(uint32 pc24) { (void)pc24; return 0; }
     helpers += "static void aot_resume_push(const AotResumeRec *chain, int k);\n"
     helpers += _c_function(bridge, "aot_resume_walk")
     helpers += _c_definition(bridge, "static void aot_resume_push(const AotResumeRec *chain, int k) {")
+    helpers += _c_definition(runtime, "static const AotResumeEntry *selected_resume_table(")
     for head in ("static RecompReturn (*aot_resume_lookup(", "static RecompReturn (*aot_resume_find(",
                  "RecompReturn (*cpu_aot_resume_fn(", "RecompReturn (*cpu_aot_resume_variant("):
         helpers += _c_definition(runtime, head)
@@ -347,3 +530,106 @@ static int dispatch_has_rom_mirror(uint32 pc24) { (void)pc24; return 0; }
 """
     run_region_cases(tmp_path, cases=[], extra_emitted=helpers, extra_main=main,
                      harness_transform=instrument)
+
+
+def test_poll_loops_stay_in_one_tier(tmp_path):
+    """The waits a handed-back hardware read heads, and code that is not one."""
+    from test_region_pacing import _c_function
+    bridge = (Path(__file__).resolve().parents[2] / "runner/src/snes/interp_bridge.c").read_text(encoding="utf-8")
+    cases = [  # bytes after the four-byte read at $808000, the wait's end (0 = not a wait)
+        ("10 fa", 0x808006),              # LDA $4210 / BPL
+        ("29 01 d0 f8", 0x808008),        # LDA $4212 / AND #$01 / BNE
+        ("89 40 f0 f8", 0x808008),        # BIT #$40 / BEQ
+        ("10 fb", 0), ("10 02", 0),       # branches elsewhere
+        ("48 10 f9", 0),                  # PHA moves S
+        ("8d 00 02 10 f7", 0),            # a store
+        ("0a 0a 0a 0a 10 f6", 0),         # more than four instructions
+        ("60", 0),
+    ]
+    rows = "".join('{"%s",%d,0x%xu},' % ("".join("\\x" + b for b in code.split()), len(code.split()), end)
+                   for code, end in cases)
+    source = r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+static uint8_t mem[0x10000];
+static bool bridge_code_byte(uint32_t a, uint8_t *out) { *out = mem[a & 0xFFFF]; return true; }
+static uint32_t interp_fallthrough_pc(uint32_t pc, uint8_t op, int mf, int xf) {
+  (void)mf; (void)xf; return pc + ((op & 0x1F) == 0x0A ? 1 : 2);
+}
+""" + _c_function(bridge, "aot_resume_poll_loop") + r"""
+int main(void) {
+  static const struct { const char *code; int n; uint32_t end; } c[] = {""" + rows + r"""};
+  int fails = 0;
+  for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+    memset(mem, 0xEA, sizeof mem);
+    memcpy(mem + 0x8004, c[i].code, c[i].n);
+    uint32_t got = aot_resume_poll_loop(0x808000u, 0x808004u, 1, 0);
+    if (got != c[i].end) { printf("case %u: got %06x\n", i, got); fails++; }
+  }
+  return fails;
+}
+"""
+    src, exe = tmp_path / "poll.c", tmp_path / "poll.exe"
+    src.write_text(source, encoding="utf-8")
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    subprocess.run([compiler, "-std=c11", str(src), "-o", str(exe)], check=True)
+    done = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout
+
+
+
+def test_frameless_entry_is_opt_in_and_reads_no_stale_frame(tmp_path):
+    """Frameless entry (build option SNESRECOMP_AOT_FRAMELESS) is off by default. It
+    enters with hrv 0, so an RTS/RTL hands its popped PC back through the LLE
+    unwind; a NORMAL return is cpu_dispatch_pc_from's miss restore (S = entry_s
+    + frame size, PB = the popped bank), whose frame starts at entry_s + 1."""
+    from test_hle_func_seam import _compiler
+    from test_region_pacing import _c_function
+    cc = _compiler()
+    if not cc:
+        pytest.skip('C compiler required')
+    repo = Path(__file__).resolve().parents[2]
+    bridge = (repo / 'runner/src/snes/interp_bridge.c').read_text(encoding='utf-8')
+    source = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+typedef struct { uint8_t *ram; uint16_t S; uint8_t PB; } CpuState;
+#ifndef SNESRECOMP_AOT_FRAMELESS
+#define SNESRECOMP_AOT_FRAMELESS 0
+#endif
+#ifndef EXPECT_ON
+#define EXPECT_ON 0
+#endif
+'''
+    source += _c_function(bridge, 'aot_resume_frameless_on')
+    source += _c_function(bridge, 'aot_frameless_return_pc')
+    source += r'''
+int main(int argc, char **argv) {
+  (void)argc; (void)argv;
+  assert(aot_resume_frameless_on() == EXPECT_ON);
+  static uint8_t ram[0x2000];
+  CpuState cpu = { ram, 0, 0x8F };
+  /* Entered at S=$1F00 as entry_s $1EFF; the RTS/RTL popped from $1F00 on. */
+  ram[0x1F00] = 0x11; ram[0x1F01] = 0x22; ram[0x1F02] = 0x33;
+  cpu.S = 0x1F01;   /* RTS miss restore: entry_s + 2, bank stays */
+  assert(aot_frameless_return_pc(&cpu, 0x1F00, 0x1EFF) == 0x8F2212);
+  cpu.S = 0x1F02; cpu.PB = 0x33;   /* RTL miss restore: entry_s + 3, PB popped */
+  assert(aot_frameless_return_pc(&cpu, 0x1F00, 0x1EFF) == 0x332212);
+  cpu.S = 0x1F05;   /* not a miss restore: reported, same frame */
+  assert(aot_frameless_return_pc(&cpu, 0x1F00, 0x1EFF) == 0x332212);
+  return 0;
+}
+'''
+    main = tmp_path / 'frameless.c'; main.write_text(source)
+    exe = tmp_path / 'frameless.exe'
+    subprocess.run([cc, '-std=c11', str(main), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    exe_on = tmp_path / 'frameless_on.exe'
+    subprocess.run([cc, '-std=c11', '-DSNESRECOMP_AOT_FRAMELESS=1', '-DEXPECT_ON=1',
+                    str(main), '-o', str(exe_on)], check=True)
+    run = subprocess.run([str(exe_on)], check=True, capture_output=True, text=True)
+    assert run.stderr.count('[aot_frameless]') == 1

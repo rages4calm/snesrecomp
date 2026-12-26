@@ -169,8 +169,38 @@ static void violation(const SnesModHookDecl *d, uint32 pc24, unsigned kind,
 #endif
 }
 
+/* One call per execution (docs/MOD_HOOK.md, "One call per execution"). A
+ * hooked instruction can reach both tiers before it executes: compiled code
+ * runs the hook, then hands the instruction itself to the interpreter (a
+ * region-paced instruction it does not model, an MMIO access, a pointer it
+ * cannot preview); or the interpreter runs the hook, then resumes a suspended
+ * compiled frame at that instruction. The last call that let its instruction
+ * go ahead is remembered with g_cpu.cycles, which every executed instruction
+ * advances in both tiers, and the state-load count, which covers the loads
+ * that take the counter back. A call at a PC of the same hook with both
+ * unchanged is that execution again: it does not run the callback twice. */
+static struct {
+    const SnesModHookDecl *decl;
+    uint64_t cycles;
+    uint32_t loads;
+} s_ran;
+
+/* The hooked instruction goes ahead (a redirect leaves it unexecuted). */
+static uint32 mod_hook_went_ahead(const CpuState *cpu,
+                                  const SnesModHookDecl *d) {
+    s_ran.decl = d;
+    s_ran.cycles = cpu->cycles;
+    s_ran.loads = g_interp_bridge_state_loads;
+    return 0;
+}
+
 uint32 snes_mod_hook_invoke(CpuState *cpu, const SnesModHookDecl *d,
                             uint32 pc24) {
+    if (s_ran.decl && s_ran.cycles == cpu->cycles &&
+        s_ran.loads == g_interp_bridge_state_loads &&
+        (s_ran.decl == d || decl_has_pc(s_ran.decl, pc24)))
+        return 0;
+    s_ran.decl = NULL;
     const uint8 m = cpu->m_flag, x = cpu->x_flag, e = cpu->emulation;
     const uint16 s = cpu->S;
     const uint8 pb = cpu->PB;
@@ -195,7 +225,7 @@ uint32 snes_mod_hook_invoke(CpuState *cpu, const SnesModHookDecl *d,
     }
     cpu_mirrors_to_p(cpu);
 
-    if (r == 0) return 0;
+    if (r == 0) return mod_hook_went_ahead(cpu, d);
     const uint32 bank = (pc24 >> 16) & 0xFFu;
     bool bank_ok = false;
     for (unsigned a = 0; a < d->pc_count && a < SNES_MOD_HOOK_MAX_ALIASES; ++a)
@@ -206,7 +236,7 @@ uint32 snes_mod_hook_invoke(CpuState *cpu, const SnesModHookDecl *d,
     if (!declared) {
         violation(d, pc24, kViolationTarget,
                   "returned a PC that is not a declared mod_hook_target");
-        return 0;
+        return mod_hook_went_ahead(cpu, d);
     }
     return (bank << 16) | (r & 0xFFFFu);
 }

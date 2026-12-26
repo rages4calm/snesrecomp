@@ -8,7 +8,14 @@
  *   --capture-every K        keep every Kth picture of the range
  *   --capture-wav FILE       the mixed output (post resampler), 48 kHz stereo,
  *                            starting at --capture-from so it lines up with the
- *                            first frame written
+ *                            first frame written. While a settings menu or
+ *                            title panel that keeps audio (settings_menu_audio,
+ *                            keep_audio) is open over the frozen guest, each
+ *                            pump appends one frame's worth of the host
+ *                            streams alone (mod_audio.h), as a device would
+ *                            have played them; the menu's length then shifts
+ *                            the audio after it relative to the PNGs. Panels
+ *                            without it add nothing, as before.
  *   --input-script FILE      `<frame> [P:]BUTTONS`; BUTTONS joined by `+`
  *                            (B Y SELECT START UP DOWN LEFT RIGHT A X L R);
  *                            `-` or nothing releases; `2:` selects pad 2.
@@ -18,6 +25,19 @@
  * Capture mode reads the completed SDL or OpenGL back buffer, including
  * presentation filters. It has no visible window or playback device and
  * mixes audio per simulated frame.
+ *
+ * A frame is what a window of the capture size shows: the back buffer is
+ * read after everything the host draws over the game picture and before the
+ * swap, on both presenters. That includes the title HUD (snes_hud.h), the
+ * host OSD (FPS readout, toasts, volume bar), modal panels and menus
+ * (snes_overlay_panel.h, the settings menu, the save-state browser), the
+ * post-shader layer (RendererFuncs.SetOverlay / ui_after_shader), widescreen
+ * margins, smooth-motion surfaces and blurred borders. A menu or panel
+ * presented over the frozen guest replaces the picture of the frame it
+ * opened on (the last present of a frame wins), as in a window. The OSD
+ * runs on simulated time here (snes_osd_set_clock), so a toast spans the
+ * same frames on every run. Frames with nothing drawn over them are the
+ * game picture alone, as before.
  */
 #ifndef SNESRECOMP_HEADLESS_CAPTURE_H
 #define SNESRECOMP_HEADLESS_CAPTURE_H
@@ -49,8 +69,12 @@ bool HeadlessCapture_AudioEnabled(void);
 /* True when a PNG was requested for this 1-based simulated frame. */
 bool HeadlessCapture_FrameWanted(uint32_t frame);
 
+/* Write the latest presented frame (kept when SNESRECOMP_PPU_DUMP is set) to PATH as a PNG. */
+bool HeadlessCapture_SaveLast(const char *path);
+
 /* Present one frame: BGRA source `w`x`h` placed in the viewport (vx,vy,vw,vh)
- * of the output canvas (nearest sampling, black elsewhere), written as PNG. */
+ * of the output canvas with recomp-presentation-core's capture fit (nearest
+ * sampling, aspect kept, black elsewhere) and written with its PNG encoder. */
 void HeadlessCapture_Present(const uint8_t *bgra, int pitch, int w, int h,
                              int vx, int vy, int vw, int vh, uint32_t frame);
 
@@ -63,11 +87,20 @@ int HeadlessCapture_AudioFramesFor(uint32_t frame);
 /* Held-button word for the frame: pad 1 in bits 0..11, pad 2 in bits 12..23
  * (the runner's input word). */
 uint32_t HeadlessCapture_InputWord(uint32_t frame);
+/* SNESRECOMP_INPUT_RECORD: log player 1 buttons of the frame about to run (call after InputWord). */
+void HeadlessCapture_RecordInput(uint32_t frame, uint32_t word);
+/* The guest's controller-read flag, the game-frame clock of SNESRECOMP_INPUT_CLOCK=joypad: set on every
+ * controller read, cleared here once per host frame. */
+void HeadlessCapture_SetJoypadReadMark(uint8_t *mark);
+/* Game frames completed since power-on (or since SNESRECOMP_GAME_FRAME_START). */
+uint32_t HeadlessCapture_GameFramesDone(void);
 
 /* One seat's buttons (runner bit layout), seats 0..3: `<frame> [1..4:]BUTTONS`.
  * Frames must be requested in non-decreasing order. */
 uint16_t HeadlessCapture_Pad(unsigned seat, uint32_t frame);
 bool HeadlessCapture_HasInput(void);
+/* Release the scripted provider; capture/recording configuration is unchanged. */
+void HeadlessCapture_ReleaseInput(void);
 
 /* Exit frame (0 = unset). */
 uint32_t HeadlessCapture_ExitFrame(void);

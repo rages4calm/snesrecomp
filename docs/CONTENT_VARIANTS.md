@@ -117,7 +117,8 @@ read: WRAM/bus pokes and an optional entry PC.
 `saves/` stays the stock variant's profile 1 so nothing changes for an existing
 player. Every other (variant, profile) lives at
 `saves/variants/<save_namespace>/p<N>/` with the usual `save.srm`,
-`save<K>.sav`. `RtlWriteSram` is now write-temp, flush, rotate `.bak`, rename,
+`save<K>.sav`. `RtlWriteSram` replaces `.bak` with the previous save, then the save
+itself, each in one atomic step, and leaves both alone when nothing changed,
 because a switch flushes the outgoing namespace at the moment it matters most.
 The last selection is remembered in `saves/variants/last-selection.txt`.
 

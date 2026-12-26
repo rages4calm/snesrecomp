@@ -18,6 +18,10 @@
  *                   top-up), output-ring occupancy high-water, and a
  *                   once-per-second snapshot ring for rate analysis.
  *
+ * A private Apu/Dsp (a title's second SPC core) can opt out per instance:
+ * apu_setAudioTrace(apu, false) (snes/apu.h), or Dsp.noAudioTrace; its
+ * hooks are then skipped. Default: every instance is traced.
+ *
  * All record hooks run under RtlApuLock (dsp_cycle / dsp_write /
  * dsp_getSamples are only reached with the APU lock held), so plain
  * fields suffice. Dump/query entry points take RtlApuLock themselves.

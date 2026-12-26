@@ -9,6 +9,7 @@
 
 #include "snesrecomp_codegen_host.h"
 
+#include "snesrecomp_rebuild_script.h"
 #include "host_paths.h"   /* snesrecomp_exe_basename, snesrecomp_exe_dir_path */
 
 #include <ctype.h>
@@ -296,6 +297,7 @@ static int find_on_path(const char* name, char* out, size_t cap) {
 }
 
 static int find_python(char* out, size_t cap) {
+    /* PYTHON: path to the Python interpreter used for codegen, if it is an existing file; otherwise python/python3/py is found on PATH. */
     const char* env = getenv("PYTHON");
     if (env && env[0] && path_is_file(env)) {
         snprintf(out, cap, "%s", env);
@@ -314,6 +316,7 @@ static int find_python(char* out, size_t cap) {
 }
 
 static int find_cmake(char* out, size_t cap) {
+    /* CMAKE: path to the cmake executable, if it is an existing file; otherwise cmake is found on PATH. */
     const char* env = getenv("CMAKE");
     if (env && env[0] && path_is_file(env)) {
         snprintf(out, cap, "%s", env);
@@ -506,23 +509,28 @@ static int resolve_pack_under(const char* dir, char* out, size_t cap) {
 /* Cache roots, first is where a download goes. Same set psxrecomp uses. */
 static int collect_cache_bases(char bases[][1400], int max_n) {
     int n = 0;
+    /* RETCOMM_TOOLCHAIN_CACHE: first toolchain cache root (downloads go here), used as-is. */
     const char* cache = getenv("RETCOMM_TOOLCHAIN_CACHE");
     if (cache && cache[0] && n < max_n)
         snprintf(bases[n++], 1400, "%s", cache);
+    /* RETCOMM_DATA_HOME: RetComM data root; <dir>/toolchains/<pack> is searched for the toolchain pack. */
     const char* data = getenv("RETCOMM_DATA_HOME");
     if (data && data[0] && n < max_n &&
         join_path(bases[n], 1400, data, "toolchains/" SNESRECOMP_TC_PACK))
         ++n;
 #if defined(_WIN32)
+    /* LOCALAPPDATA (Windows): %LOCALAPPDATA%/retcomm/toolchains/<pack> is searched for the toolchain pack. */
     const char* local = getenv("LOCALAPPDATA");
     if (local && local[0] && n < max_n &&
         join_path(bases[n], 1400, local, "retcomm/toolchains/" SNESRECOMP_TC_PACK))
         ++n;
 #endif
+    /* XDG_DATA_HOME: if set, $XDG_DATA_HOME/retcomm/toolchains is searched for the compiler toolchain pack. */
     const char* xdg = getenv("XDG_DATA_HOME");
     if (xdg && xdg[0] && n < max_n &&
         join_path(bases[n], 1400, xdg, "retcomm/toolchains/" SNESRECOMP_TC_PACK))
         ++n;
+    /* HOME: ~/.local/share/retcomm/toolchains/<pack> is searched for the toolchain pack. */
     const char* home = getenv("HOME");
     if (home && home[0] && n < max_n &&
         join_path(bases[n], 1400, home,
@@ -563,6 +571,7 @@ static int resolve_toolchain_root(char* out, size_t cap) {
 
 static void env_prepend_path(const char* dir) {
     if (!dir || !dir[0]) return;
+    /* PATH: the toolchain directory is prepended to it for this process and its child compiler processes. */
     const char* cur = getenv("PATH");
     char merged[8192];
 #if defined(_WIN32)
@@ -1219,18 +1228,53 @@ static int host_prepare_generate(const char* source_path, char* out_path,
     return 1;
 }
 
+static int build_dir_is_configured(void) {
+    char cache[1400];
+    return join_path(cache, sizeof(cache), g_build_dir, "CMakeCache.txt") &&
+           path_is_file(cache);
+}
+
 #if defined(_WIN32)
-static void bat_write_set(FILE* f, const char* name, const char* value) {
-    fprintf(f, "set \"%s=", name);
-    for (const char* p = value; *p; ++p) {
-        if (*p == '%')
-            fputc('%', f);
-        fputc(*p, f);
-    }
-    fprintf(f, "\"\r\n");
+/* Files unpacked from a zip made further east sit in the future (zip time is
+ * zone-less) and ninja then regenerates forever. Pull them back to now before
+ * the first configure. The build tree and links are left alone. */
+static void fix_future_mtimes_windows(const char* dir, const FILETIME* now) {
+    char path[1400];
+    WIN32_FIND_DATAA fd;
+    if (!join_path(path, sizeof(path), dir, "*")) return;
+    HANDLE find = FindFirstFileA(path, &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..") ||
+            (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !join_path(path, sizeof(path), dir, fd.cFileName))
+            continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            char full[1400], build[1400];
+            if (GetFullPathNameA(path, sizeof(full), full, NULL) &&
+                GetFullPathNameA(g_build_dir, sizeof(build), build, NULL) &&
+                _stricmp(full, build) != 0)
+                fix_future_mtimes_windows(path, now);
+        } else if (CompareFileTime(&fd.ftLastWriteTime, now) > 0) {
+            HANDLE h = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   NULL, OPEN_EXISTING, 0, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                SetFileTime(h, NULL, NULL, now);
+                CloseHandle(h);
+            }
+        }
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
 }
 
 static int write_windows_deferred_rebuild_helper(char* err_msg, size_t err_cap) {
+    if (!build_dir_is_configured()) {
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        fix_future_mtimes_windows(g_project_root, &now);
+    }
+    mkdir_p(g_build_dir);
     if (!join_path(g_helper_path, sizeof(g_helper_path), g_build_dir,
                    "recomp_deferred_rebuild.cmd")) {
         snprintf(err_msg, err_cap, "Failed to form helper path.");
@@ -1242,82 +1286,10 @@ static int write_windows_deferred_rebuild_helper(char* err_msg, size_t err_cap) 
                  g_helper_path);
         return 0;
     }
-    char pid_buf[32];
-    snprintf(pid_buf, sizeof(pid_buf), "%lu",
-             (unsigned long)GetCurrentProcessId());
-    fprintf(f, "@echo off\r\n");
-    fprintf(f, "setlocal EnableExtensions\r\n");
-    fprintf(f, "title %s - rebuilding\r\n", g_display);
-    bat_write_set(f, "PARENT_PID", pid_buf);
-    bat_write_set(f, "CMAKE", g_cmake);
-    bat_write_set(f, "BUILD_DIR", g_build_dir);
-    bat_write_set(f, "EXE", g_exe_path);
-    bat_write_set(f, "ROOT", g_project_root);
-    bat_write_set(f, "TARGET", g_cmake_target);
-    bat_write_set(f, "DISPLAY", g_display);
-    bat_write_set(f, "PACK", g_toolchain_root);
-    fprintf(f,
-            "echo Waiting for %%DISPLAY%% to exit...\r\n"
-            ":waitloop\r\n"
-            "tasklist /FI \"PID eq %%PARENT_PID%%\" 2>NUL | "
-            "findstr /I \"%%PARENT_PID%%\" >NUL\r\n"
-            "if not errorlevel 1 (\r\n"
-            "  ping -n 2 127.0.0.1 >NUL\r\n"
-            "  goto waitloop\r\n"
-            ")\r\n"
-            /* The pack's environment, set here rather than by calling its
-             * env.bat: cmd-pack 1.0.14 ships env.bat with LF line endings,
-             * and cmd misparses a called LF batch and ABORTS THE CALLER, so
-             * this helper died before configuring (verified 2026-12-07).
-             * Same settings env.bat makes. */
-            "if not \"%%PACK%%\"==\"\" (\r\n"
-            "  set \"PATH=%%PACK%%\\bin;%%PACK%%\\python;%%PATH%%\"\r\n"
-            "  set \"CC=%%PACK%%\\bin\\clang.exe\"\r\n"
-            "  set \"CXX=%%PACK%%\\bin\\clang++.exe\"\r\n"
-            "  set \"AR=%%PACK%%\\bin\\llvm-ar.exe\"\r\n"
-            "  set \"RANLIB=%%PACK%%\\bin\\llvm-ranlib.exe\"\r\n"
-            "  set \"RETCOMM_TOOLCHAIN_DIR=%%PACK%%\"\r\n"
-            "  set \"PYTHONHOME=\"\r\n"
-            "  set \"PYTHONPATH=\"\r\n"
-            ")\r\n"
-            "if not \"%%PACK%%\"==\"\" if exist \"%%PACK%%\\deps\\include\\zlib.h\" "
-            "set \"ZLIB_ROOT=%%PACK%%\\deps\"\r\n"
-            "if not \"%%PACK%%\"==\"\" if exist \"%%PACK%%\\deps\\lib\\cmake\\SDL3\" "
-            "set \"SDL3_DIR=%%PACK%%\\deps\\lib\\cmake\\SDL3\"\r\n"
-            "cd /d \"%%ROOT%%\"\r\n"
-            /* A setup zip ships no build tree: configure on first rebuild. */
-            "if not exist \"%%BUILD_DIR%%\\CMakeCache.txt\" (\r\n"
-            /* Zip time is zone-less; files unpacked west of the packer sit
-             * in the future and ninja regenerates forever. Pull them back. */
-            "  powershell -NoProfile -Command \"Get-ChildItem -Recurse -File "
-            "-Exclude build | Where-Object { $_.LastWriteTime -gt (Get-Date) } | "
-            "ForEach-Object { $_.LastWriteTime = Get-Date }\"\r\n"
-            "  echo Configuring...\r\n"
-            "  \"%%CMAKE%%\" -S \"%%ROOT%%\" -B \"%%BUILD_DIR%%\" -G Ninja "
-            "-DCMAKE_BUILD_TYPE=Release\r\n"
-            "  if errorlevel 1 (\r\n"
-            "    echo.\r\n"
-            "    echo Configure failed. Fix the errors above, then retry.\r\n"
-            "    pause\r\n"
-            "    exit /b 1\r\n"
-            "  )\r\n"
-            ")\r\n"
-            "echo Building...\r\n"
-            /* The console shows the build live; the log keeps it for a
-             * failure report after the window has gone. */
-            "\"%%CMAKE%%\" --build \"%%BUILD_DIR%%\" --parallel "
-            "--target \"%%TARGET%%\" 2>&1 | "
-            "powershell -NoProfile -Command \"$input | Tee-Object -FilePath "
-            "'%%BUILD_DIR%%\\snesrecomp_rebuild.log' -Append\"\r\n"
-            "if errorlevel 1 (\r\n"
-            "  echo.\r\n"
-            "  echo Build failed. Fix the errors above, then rebuild manually.\r\n"
-            "  pause\r\n"
-            "  exit /b 1\r\n"
-            ")\r\n"
-            "echo Starting %%DISPLAY%%...\r\n"
-            "start \"\" /D \"%%ROOT%%\" \"%%EXE%%\" --launcher\r\n"
-            "endlocal\r\n");
+    const SnesrecompRebuildScript script = {
+        (unsigned long)GetCurrentProcessId(), g_cmake, g_build_dir, g_exe_path,
+        g_project_root, g_cmake_target, g_display, g_toolchain_root};
+    snesrecomp_write_rebuild_script(f, &script);
     fclose(f);
     return 1;
 }
@@ -1400,12 +1372,6 @@ static int run_cmake_posix(char** cmake_args, int n_args, const char* what,
     snprintf(what_full, sizeof(what_full), "cmake %s", what);
     step_fail_message(err_msg, err_cap, what_full, code);
     return 0;
-}
-
-static int build_dir_is_configured(void) {
-    char cache[1400];
-    return join_path(cache, sizeof(cache), g_build_dir, "CMakeCache.txt") &&
-           path_is_file(cache);
 }
 
 /* First rebuild from a setup zip: there is no build tree yet, so configure

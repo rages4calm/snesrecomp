@@ -97,6 +97,31 @@ void WsShadowSetWestKeep(int layer, int tiles);
  * pixel-identical to no-history at all. */
 void WsShadowSetEastKeep(int layer, int tiles);
 
+/* No wrapped VRAM in the margins of these layers, this frame
+ * (docs/WIDESCREEN_PATTERNS.md, P2g). needs: bit L = BG(L+1) shows a place, so
+ * its margins need a source. Leave out layers whose own tilemap is right past
+ * the edge (a repeating backdrop).
+ *
+ *  - A layer nobody registered a source for this frame stays inside the
+ *    native 256 columns (it is added to the PPU's layer clamp).
+ *  - It opens again once the source has been there for more than settleFrames
+ *    frames in a row, so a source that comes and goes gives one change and not
+ *    a flicker, as long as settleFrames is at least the gap between two
+ *    failures. Too small is worse than none: every failure then also shows
+ *    closed sides for settleFrames more frames. 30 (half a second) is a safe
+ *    start. A layer that never lacked its source opens at once.
+ *  - In an open layer, a margin tile that no source answers is left empty.
+ *
+ * Call once per drawn frame, after WsShadowFrame (or in its place, when the
+ * port has nothing to register) and after PpuSetWidescreenLayerClamp. Returns
+ * the layers it closed: with the main layer among them a port may prefer to
+ * close the sides altogether (PpuSetExtraSideSpace).
+ *
+ * Also closed, because WsShadow cannot serve them: BG3 and BG4, BG1 in mode 3,
+ * 8x8 tiles in mode 0, and a layer without an empty character to leave a tile
+ * empty with. */
+uint8_t WsShadowRequireSource(struct Ppu *ppu, uint8_t needs, int settleFrames);
+
 /* Always-on margin lookup accounting, split by side. Cumulative since process
  * start; never armed. Without this, "the gutter looks unchanged" cannot be
  * told apart from "history was never consulted" or "consulted and missed". */
@@ -113,6 +138,7 @@ typedef struct WsShadowMarginStat {
   uint64_t westFold, eastFold;
   uint64_t westBlank, eastBlank;
   uint64_t westRawFallback, eastRawFallback;
+  uint64_t westHidden, eastHidden; /* left empty by WsShadowRequireSource */
 } WsShadowMarginStat;
 void WsShadowGetMarginStats(int layer, WsShadowMarginStat *out);
 
@@ -210,6 +236,31 @@ uint16_t WsShadowTile(int layer, int screenX, uint32_t wrappedY,
                       uint16_t hScroll, uint16_t mapWordAdr,
                       uint16_t realTile);
 bool WsShadowLayerActive(int layer);
+
+/* Parallel detached draws (smooth motion, snes_motion.c). Between Begin and
+ * End, threads bound with BindThread may call WsShadowTile concurrently for
+ * detached lines; nothing else may touch the shadow (no frame, no VRAM
+ * write, no registration, no live line). Results are the same entries the
+ * calling thread would get drawing those lines one after another:
+ *  - the title's provider is asked at most once per world tile per bound
+ *    thread, under a lock (so never concurrently, but possibly from a worker
+ *    thread): a provider must answer from state that does not change during
+ *    the draw, as it already must for a draw that repeats a tile;
+ *  - exact provider tiles are entered in the tile history at End, in place
+ *    of during the draw; until then a bound thread reads each such cell as
+ *    the value that entry would have given it, so the history ends up as it
+ *    would have;
+ *  - margin statistics are kept per thread and added at End;
+ *  - the periodic fold's per-row period cache is per thread, seeded from the
+ *    shared one, and not written back (it only caches what the map shows).
+ * Begin returns false, and the caller must draw on its own thread as
+ * before, when the margin audit is on or a layer uses a VRAM margin filter
+ * (a title callback without the provider's contract). slots is the number of
+ * threads that will bind, each with its own index below it (at most 32). */
+bool WsShadowSessionBegin(unsigned slots);
+void WsShadowSessionBindThread(unsigned slot);
+void WsShadowSessionUnbindThread(void);
+void WsShadowSessionEnd(void);
 
 /* Latched world/scroll origins for margin pixel-phase (must match tile keys). */
 uint32_t WsShadowWorldX(int layer);

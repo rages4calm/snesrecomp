@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <math.h>
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
@@ -37,6 +38,7 @@
 #include "snapshot_identity.h"
 #include "snes/dma.h"
 #include "snes/cx4.h"
+#include "snes/superfx.h"
 #include "snes/dsp1.h"
 #include "snes/sa1.h"
 #include "snes/msu1.h"
@@ -52,6 +54,7 @@
 #include "ppu_dma_trace.h"
 #include "host_report.h"
 #include "cosim.h"
+#include <recomp_audio.h>
 static void rtl_reset_audio_delivery(void);
 #include "snes_runahead.h"
 #if defined(SNESRECOMP_NET)
@@ -180,9 +183,31 @@ static int rtl_netplay_locks_audio(void) {
 #endif
 }
 
+/* Native Pace (docs/NATIVE_PACE.md) changes guest timing, so it stays off
+ * where two machines or two runs must agree on it without having agreed:
+ * netplay, an armed rollback probe and the compiled-code oracle (which runs
+ * each frame twice and compares). It also needs the master-clock APU: only
+ * there is the SPC's time a function of the CPU clock that a hold can pin.
+ * Run-ahead is fine: a hold starts and ends inside one frame and depends only
+ * on the machine, so a re-simulated frame holds exactly as the first did. */
+const char *rtl_native_pace_blocked(void) {
+  if (!rtl_apu_master_clock()) return "the frame-quantized APU timeline is in use";
+#if defined(SNESRECOMP_NET_ROLLBACK)
+  if (snes_rb_probe_armed()) return "a rollback probe is armed";
+#endif
+#if defined(SNESRECOMP_NET)
+  if (snes_netplay_active()) return "netplay is active";
+#endif
+  const char *o = getenv("SNESRECOMP_ORACLE"), *f = getenv("SNESRECOMP_ORACLE_FRAMES");
+  if ((o && o[0] && o[0] != '0') || (f && f[0] && f[0] != '0'))
+    return "the compiled-code oracle is on";
+  return NULL;
+}
+
 static int rtl_fps_heartbeat_enabled(void) {
   static int s_enabled = -1;
   if (s_enabled < 0) {
+    /* SNESRECOMP_FPS (any value): print frames completed per wall-clock second to stderr once per second. */
     const char *env = getenv("SNESRECOMP_FPS");
     s_enabled = env != NULL;
   }
@@ -257,9 +282,20 @@ bool rtl_apu_frame_timeline_active(void) {
   return g_apu_frame_time_valid;
 }
 
+static bool rtl_driver_owns_master_clock(void) {
+  return g_rtl_game_info && g_rtl_game_info->owns_master_clock;
+}
+
 double RtlLastFramePeriods(void) {
-  return g_extended_frame_timing && g_apu_frame_clock.last_duration
+  return g_extended_frame_timing && (g_apu_frame_clock.last_duration ||
+      (g_apu_frame_time_valid && rtl_driver_owns_master_clock()))
       ? (double)g_apu_frame_clock.last_duration / RTL_APU_CYCLES_PER_FRAME : 1.0;
+}
+
+static uint64_t rtl_finish_apu_frame_clock(void) {
+  return rtl_driver_owns_master_clock()
+      ? rtl_apu_clock_finish_elapsed(&g_apu_frame_clock, g_cpu.master_cycles)
+      : rtl_apu_clock_finish(&g_apu_frame_clock, g_cpu.master_cycles);
 }
 
 void RtlEnableExtendedFrameTiming(void) {
@@ -283,24 +319,18 @@ void rtl_apu_restore_pacing(uint64_t frame_start_master, uint8_t frame_time_vali
 }
 
 /* Fast-forward advances the real SPC/DSP state faster than the host device can
- * play it. On the transition back to realtime, buffered PCM represents stale
- * guest time and must not become permanent A/V latency. The short ramp joins
- * the last delivered sample to the first current sample without a hard edge. */
-#define RTL_AUDIO_RECOVERY_RAMP 128u
-#define RTL_AUDIO_TARGET_NATIVES 2136u /* 4 native blocks, ~67 ms cushion */
+ * play it. Delivery keeps only the newest PCM that fits the target cushion
+ * while it lasts, so buffered audio never becomes A/V latency after it ends. */
 static bool g_audio_fast_forward;
 static void (*g_audio_producer_wait)(void);
 static _Thread_local bool g_audio_producer_wait_active;
-static uint32_t g_audio_recovery_frames;
-static uint32_t g_audio_recovery_remaining;
-static int16 g_audio_recovery_anchor_l;
-static int16 g_audio_recovery_anchor_r;
-static int16 g_audio_last_output_l;
-static int16 g_audio_last_output_r;
 static void rtl_sync_apu_frame_boundary(void);
 
-/* Master-clock APU timeline. Off by default; SNESRECOMP_APU_MASTER_CLOCK=1 or
- * RtlApuUseMasterClock turns it on. The SPC's time is the CPU's master clock
+/* Master-clock APU timeline. On by default. SNESRECOMP_APU_MASTER_CLOCK=0 or
+ * RtlApuUseMasterClock(false, ...) selects the frame-quantized model; any other
+ * env value (including empty) keeps the default. The call overrides the env
+ * var and may come at any time; the default is decided on the first query, so
+ * it is in effect before the first APU, beam or save-state use. The SPC's time is the CPU's master clock
  * since power-on scaled to the SMP's 2 x 1,025,280 half-cycles per
  * 21,477,272 master clocks, with no per-frame rebasing,
  * relative catch-up or boot path: a CPU write is queued at the SPC cycle that
@@ -325,9 +355,11 @@ static int64_t s_apu_spc_offset;
 bool rtl_apu_master_clock(void) {
   if (s_apu_master < 0) {
     const char *e = getenv("SNESRECOMP_APU_MASTER_CLOCK");
-    s_apu_master = e && e[0] == '1';
+    s_apu_master = !(e && e[0] == '0');
+    /* SNESRECOMP_APU_LEAD=<n>: master clocks from instruction start to its APU port access; overrides the lead the game passes to RtlApuUseMasterClock. */
     if ((e = getenv("SNESRECOMP_APU_LEAD"))) s_apu_lead = (uint32_t)atoi(e);
     s_apu_kr = (e = getenv("SNESRECOMP_APU_KR")) ? atoi(e) : 0;
+    /* SNESRECOMP_APU_KW=<n>: experimental offset, in SPC half-cycles, moving the CPU port-read edge earlier when deciding which SPC writes it sees; default 0. */
     s_apu_kw = (e = getenv("SNESRECOMP_APU_KW")) ? atoi(e) : 0;
   }
   return s_apu_master;
@@ -339,8 +371,6 @@ void RtlApuUseMasterClock(bool on, uint32_t lead) {
   rtl_apu_master_clock();
   s_apu_master = on;
   snes_refresh_rule_changed();   /* snes_refresh_at_beam follows this */
-  apu_set_master_timeline(on);
-  interp_bridge_set_irq_poll_delay(on);
   if (!getenv("SNESRECOMP_APU_LEAD")) s_apu_lead = lead;
 }
 static RtlCpuAccessClockHook s_cpu_access_clock;
@@ -355,8 +385,16 @@ static bool s_apu_access_write;
  * low byte. The interpreter already reports each byte's own lead, so this only
  * applies where the lead is the instruction-wide s_apu_lead. */
 static uint32_t s_apu_access_after;
+/* Native Pace hold (rtl_apu_hold_clock): every port access sees this clock. */
+static bool s_apu_clock_held;
+static uint64_t s_apu_clock_held_at;
+void rtl_apu_hold_clock(bool on, uint64_t at) {
+  s_apu_clock_held = on;
+  s_apu_clock_held_at = on ? at : 0;
+}
 static uint64_t rtl_apu_access_master(void) {
   extern uint32_t interp_bridge_access_lead(uint16_t adr, uint32_t fallback);
+  if (s_apu_clock_held) return s_apu_clock_held_at;
   uint32_t lead = s_apu_lead;
   if (s_apu_access_adr) {
     const uint32_t own = interp_bridge_access_lead(s_apu_access_adr, 0xffffffffu);
@@ -395,16 +433,39 @@ static int64_t rtl_apu_spc_cycle(int64_t half) {
   }
   return c;
 }
+/* The master clock at which SPC cycle c starts on the master-clock timeline (the inverse of rtl_apu_spc_cycle), for
+ * the beam trace; 0 without the timeline. */
+uint64_t rtl_apu_master_of_spc_cycle(uint64_t c) {
+  if (!rtl_apu_master_clock()) return 0;
+  const uint64_t half = 2u * (uint64_t)((int64_t)c + s_apu_spc_offset);
+  return (half / RTL_SMP_HALF_PER_SEC) * RTL_MASTER_PER_SEC +
+         ((half % RTL_SMP_HALF_PER_SEC) * RTL_MASTER_PER_SEC + RTL_SMP_HALF_PER_SEC - 1) / RTL_SMP_HALF_PER_SEC;
+}
 /* A write at half-cycle h is seen by SPC accesses from half-cycle h + 2 on. */
+static int64_t rtl_apu_edge_cycle(uint64_t master, int64_t half_offset,
+                                  bool ceiling) {
+  /* Divide before multiplying the unbounded clock. The remainder product
+   * and signed experimental offset both fit int64_t on portable hosts. */
+  const uint64_t denominator = 2u * RTL_MASTER_PER_SEC;
+  const int64_t d = (int64_t)denominator;
+  const int64_t whole = (int64_t)((master / denominator) * RTL_SMP_HALF_PER_SEC);
+  int64_t remainder = (int64_t)((master % denominator) * RTL_SMP_HALF_PER_SEC)
+                    + half_offset * (int64_t)RTL_MASTER_PER_SEC;
+  if (ceiling)
+    remainder = remainder >= 0 ? (remainder + d - 1) / d : remainder / d;
+  else {
+    --remainder; /* the read edge is strictly earlier than the CPU sample */
+    remainder = remainder >= 0 ? remainder / d : (remainder - (d - 1)) / d;
+  }
+  return whole + remainder;
+}
+
 static uint64_t rtl_apu_write_target(void) {
   if (!rtl_apu_edges_mesen()) {
     /* First c with (2c+1) half-cycles >= the write's end, in master clocks:
      * c >= (m*H - M) / 2M, H/M the half-cycle/master ratio. */
-    const int64_t m = (int64_t)rtl_apu_access_master();
-    const int64_t M = (int64_t)RTL_MASTER_PER_SEC, H = (int64_t)RTL_SMP_HALF_PER_SEC;
-    const int64_t num = m * H - M + (int64_t)s_apu_kr * M;
-    const int64_t cyc = num <= 0 ? 0 : (num + 2 * M - 1) / (2 * M);
-    int64_t c = rtl_apu_spc_cycle(2 * cyc);
+    const int64_t cyc = rtl_apu_edge_cycle(rtl_apu_access_master(), (int64_t)s_apu_kr - 1, true);
+    int64_t c = rtl_apu_spc_cycle(2 * (cyc > 0 ? cyc : 0));
     return c < 0 ? 0 : (uint64_t)c;
   }
   int64_t c = rtl_apu_spc_cycle((int64_t)rtl_apu_half_ticks() + 3 + s_apu_kr);
@@ -415,11 +476,8 @@ static uint64_t rtl_apu_read_last(void) {
   if (!rtl_apu_edges_mesen()) {
     /* Last c with (2c+2) half-cycles < the read's sample point:
      * c < (m*H - 2M) / 2M. */
-    const int64_t m = (int64_t)rtl_apu_access_master();
-    const int64_t M = (int64_t)RTL_MASTER_PER_SEC, H = (int64_t)RTL_SMP_HALF_PER_SEC;
-    const int64_t num = m * H - 2 * M - (int64_t)s_apu_kw * M;
-    if (num <= 0) return 0;
-    const int64_t cyc = (num - 1) / (2 * M);
+    const int64_t cyc = rtl_apu_edge_cycle(rtl_apu_access_master(), -2 - (int64_t)s_apu_kw, false);
+    if (cyc < 0) return 0;
     int64_t c = rtl_apu_spc_cycle(2 * cyc);
     return c < 0 ? 0 : (uint64_t)c;
   }
@@ -428,9 +486,10 @@ static uint64_t rtl_apu_read_last(void) {
 }
 
 static uint64_t rtl_apu_guest_cycle(void) {
+  const uint64_t now = s_apu_clock_held ? s_apu_clock_held_at : g_cpu.master_cycles;
   if (g_extended_frame_timing)
-    return rtl_apu_clock_now(&g_apu_frame_clock, g_cpu.master_cycles);
-  uint64_t within = g_cpu.master_cycles - g_apu_frame_start_master;
+    return rtl_apu_clock_now(&g_apu_frame_clock, now);
+  uint64_t within = now - g_apu_frame_start_master;
   if (within >= RTL_MASTER_CYCLES_PER_FRAME)
     within = RTL_MASTER_CYCLES_PER_FRAME - 1;
   return (uint64_t)snes_frame_counter * RTL_APU_CYCLES_PER_FRAME +
@@ -480,9 +539,17 @@ static uint64_t fp_fnv1a(const uint8_t *p, size_t n) {
  *      v11 files load with the parity of a fresh reset. */
 /* v14: native live-BRR sample index and queued miss record. */
 /* v15: per-voice previous effective pitch (hardware BRR fetch position). */
-#define RTL_SAV_VERSION 15u
+/* v16: combined device timing and port state for this build. */
+/* v17: semantic Cx4 graphics completion; execution states are build-specific. */
+/* v18: queued Cx4 program-start tuple and dispatch state. */
+/* v19: queued Super FX semantic output and logical completion progress. */
+/* v20: MDMAEN request awaiting a CPU bus cycle, including its timing. */
+#define RTL_SAV_VERSION 20u
 /* States are build-specific. Older blobs lack required live DSP phases. */
-#define RTL_SAV_VERSION_MIN 15u
+#define RTL_SAV_VERSION_MIN RTL_SAV_VERSION
+/* The one older layout that still loads: rtl_upgrade_v19 turns it into the
+ * current one first, so nothing after it sees two layouts. */
+#define RTL_SAV_VERSION_V19 19u
 /* Independent of sizes supplied by an untrusted snapshot or title payload. */
 #define RTL_SAV_MAX_SIZE (16u * 1024u * 1024u)
 
@@ -590,6 +657,16 @@ static void snapshot_check_func(SaveLoadInfo *sli, void *data, size_t n) {
     m->error = true;
     return;
   }
+  if (g_snes && g_snes->cart && g_snes->cart->superfx &&
+      data == &g_snes->cart->superfx->semantic_progress &&
+      n == sizeof(SuperFxSemanticProgress)) {
+    SuperFxSemanticProgress progress;
+    memcpy(&progress, m->data + m->position, sizeof(progress));
+    if (!superfx_semantic_progress_valid(&progress)) {
+      m->error = true;
+      return;
+    }
+  }
   if (g_snes && g_snes->apu && g_snes->apu->dsp &&
       data == &g_snes->apu->dsp->clk && n == sizeof(DspClock)) {
     DspClock clock;
@@ -610,6 +687,8 @@ static void snapshot_check_func(SaveLoadInfo *sli, void *data, size_t n) {
 
 static bool snapshot_check_guest(const void *data, size_t size, uint32 version) {
   Snes staged = *g_snes;
+  uint8_t request = staged.cpuDmaRequest ? *staged.cpuDmaRequest : 0;
+  staged.cpuDmaRequest = &request;
   Cpu cpu = *staged.cpu;
   Dma dma = *staged.dma;
   staged.cpu = &cpu;
@@ -690,12 +769,6 @@ static void rtl_reset_audio_state(void) {
   RtlApuLock();
   g_audio_fast_forward = false;
   rtl_reset_audio_delivery();
-  g_audio_recovery_frames = 0;
-  g_audio_recovery_remaining = 0;
-  g_audio_recovery_anchor_l = 0;
-  g_audio_recovery_anchor_r = 0;
-  g_audio_last_output_l = 0;
-  g_audio_last_output_r = 0;
   if (g_spc_player) g_spc_player->initialize(g_spc_player);
   RtlApuUnlock();
 }
@@ -704,8 +777,7 @@ void RtlReset(int mode) {
   ++s_state_generation;
   rtl_reset_host_pacing();
   snes_reset(g_snes, true);
-  g_snes->beamMasterLast = g_cpu.master_cycles;
-  g_snes->irqMatchMaster = 0; /* host timing: a pending match counts as long past */
+  snes_rebase_master_clock(g_snes, g_cpu.master_cycles);
   SnesEnterNativeMode();
   ppu_reset(g_ppu);
   if (!(mode & 1))
@@ -730,6 +802,7 @@ static void recomp_wram_trace_tick(void) {
     static int primed = 0;
     static unsigned frame = 0;
     if (enabled < 0) {
+        /* SNESRECOMP_WRAM_TRACE_FILE=<path>: append per-frame WRAM $0000-$1FFF changes as snesref-format jsonl to this file; unset = off. */
         const char *p = getenv("SNESRECOMP_WRAM_TRACE_FILE");
         enabled = (p && p[0]) ? 1 : 0;
     }
@@ -820,6 +893,7 @@ static void recomp_dspreg_trace_tick(void) {
     static unsigned frame = 0;
     extern Snes *g_snes;
     if (enabled < 0) {
+        /* SNESRECOMP_DSPREG_TRACE_FILE=path: append per-frame changes of the 128 S-DSP registers to this file as JSON lines. */
         const char *p = getenv("SNESRECOMP_DSPREG_TRACE_FILE");
         enabled = (p && p[0]) ? 1 : 0;
     }
@@ -861,6 +935,7 @@ static bool s_dspout_primed;
 static void recomp_dspout_begin_frame(void) {
   if (g_rtl_speculative_frame) return;
   if (s_dspout_enabled < 0) {
+    /* SNESRECOMP_DSPOUT=path: write every S-DSP output sample to this file as raw 16-bit stereo PCM (~32040 Hz). */
     const char *p = getenv("SNESRECOMP_DSPOUT");
     s_dspout_enabled = p && p[0];
   }
@@ -927,8 +1002,19 @@ static void recomp_dspout_capture(void) {
 
 /* Opposing directions cannot be held on a real d-pad, and guest code is
  * entitled to assume it. RtlRunFrame has always filtered seats 0 and 1;
- * every other seat gets the same treatment. */
+ * every other seat gets the same treatment. Recorded input (an input script:
+ * a TAS, a recorded session) is delivered verbatim instead, because emulators
+ * and modified controllers do send opposing directions and movies rely on it;
+ * SNESRECOMP_RAW_DPAD=1 does the same for live play. */
+static bool s_rtl_raw_dpad;
+void RtlSetRawDpad(bool raw) { s_rtl_raw_dpad = raw; }
+static bool rtl_raw_dpad(void) {
+  static int env = -1;
+  if (env < 0) { const char *e = getenv("SNESRECOMP_RAW_DPAD"); env = (e && e[0] == '1') ? 1 : 0; }
+  return s_rtl_raw_dpad || env;
+}
 static uint16 rtl_filter_dpad(uint16 buttons) {
+  if (rtl_raw_dpad()) return (uint16)(buttons & 0x0fffu);
   if ((buttons & 0x30u) == 0x30u) buttons ^= 0x30u;   /* up + down */
   if ((buttons & 0xc0u) == 0xc0u) buttons ^= 0xc0u;   /* left + right */
   return (uint16)(buttons & 0x0fffu);
@@ -1002,12 +1088,14 @@ bool RtlRunFrame(uint32 inputs) {
     }
   }
 #endif
-  // Avoid up/down and left/right from being pressed at the same time
-  if ((inputs & 0x30) == 0x30) inputs ^= 0x30;
-  if ((inputs & 0xc0) == 0xc0) inputs ^= 0xc0;
-  // Player2
-  if ((inputs & 0x30000) == 0x30000) inputs ^= 0x30000;
-  if ((inputs & 0xc0000) == 0xc0000) inputs ^= 0xc0000;
+  // Avoid up/down and left/right from being pressed at the same time (live input only, see rtl_filter_dpad)
+  if (!rtl_raw_dpad()) {
+    if ((inputs & 0x30) == 0x30) inputs ^= 0x30;
+    if ((inputs & 0xc0) == 0xc0) inputs ^= 0xc0;
+    // Player2
+    if ((inputs & 0x30000) == 0x30000) inputs ^= 0x30000;
+    if ((inputs & 0xc0000) == 0xc0000) inputs ^= 0xc0000;
+  }
 
   RtlApplyMultitapEnv();
 
@@ -1073,6 +1161,7 @@ bool RtlRunFrame(uint32 inputs) {
    * here makes the co-sim model the full production frame; the per-frame trace/
    * hash below then capture post-IRQ state, matching bsnes's frame boundary. */
   { static int s_draw = -1;
+    /* SNES_COSIM_DRAW_PPU=0: in co-sim builds, skip the per-frame draw_ppu_frame() call (PPU render, HDMA, raster IRQ); default on. */
     if (s_draw < 0) { const char *e = getenv("SNES_COSIM_DRAW_PPU");
                       /* Default ON (faithful full production frame); opt-out with =0. */
                       s_draw = (e && e[0] == '0') ? 0 : 1; }
@@ -1102,6 +1191,24 @@ bool RtlRunFrame(uint32 inputs) {
   g_fp_ring[snes_frame_counter & (FP_RING - 1)] = fp_fnv1a(g_ram, sizeof(g_ram));
   g_fp_max_frame = (uint64_t)snes_frame_counter;
 #endif
+
+  /* A render-owned host can yield at WaitForNMI without executing the idle
+   * tail of the video period. That is elapsed hardware time even though it
+   * contains no CPU instructions. Keep the master-clock APU supplied for the
+   * whole frame; otherwise light frames produce only a fraction of their PCM.
+   * Hardware-clock owners already account for this time independently of
+   * raster ownership, and long loaders retain their actual duration. For a
+   * render-owned clock the renderer owns raster/HDMA work, so rebase its
+   * anchor instead of running that work a second time during the idle tail. */
+  if (rtl_apu_master_clock() && !g_snes->ppuBeamState &&
+      !rtl_driver_owns_master_clock() &&
+      g_apu_frame_time_valid && g_cpu.master_cycles >= g_apu_frame_start_master &&
+      g_cpu.master_cycles - g_apu_frame_start_master < RTL_MASTER_CYCLES_PER_FRAME) {
+    g_cpu.master_cycles = g_apu_frame_start_master + RTL_MASTER_CYCLES_PER_FRAME;
+    g_cpu.coprocessor_master_cycles = g_cpu.master_cycles;
+    snes_refresh_exempt();
+    snes_rebase_master_clock(g_snes, g_cpu.master_cycles);
+  }
 
   snes_frame_counter++;
   Tier2CoverageTick(snes_frame_counter);
@@ -1205,51 +1312,38 @@ static size_t rtl_save_snapshot_memory(void *data, size_t capacity, bool with_ms
 bool RtlSaveSnapshot(const char *filename) {
   if (g_rtl_game_info && g_rtl_game_info->snapshot_allowed &&
       !g_rtl_game_info->snapshot_allowed()) return false;
-  /* Guarded games use the same envelope and validation for files and memory.
-   * Count first: game extensions may contain a runtime-sized actor roster. */
-  if (g_rtl_game_info && g_rtl_game_info->snapshot_guard_identity &&
-      g_rtl_game_info->snapshot_guard_identity()) {
-    size_t capacity=rtl_save_snapshot_memory(NULL,0,true,false);
-    if (!capacity) return false;
-    void *bytes=malloc(capacity);
-    if (!bytes) return false;
-    size_t size=rtl_save_snapshot_memory(bytes,capacity,true,false);
-    bool ok=false;
-    if (size) {
-      FILE *out=fopen(filename,"wb");
-      if (out) { ok=fwrite(bytes,1,size,out)==size; if(fclose(out)!=0)ok=false; }
-    }
-    free(bytes);
-    return ok;
-  }
-  FILE *f = fopen(filename, "wb");
-  if (!f) {
-    printf("Failed fopen for save: %s\n", filename);
-    return false;
-  }
-  uint32 hdr[2] = { RTL_SAV_MAGIC, RTL_SAV_VERSION };
-  bool header_ok = fwrite(hdr, sizeof(hdr), 1, f) == 1;
-  RtlApuLock();
-  FileSli fs = { { &file_sli_func }, f, true, !header_ok };
-  if (header_ok) {
-    snes_saveload_set_version(RTL_SAV_VERSION);
-    snes_saveload(g_snes, &fs.base);
-  }
-  /* v5: game-specific chunk (task-slot resume contexts etc.). Streamed
-   * through the same FileSli so the format stays one linear blob. */
-  if (g_rtl_game_info && g_rtl_game_info->state_save_extra)
-    g_rtl_game_info->state_save_extra(&fs.base);
-  if (header_ok) rtl_write_msu1_trailer(&fs.base);
-  RtlApuUnlock();
-  if (fs.error) printf("Save write error: %s\n", filename);
-  bool close_ok = fclose(f) == 0;
-  return !fs.error && close_ok;
+  /* Into memory first (counted, as game extensions may hold a runtime-sized
+   * actor roster), then onto the disk in one step: a failed or interrupted
+   * write leaves the slot's old state whole. */
+  const size_t capacity = RtlSaveSnapshotFileBytes(NULL, 0);
+  void *bytes = capacity ? malloc(capacity) : NULL;
+  const size_t size = bytes ? RtlSaveSnapshotFileBytes(bytes, capacity) : 0;
+  const bool ok = size && recomp_atomic_file_store(filename, bytes, size);
+  if (!ok) printf("Save write error: %s\n", filename);
+  free(bytes);
+  return ok;
 }
 
 static bool rtl_load_snapshot_memory(const void *data, size_t size, bool user_file,
                                      bool local);
 
+/* RtlStateLoadCount / RtlStateLoadSource (common_rtl.h). */
+enum { kRtlStateLoadUnnoted = -0x7FFF };
+static int s_load_source_note = kRtlStateLoadUnnoted;
+static int s_loading_source = kRtlStateLoadFile;
+static int s_last_load_source = kRtlStateLoadFile;
+static uint64_t s_state_loads;
+void RtlNoteStateLoadSource(int source) { s_load_source_note = source; }
+uint64_t RtlStateLoadCount(void) { return s_state_loads; }
+int RtlStateLoadSource(void) { return s_last_load_source; }
+static void rtl_take_load_source(int unnoted) {
+  s_loading_source = s_load_source_note == kRtlStateLoadUnnoted
+      ? unnoted : s_load_source_note;
+  s_load_source_note = kRtlStateLoadUnnoted;
+}
+
 bool RtlLoadSnapshot(const char *filename) {
+  rtl_take_load_source(kRtlStateLoadFile);
   if (g_rtl_game_info && g_rtl_game_info->snapshot_allowed &&
       !g_rtl_game_info->snapshot_allowed()) return false;
   FILE *f = fopen(filename, "rb");
@@ -1297,6 +1391,10 @@ size_t RtlSaveSnapshotToMemory(void *data, size_t capacity) {
   return rtl_save_snapshot_memory(data, capacity, false, false);
 }
 
+size_t RtlSaveSnapshotFileBytes(void *data, size_t capacity) {
+  return rtl_save_snapshot_memory(data, capacity, true, false);
+}
+
 /* For a blob that never leaves the process: the guard envelope without its
  * CRC, loadable only by RtlLoadSnapshotFromMemoryLocal. */
 size_t RtlSaveSnapshotToMemoryLocal(void *data, size_t capacity) {
@@ -1336,12 +1434,78 @@ static bool s_rollback_save;
 bool RtlIsRollbackSave(void) {return s_rollback_save;}
 
 bool RtlLoadSnapshotFromMemory(const void *data, size_t size) {
+  rtl_take_load_source(kRtlStateLoadOther);
   return rtl_load_snapshot_memory(data, size, false, false);
 }
 
 bool RtlLoadSnapshotFromMemoryLocal(const void *data, size_t size) {
+  rtl_take_load_source(kRtlStateLoadOther);
   return rtl_load_snapshot_memory(data, size, false, true);
 }
+
+/* RtlGameInfo.battery_has_save (common_cpu_infra.h): the battery save to put
+ * back after this load, or NULL when the state's own copy is to stay. */
+static uint8 *battery_keep_before_load(void) {
+  if (s_rollback_load || s_loading_source < 0 || !g_sram || g_sram_size <= 0 ||
+      !g_rtl_game_info || !g_rtl_game_info->battery_has_save ||
+      !g_rtl_game_info->battery_has_save(g_sram, (size_t)g_sram_size)) return NULL;
+  uint8 *kept = malloc((size_t)g_sram_size);
+  if (kept) memcpy(kept, g_sram, (size_t)g_sram_size);
+  else fprintf(stderr, "[saves] out of memory: the state's battery save is used\n");
+  return kept;
+}
+static void battery_keep_after_load(uint8 *kept) {
+  if (!kept) return;
+  if (memcmp(g_sram, kept, (size_t)g_sram_size) != 0) {
+    memcpy(g_sram, kept, (size_t)g_sram_size);
+    fprintf(stderr, "[saves] the state holds another battery save; the in-game saves were kept\n");
+  }
+  free(kept);
+}
+
+/* What v20 added after the PPU ports: the MDMAEN request and its four clocks. */
+#define RTL_V20_DMA_BYTES (1u + 4u * sizeof(uint64_t))
+_Static_assert(RTL_SAV_VERSION == 20u,
+               "rtl_upgrade_v19 makes a v20 state: extend it for the new layout");
+
+/* A v19 state in the v20 layout, or NULL. A v19 machine ran a general DMA at
+ * the write that asked for it, so none is ever waiting: the added fields are
+ * zero. v20 also keeps the two vertical mosaic counters in bytes that were
+ * padding of the PPU ports; the PPU sets both again on the next picture. The
+ * caller frees the result; *size becomes its size. */
+static uint8 *rtl_upgrade_v19(const void *data, size_t *size) {
+  size_t clock_at = SIZE_MAX;
+  MemorySli count = {{&memory_sli_func}, NULL, 0, sizeof(uint32)*2, true, false};
+  count.locate = &g_snes->dmaGrantClock;
+  count.locate_size = sizeof g_snes->dmaGrantClock;
+  count.locate_offset = &clock_at;
+  RtlApuLock();
+  uint32 previous = snes_saveload_get_version();
+  bool e = g_snes->cpu->e;  /* cleared by the serializer, also when counting */
+  snes_saveload_set_version(RTL_SAV_VERSION);
+  snes_saveload(g_snes, &count.base);
+  snes_saveload_set_version(previous);
+  g_snes->cpu->e = e;
+  RtlApuUnlock();
+  if (count.error || clock_at == SIZE_MAX) return NULL;
+  const size_t at = clock_at - 1;  /* the request mask comes first */
+  if (at < sizeof(PpuRollbackResidue) || *size < at ||
+      *size > RTL_SAV_MAX_SIZE - RTL_V20_DMA_BYTES) return NULL;
+  uint8 *made = malloc(*size + RTL_V20_DMA_BYTES);
+  if (!made) return NULL;
+  memcpy(made, data, at);
+  memset(made + at, 0, RTL_V20_DMA_BYTES);
+  memcpy(made + at + RTL_V20_DMA_BYTES, (const uint8 *)data + at, *size - at);
+  uint8 *ports = made + at - sizeof(PpuRollbackResidue);
+  ports[offsetof(PpuRollbackResidue, mosaicVcounter)] = 0;
+  ports[offsetof(PpuRollbackResidue, mosaicVoffset)] = 0;
+  const uint32 version = RTL_SAV_VERSION;
+  memcpy(made + sizeof(uint32), &version, sizeof version);
+  *size += RTL_V20_DMA_BYTES;
+  return made;
+}
+
+static bool rtl_load_snapshot_payload(const void *data, size_t size, bool user_file);
 
 static bool rtl_load_snapshot_memory(const void *data, size_t size, bool user_file,
                                      bool local) {
@@ -1355,13 +1519,28 @@ static bool rtl_load_snapshot_memory(const void *data, size_t size, bool user_fi
   if (!data || size < sizeof(uint32) * 2) return false;
   uint32 hdr[2];
   memcpy(hdr, data, sizeof hdr);
-  if (hdr[0] != RTL_SAV_MAGIC || hdr[1] < RTL_SAV_VERSION_MIN ||
-      hdr[1] > RTL_SAV_VERSION ||
+  if (hdr[0] != RTL_SAV_MAGIC ||
       (g_rtl_game_info && hdr[1] < g_rtl_game_info->minimum_state_version))
     return false;
+  if (hdr[1] == RTL_SAV_VERSION_V19 && !local) {
+    uint8 *made = rtl_upgrade_v19(data, &size);
+    bool ok = made && rtl_load_snapshot_payload(made, size, user_file);
+    if (ok) fprintf(stderr, "[saves] state from an earlier version (layout 19) loaded\n");
+    free(made);
+    return ok;
+  }
+  if (hdr[1] < RTL_SAV_VERSION_MIN || hdr[1] > RTL_SAV_VERSION) return false;
+  return rtl_load_snapshot_payload(data, size, user_file);
+}
+
+/* The unwrapped stream, in the current layout. */
+static bool rtl_load_snapshot_payload(const void *data, size_t size, bool user_file) {
+  uint32 hdr[2];
+  memcpy(hdr, data, sizeof hdr);
   /* Drop an MSU-1 trailer before anything measures the payload. */
   size_t msu1_size = 0;
   const uint8 *msu1_image = rtl_split_msu1_trailer(data, &size, &msu1_size);
+  if (msu1_image && !msu1_state_valid(msu1_image, msu1_size)) return false;
 
   /* Keep the title preflight outside the APU lock: existing hooks use the
    * public guest-layout query, which acquires that lock itself. */
@@ -1382,7 +1561,9 @@ static bool rtl_load_snapshot_memory(const void *data, size_t size, bool user_fi
     { &memory_sli_func, &memory_sli_peek }, (uint8 *)data, size, sizeof hdr, false, false
   };
   snes_saveload_set_version(hdr[1]);
+  uint8 *battery = battery_keep_before_load();
   snes_saveload(g_snes, &memory.base);
+  battery_keep_after_load(battery);
   /* Match file load: only consume a game chunk when trailing bytes remain.
    * Always calling state_load_extra at EOF zero-fills the chunk (short-read
    * sets error on MemorySli, but games that memset-then-read still see
@@ -1396,6 +1577,11 @@ static bool rtl_load_snapshot_memory(const void *data, size_t size, bool user_fi
     rtl_reset_audio_delivery();
   RtlApuUnlock();
   if (memory.error) return false;
+  if (g_snes && g_snes->cart) {
+    cx4_state_restored(g_snes->cart->cx4);
+    superfx_state_restored(g_snes->cart->superfx);
+  }
+  snes_rebase_master_clock(g_snes, g_cpu.master_cycles);
   if (user_file && !s_rollback_load) {
     if (msu1_image) {
       if (!msu1_load_state(msu1_image, msu1_size)) msu1_state_absent();
@@ -1403,8 +1589,6 @@ static bool rtl_load_snapshot_memory(const void *data, size_t size, bool user_fi
       msu1_state_absent();
     }
   }
-  g_snes->beamMasterLast = g_cpu.master_cycles;
-  g_snes->irqMatchMaster = 0; /* host timing: a pending match counts as long past */
   if(!s_rollback_load) snes_mod_audio_stop_all();
   PpuResetWidescreenOamHistory(g_snes->ppu);
   /* Every load, rollback corrections included (RtlStateGeneration ignores
@@ -1413,6 +1597,10 @@ static bool rtl_load_snapshot_memory(const void *data, size_t size, bool user_fi
   if (g_rtl_game_info && g_rtl_game_info->on_state_loaded)
     g_rtl_game_info->on_state_loaded(hdr[1]);
   ++s_state_generation;
+  if (!s_rollback_load) {
+    ++s_state_loads;
+    s_last_load_source = s_loading_source;
+  }
   return true;
 }
 
@@ -1421,7 +1609,10 @@ static bool rtl_load_snapshot_memory(const void *data, size_t size, bool user_fi
  */
 
 #define RTL_RB_RESIDUE_MAGIC 0x53524252u /* 'RBRS' */
-#define RTL_RB_RESIDUE_VERSION 9u
+#define RTL_RB_RESIDUE_VERSION 11u
+/* v10 is v11 without the mosaic counters, in what was padding then. A state
+ * file may hold one (rtl_upgrade_v19); a rollback never does. */
+#define RTL_RB_RESIDUE_VERSION_V10 10u
 
 typedef struct RtlRollbackResidue {
   uint32 magic;
@@ -1640,12 +1831,13 @@ static void rtl_rb_residue_capture(RtlRollbackResidue *r) {
 }
 
 static void rtl_rb_residue_apply(const RtlRollbackResidue *r) {
+  InterpExecutionObserveCpu();
   uint8 *ram_ptr = g_cpu.ram;
   g_cpu = r->cpu;
+  InterpExecutionRebaseCpu();
   g_cpu.ram = ram_ptr; /* host pointer, not simulation state */
   apu_port_sched_restore(g_snes->apu, &r->apu_port);
   g_snes->beamMasterLast = r->beam_master_last;
-  g_snes->irqMatchMaster = 0; /* host timing: a pending match counts as long past */
   snes_frame_counter = r->frame_counter;
   rtl_apu_pace_resync_set(r->apu_pace_cycles_estimate, r->apu_last_sync_cycles,
                           r->apu_last_sync_master, r->apu_frame_start_master,
@@ -1714,6 +1906,10 @@ bool RtlGuestScopeRun(RtlGuestScopeCallback callback, void *context,
     *g_snes->dma = dma;
     *g_ppu = *ppu;
     rtl_rb_residue_apply(&residue);
+    if (!memory.error && g_snes && g_snes->cart) {
+      cx4_state_restored(g_snes->cart->cx4);
+      superfx_state_restored(g_snes->cart->superfx);
+    }
     if (memory.error) ok = false;
   }
   snes_saveload_set_version(old_version);
@@ -1835,9 +2031,6 @@ void RtlOracleSpeculative(bool on) {
 }
 
 static bool s_loaded_execution_valid;
-/* A v6 savestate predates apu_frame_clock; it loads with the live clock, as
- * every savestate did before v7. */
-static bool s_loaded_execution_keeps_clock;
 
 size_t RtlExecutionStateSize(void) {
   return sizeof(uint32) + sizeof(RtlRollbackResidue) +
@@ -1855,7 +2048,8 @@ bool RtlExecutionStateValid(const void *data, size_t size) {
   /* Check the bool representation through bytes before reading that member. */
   const uint8 *raw = (const uint8 *)&r.apu_port;
   if (raw[offsetof(ApuPortSched, timeValid)] > 1 ||
-      r.magic != RTL_RB_RESIDUE_MAGIC || r.version != RTL_RB_RESIDUE_VERSION ||
+      r.magic != RTL_RB_RESIDUE_MAGIC ||
+      (r.version != RTL_RB_RESIDUE_VERSION && r.version != RTL_RB_RESIDUE_VERSION_V10) ||
       r.cpu.ram != NULL || r.cpu.m_flag > 1 || r.cpu.x_flag > 1 ||
       r.cpu.emulation > 1 || r.cpu._flag_N > 1 || r.cpu._flag_V > 1 ||
       r.cpu._flag_Z > 1 || r.cpu._flag_C > 1 || r.cpu._flag_I > 1 ||
@@ -1889,21 +2083,22 @@ bool RtlLoadExecutionState(SaveLoadInfo *sli) {
   uint32 size = 0;
   s_loaded_execution_valid = false;
   sli->func(sli, &size, sizeof(size));
-  const uint32 v6_size = (uint32)offsetof(RtlRollbackResidue, apu_frame_clock);
-  if (size != sizeof(s_loaded_execution) && size != v6_size) return false;
+  if (size != sizeof(s_loaded_execution)) return false;
   memset(&s_loaded_execution, 0, sizeof(s_loaded_execution));
   sli->func(sli, &s_loaded_execution, size);
+  if (s_loaded_execution.version == RTL_RB_RESIDUE_VERSION_V10) {
+    s_loaded_execution.ppu_rb.mosaicVcounter = 0;
+    s_loaded_execution.ppu_rb.mosaicVoffset = 0;
+    s_loaded_execution.version = RTL_RB_RESIDUE_VERSION;
+  }
   cx4_saveload_clock(g_snes->cart->cx4, sli);
   dsp1_saveload_clock(g_snes->cart->dsp1, sli);
-  s_loaded_execution_keeps_clock = size == v6_size;
   return s_loaded_execution_valid =
       s_loaded_execution.magic == RTL_RB_RESIDUE_MAGIC &&
-      s_loaded_execution.version == (s_loaded_execution_keeps_clock ? 6u : RTL_RB_RESIDUE_VERSION);
+      s_loaded_execution.version == RTL_RB_RESIDUE_VERSION;
 }
 
 void RtlApplyExecutionState(void) {
-  if (s_loaded_execution_valid && s_loaded_execution_keeps_clock)
-    s_loaded_execution.apu_frame_clock = g_apu_frame_clock;
   if (s_loaded_execution_valid) rtl_rb_residue_apply(&s_loaded_execution);
   s_loaded_execution_valid = false;
 }
@@ -2106,10 +2301,12 @@ void RtlSaveLoad(int cmd, int slot) {
    * needs to distinguish them without the user remembering. */
   host_report_breadcrumb("savestate %s: %s",
       cmd == kSaveLoad_Save ? "save" : "load", name);
-  if (cmd == kSaveLoad_Save)
+  if (cmd == kSaveLoad_Save) {
     RtlSaveSnapshot(name);
-  else
+  } else {
+    RtlNoteStateLoadSource(slot);
     RtlLoadSnapshot(name);
+  }
 }
 
 
@@ -2144,6 +2341,7 @@ uint8 *RomPtr(uint32_t addr) {
       ? cart_getRomPtr(g_snes->cart, bank, lo) : NULL;
   if (bank == 0x7e || bank == 0x7f || !mapped) {
     if (!g_fail) {
+      /* SNESRECOMP_OFFRAILS_STDERR=1: print one stderr line (address, PB/DB/S, function) on the first off-rails ROM-pointer access; unset or 0 = silent. */
       const char *verbose = getenv("SNESRECOMP_OFFRAILS_STDERR");
       if (verbose && verbose[0] && verbose[0] != '0') {
         extern const char *g_last_recomp_func;
@@ -2176,15 +2374,29 @@ uint8 *RomPtr(uint32_t addr) {
  * interpreter has settled by then and this adds nothing. Not inside a guest
  * scope, whose clock the ordinary settlement leaves alone too. */
 static void rtl_settle_refresh_for_access(void) {
-  /* Only with refresh charged at the beam (SNESRECOMP_REFRESH_AT_BEAM / the
-   * master-clock timeline): the phase-accumulated default keeps settling
-   * refresh where it always has. */
-  if (g_snes && !s_guest_scope_active && !snes_refresh_is_settled() && snes_refresh_at_beam())
-    snes_refresh_charge();
+  if (g_snes && !s_guest_scope_active && !snes_refresh_is_settled()) snes_refresh_charge();
 }
 
 static int _writereg_ppu_count = 0;
 static int _writereg_dma_count = 0;
+/* The S-CPU clock an SA-1 window access ($2200-$23FF, I-RAM $3000-$37FF:
+ * 6-clock bus cycles) meets the SA-1 at: a read 2 clocks into its bus cycle,
+ * a write at its end, as on hardware (bsnes syncs the coprocessors at those
+ * points). The interpreter knows where in the instruction the access falls;
+ * elsewhere, and in the hybrid SA-1 model, the CPU's clock as it stands.
+ * A DRAM refresh point from the instruction's start up to the access stalls
+ * the CPU before the access, so the SA-1 sees it 40 clocks later; the CPU's
+ * clock pays for that stall only when the instruction ends. */
+static uint64_t sa1_cpu_access_clock(uint16 reg, bool write) {
+  extern uint32_t interp_bridge_access_lead(uint16_t adr, uint32_t fallback);
+  if (sa1_timing_is_hybrid()) return g_cpu.master_cycles;
+  uint32_t lead = interp_bridge_access_lead(reg, 0xffffffffu);
+  if (lead == 0xffffffffu) return g_cpu.master_cycles;
+  if (write) lead += 4u;
+  const uint64_t start = g_cpu.master_cycles;
+  return start + lead + snes_refresh_stall(g_snes, start, lead);
+}
+
 void WriteReg(uint16 reg, uint8 value) {
   /* Register state (IRQ timers and enables, NMITIMEN, DMA) feeds the timing
    * horizon, and this sync may not move the beam: the interpreter calls in at
@@ -2219,14 +2431,14 @@ void WriteReg(uint16 reg, uint8 value) {
   if (g_snes && cart_has_sa1(g_snes->cart) &&
       ((reg >= 0x2200 && reg < 0x2400) ||
        (reg >= 0x3000 && reg < 0x3800))) {
-    cart_sync_coprocessors(g_snes->cart, g_cpu.master_cycles);
+    cart_sync_coprocessors(g_snes->cart, sa1_cpu_access_clock(reg, true));
     cart_write(g_snes->cart, 0, reg, value);
     debug_server_on_reg_write(reg, value);
     return;
   }
   if (reg >= 0x2000 && reg < 0x2008) {
     if (s_guest_scope_active) return;
-    if (msu1_enabled()) msu1_write(reg, value);
+    if (msu1_guest_port()) msu1_write(reg, value);
     debug_server_on_reg_write(reg, value);
     return;
   }
@@ -2282,11 +2494,11 @@ uint8 ReadRegOpenBus(uint16 reg, uint8 open_bus) {
   if (g_snes && cart_has_sa1(g_snes->cart) &&
       ((reg >= 0x2200 && reg < 0x2400) ||
        (reg >= 0x3000 && reg < 0x3800))) {
-    cart_sync_coprocessors(g_snes->cart, g_cpu.master_cycles);
+    cart_sync_coprocessors(g_snes->cart, sa1_cpu_access_clock(reg, false));
     return sa1_cpu_read(g_snes->cart->sa1, 0, reg, open_bus);
   }
   if (reg >= 0x2000 && reg < 0x2008) {
-    return !s_guest_scope_active && msu1_enabled() ? msu1_read(reg) : open_bus;
+    return !s_guest_scope_active && msu1_guest_port() ? msu1_read(reg) : open_bus;
   }
   /* The beam at the instruction's start, where the interpreter leaves it
    * (it syncs after every opcode): the H/V latch, PPU reads during rendering
@@ -2379,10 +2591,7 @@ void WriteRegWord(uint16 reg, uint16 value) {
      * syncs the beam, applies VMAIN's increment and address remap, and goes
      * through ppu_write, so both bytes reach the raster journal. A word
      * written straight into VRAM reached live memory but not the field's
-     * replay: the picture showed it one field late. The old word fast path
-     * also skipped VMAIN's remap: Final Fantasy Mystic Quest's font blitter
-     * ($00:8E54, VMAIN=$88, remap mode 2) built the save screen's font
-     * unremapped. */
+     * replay: the picture showed it one field late. */
     WriteReg(0x2118, (uint8)value);
     WriteReg(0x2119, (uint8)(value >> 8));
     return;
@@ -2660,6 +2869,7 @@ static bool rtl_run_apu_to_guest_cycle_locked(uint64_t target) {
  * runs the SPC through the last cycle whose writes it sees. */
 static void rtl_apu_master_sync_locked(void) {
   { static long long watch = -2;
+    /* SNESRECOMP_SYNC_WATCH=N: log APU master-clock syncs within 200 master clocks of CPU master cycle N to stderr. */
     if (watch == -2) { const char *e = getenv("SNESRECOMP_SYNC_WATCH"); watch = e ? atoll(e) : -1; }
     if (watch >= 0 && (long long)g_cpu.master_cycles >= watch - 200 && (long long)g_cpu.master_cycles <= watch + 200)
       fprintf(stderr, "[sync] master=%llu portClock=%llu last=%llu out0=%02X pc=%04X\n",
@@ -2671,11 +2881,11 @@ static void rtl_apu_master_sync_locked(void) {
   g_snes->apu->holdTarget = rtl_apu_read_last();
 }
 
-/* The same at a frame end: guest time is the master clock, so there is no
- * minimum frame of SPC time. */
+/* The same at a frame end. RtlRunFrame has already included any render-owned
+ * idle tail in master time; do not add another frame budget here. */
 static void rtl_apu_master_frame_end_locked(void) {
   if (g_extended_frame_timing)
-    (void)rtl_apu_clock_finish(&g_apu_frame_clock, g_cpu.master_cycles);
+    (void)rtl_finish_apu_frame_clock();
   if (!apu_runThroughCycle(g_snes->apu, rtl_apu_read_last(), 1u << 24))
     fprintf(stderr, "[apu] frame-boundary master-clock sync timed out\n");
 }
@@ -2897,7 +3107,7 @@ static void rtl_sync_apu_frame_boundary(void) {
    * boundary after the completed frame; adding its stale within-frame master
    * offset here would count the frame body twice. */
   uint64_t boundary = g_extended_frame_timing
-      ? rtl_apu_clock_finish(&g_apu_frame_clock, g_cpu.master_cycles)
+      ? rtl_finish_apu_frame_clock()
       : (uint64_t)snes_frame_counter * RTL_APU_CYCLES_PER_FRAME;
   /* An NMI-disabled loader can consume many video periods in one host
    * iteration (SM's unpause restoration takes 42-44 on the original ROM).
@@ -2951,298 +3161,254 @@ void RtlAudioWaitForConsumer(void) {
 }
 
 void RtlAudioSetFastForward(bool active) {
-  if (!active && !g_audio_fast_forward && g_audio_recovery_frames == 0)
-    return;
+  if (active == g_audio_fast_forward) return;
   RtlApuLock();
-  if (active && !g_audio_fast_forward) {
-    /* A new fast-forward interval supersedes the prior continuity ramp. */
-    g_audio_recovery_frames = 0;
-    g_audio_recovery_remaining = 0;
-  } else if (!active && g_audio_fast_forward) {
-    g_audio_recovery_frames = 30;
-    g_audio_recovery_anchor_l = g_audio_last_output_l;
-    g_audio_recovery_anchor_r = g_audio_last_output_r;
-    g_audio_recovery_remaining = RTL_AUDIO_RECOVERY_RAMP;
-  }
-  if (!active && g_audio_recovery_frames != 0) {
-    uint32_t available = g_snes->apu->dsp->sampleWrite -
-                         g_snes->apu->dsp->sampleRead;
-    /* Preserve the consumer's startup cushion. A stage upload or starvation
-     * can re-enter priming during turbo; trimming below its threshold would
-     * prevent playback from ever restarting and perpetually renew recovery.
-     * Remove stale latency while allowing the same delivery gate to open. */
-    uint32_t discarded = dsp_trimSamples(g_snes->apu->dsp,
-                                          RTL_AUDIO_TARGET_NATIVES);
-    if (discarded != 0) {
-      audio_trace_on_fast_forward_discard(discarded,
-                                           available - discarded);
-      g_audio_recovery_anchor_l = g_audio_last_output_l;
-      g_audio_recovery_anchor_r = g_audio_last_output_r;
-      g_audio_recovery_remaining = RTL_AUDIO_RECOVERY_RAMP;
-      /* The host frame-delay clock may still be catching up after a long
-       * turbo interval. Require a full stable window after the most recent
-       * trim instead of expiring recovery after a fixed number of fast game
-       * frames. This makes release behavior independent of turbo duration. */
-      g_audio_recovery_frames = 30;
-    } else {
-      g_audio_recovery_frames--;
-    }
-  }
   g_audio_fast_forward = active;
   RtlApuUnlock();
 }
 
-/* ---- Native-rate delivery with an occupancy servo ----------------------
+/* ---- Host audio delivery ------------------------------------------------
  *
  * Two independent clocks meet here and nowhere else: the guest produces
- * exactly 534 natives per emulated frame (RTL_APU_CYCLES_PER_FRAME / 32,
- * paced by rtl_sync_apu_frame_boundary), and the host audio device drains at
- * its own crystal rate. They never agree exactly:
+ * native PCM at 32040 Hz (1.024 MHz / 32), paced by the guest frame, and the
+ * host device drains at its own crystal rate. RetroPortingToolKit's
+ * recomp-audio-core owns the bridge between them: polyphase resampling to the
+ * output rate, the bounded ring, the fill servo, the startup gate and bounded
+ * stall concealment (its GBA delivery profile; the host pauses the guest for
+ * menus, rewind and netplay admission, and an unbounded loop would repeat the
+ * last audio through each pause). Synthesis stays in the S-DSP; MSU-1 and mod
+ * audio overlays are mixed at the output rate after delivery, as before.
  *
- *   - the frame loop runs at 60.0988 fps (SMK/SMRPG) or 60.000 (block hosts),
- *     or whatever vsync imposes, so production lands anywhere in the
- *     32040-32093 natives/s range;
- *   - the device consumes at the rate implied by its own clock.
+ * Every render drains the DSP's native FIFO into the bridge, so the FIFO read
+ * cursor still marks real consumption: the pre-frame-loop consumer-presence
+ * baseline, the producer backpressure and rollback's FIFO save/restore keep
+ * their meaning (what the bridge has taken has been delivered). Production is
+ * never touched; the guest frame stays the master clock.
  *
- * Left unreconciled, even a 40 natives/s imbalance walks the 8192-sample ring
- * to one end within ~3 minutes and stays there: at the full end the producer
- * drops runs (crackle, plus 256 ms of latency), at the empty end the consumer
- * starves. Both ends were observed in this family.
- *
- * So the consumer flexes. Each call we read the ring's occupancy, compare it
- * against a target cushion, and consume natives at a rate up to +/-0.5% off
- * nominal to steer occupancy back — resampling that fractional count onto the
- * exact `frames` the host asked for, with interpolation phase carried across
- * calls so block boundaries have no seam. +/-0.5% is ~8 cents, an order of
- * magnitude below the ~25 cents where pitch drift becomes noticeable, and it
- * comfortably covers every imbalance in this family (SMK's 60.0988 loop is
- * 0.165% off; 59.94 vsync is 0.1%).
- *
- * Production is deliberately NOT touched: the guest frame stays the master
- * clock. An earlier design had this callback cycle the SPC for its own
- * shortfall, which made the host's scheduling a second competing emulation
- * clock and let audio drift behind video after turbo. The consumer bending by
- * half a percent cannot become a clock.
- */
-#define RTL_AUDIO_NATIVE_RATE    32040.0 /* SPC output rate: 1.024 MHz / 32   */
-#define RTL_AUDIO_SERVO_GAIN     0.05  /* gentle: full-scale error -> 5%, clamped */
-#define RTL_AUDIO_SERVO_MAX      0.005 /* +/-0.5% == ~8 cents, inaudible        */
-/* Occupancy is sampled at callback entry, but production arrives in 534-native
- * bursts once per emulated frame, so the raw reading sawtooths by more than the
- * servo's whole proportional band (+/-160 natives). Feeding that straight in
- * slams the ratio rail-to-rail every callback — ~1% peak-to-peak pitch flutter
- * at the callback rate, which is an order of magnitude above where tape wow
- * becomes objectionable. Smooth the burst out before the servo sees it. */
-#define RTL_AUDIO_OCC_EMA        0.05
-/* Fade length for starvation edges. A hard cut to zero and back is a click at
- * both edges; 64 frames (~2 ms) is short enough to be inaudible as a gain
- * change but long enough to remove the click. */
-#define RTL_AUDIO_FADE_FRAMES    64
+ * All bridge state is guarded by the APU lock. */
+#define RTL_AUDIO_NATIVE_RATE 32040.0
+/* Startup/refill cushion: four 534-native frames (~67 ms). */
+#define RTL_AUDIO_TARGET_MS (2136.0 * 1000.0 / RTL_AUDIO_NATIVE_RATE)
+/* Holds a full DSP FIFO (8192 natives, 256 ms) without an overflow drop. */
+#define RTL_AUDIO_RING_MS 320.0
+/* A stall that outlasted the bounded concealment and drained the bridge
+ * restarts it behind a full cushion, instead of playing each new frame as it
+ * arrives and starving again between frames. */
+#define RTL_AUDIO_DRAINED_MS 12.0
+/* A pace change up to this share is left to the bridge's fill servo (+/-0.5%):
+ * a 60.000 Hz refresh lock is -0.16%, and rebuilding for it would cost a
+ * silent cushion every time the lock engages or lets go. */
+#define RTL_AUDIO_PACE_SLACK 0.0025
 
-static double s_render_phase;      /* fractional native position, carried over */
-static int16 s_render_hold_l;      /* last native delivered — fade anchor and  */
-static int16 s_render_hold_r;      /* interpolation partner across calls       */
-static int s_render_starved;       /* in a starvation episode (drives fade-in) */
-static int s_render_fade_pos;      /* fade-in progress, carried across calls   */
-static double s_render_occ_ema = -1.0; /* burst-filtered occupancy, -1 = unset */
-static bool s_render_priming = true;
-static int s_render_fade_out;
-
-/* Delivery state belongs to the host clock, not to a guest snapshot. Reset
- * under the APU lock when the guest queue is replaced, and rebuild the same
- * cushion that the ordinary clock-drift servo targets. Never run the SPC to
- * fill it: only completed guest frames may produce the missing samples. */
-static void rtl_reset_audio_delivery(void) {
-  s_render_phase = 0;
-  s_render_occ_ema = -1.0;
-  s_render_priming = true;
-  s_render_starved = 1;
-  s_render_fade_pos = 0;
-  s_render_fade_out = RTL_AUDIO_FADE_FRAMES;
-}
-
-static void rtl_render_wait(int16 *out, int frames) {
-  for (int i = 0; i < frames; ++i) {
-    int weight = s_render_fade_out > 0 ? --s_render_fade_out : 0;
-    out[i*2] = (int16)((int32_t)s_render_hold_l * weight / RTL_AUDIO_FADE_FRAMES);
-    out[i*2+1] = (int16)((int32_t)s_render_hold_r * weight / RTL_AUDIO_FADE_FRAMES);
-  }
-  if (!s_render_fade_out) s_render_hold_l = s_render_hold_r = 0;
-}
+static recomp_audio *s_audio_bridge;
+static double s_audio_bridge_rate;
 /* Host output rate. Defaults to the native rate, so a host that never calls
- * RtlSetAudioOutputRate behaves exactly as if no conversion were needed —
- * which is correct for every shipped default config, all of which open the
- * device at 32040 (or 32000, inside the servo's range). */
+ * RtlSetAudioOutputRate receives native-rate PCM. */
 static double s_render_output_rate = RTL_AUDIO_NATIVE_RATE;
+static double s_render_pace_scale = 1.0;
+static double s_audio_bridge_pace;
+static bool s_audio_bridge_primed;
+static bool s_audio_bridge_failed;
+static uint64_t s_audio_bridge_underruns;
+static uint64_t s_audio_bridge_recoveries;
+static uint64_t s_audio_bridge_fast_forward_drops;
+static rab_stats s_audio_bridge_past; /* counters from bridge runs before the last reset */
+static int16 s_audio_drain[DSP_SAMPLE_RING * 2];
 
-/* Tell the consumer what rate the host actually opened the device at.
+static void rtl_audio_bridge_accumulate(void) {
+  if (!s_audio_bridge) return;
+  rab_stats now;
+  recomp_audio_stats(s_audio_bridge, &now);
+  s_audio_bridge_past.pushed_frames += now.pushed_frames;
+  s_audio_bridge_past.pulled_frames += now.pulled_frames;
+  s_audio_bridge_past.underrun_events += now.underrun_events;
+  s_audio_bridge_past.overflow_drops += now.overflow_drops;
+  s_audio_bridge_past.stretch_frames += now.stretch_frames;
+  s_audio_bridge_past.stretch_events += now.stretch_events;
+}
+
+/* Restart delivery behind a fresh startup cushion. Under the APU lock. */
+static void rtl_reset_audio_delivery(void) {
+  if (s_audio_bridge) {
+    rtl_audio_bridge_accumulate();
+    recomp_audio_reset(s_audio_bridge);
+  }
+  s_audio_bridge_primed = false;
+  s_audio_bridge_underruns = 0;
+}
+
+void RtlAudioResetDelivery(void) {
+  RtlApuLock();
+  rtl_reset_audio_delivery();
+  RtlApuUnlock();
+}
+
+static bool rtl_audio_bridge_ready(void) {
+  if (s_audio_bridge && s_audio_bridge_rate == s_render_output_rate &&
+      fabs(s_render_pace_scale / s_audio_bridge_pace - 1.0) <= RTL_AUDIO_PACE_SLACK)
+    return true;
+  if (s_audio_bridge) {
+    rtl_audio_bridge_accumulate();
+    recomp_audio_destroy(s_audio_bridge);
+    s_audio_bridge = NULL;
+  }
+  rab_config config;
+  rab_config_defaults(&config);
+  config.delivery_profile = RECOMP_AUDIO_GBA;
+  config.channels = 2;
+  config.source_rate = RTL_AUDIO_NATIVE_RATE * s_render_pace_scale;
+  config.host_rate = s_render_output_rate;
+  config.target_ms = RTL_AUDIO_TARGET_MS;
+  config.ring_ms = RTL_AUDIO_RING_MS;
+  s_audio_bridge = recomp_audio_create(&config);
+  if (!s_audio_bridge) {
+    if (!s_audio_bridge_failed)
+      fprintf(stderr, "[audio] cannot create the audio bridge for %.0f -> %.0f Hz\n",
+              RTL_AUDIO_NATIVE_RATE, s_render_output_rate);
+    s_audio_bridge_failed = true;
+    return false;
+  }
+  s_audio_bridge_rate = s_render_output_rate;
+  s_audio_bridge_pace = s_render_pace_scale;
+  s_audio_bridge_primed = false;
+  s_audio_bridge_underruns = 0;
+  return true;
+}
+
+/* Tell delivery what rate the host actually opened the device at.
  *
- * This is not optional bookkeeping: the retired fixed-534-block path did the
- * 32040 -> device-rate conversion as a side effect of its sample-and-hold, so
- * removing it removed the only rate conversion in the chain. Every host whose
- * AudioFreq is user-configurable (all the Family A hosts accept 11025-48000)
- * must report the obtained rate here, or a user who sets 44100 gets audio
- * consumed 37% too fast — permanent starvation plus a 5.5-semitone pitch error.
- *
- * Called once from host audio init, before the device is unpaused and hence
- * before any callback can run, so no lock is needed. */
+ * Every host whose AudioFreq is user-configurable (all the Family A hosts
+ * accept 11025-48000) must report the obtained rate here, or a user who sets
+ * 44100 gets audio consumed 37% too fast. Called from host audio init before
+ * the device is unpaused; the bridge is (re)built under the APU lock on the
+ * next render. */
 void RtlSetAudioOutputRate(int freq) {
   if (freq >= 8000 && freq <= 192000)
     s_render_output_rate = (double)freq;
 }
 
-/* Accessor for other consumers that must resample onto the same device rate
- * as rtl_render_native (e.g. msu1_mix's 44.1 kHz track -> device-rate
- * conversion in snes/msu1.c). Declared extern locally there rather than
- * pulled in through a header, matching this file's existing convention for
- * small cross-module hooks (see msu1.c's RtlApuLock/RtlApuUnlock externs). */
+/* The rate MSU-1 and mod audio overlays mix at (snes/msu1.c). */
 double RtlAudioOutputRate(void) {
   return s_render_output_rate;
 }
 
-static void rtl_render_native(Dsp *dsp, int16 *out, int frames) {
-  if (frames <= 0) return;
+/* The rate the guest is produced at, as a share of nominal, for a host that
+ * deliberately paces it off its nominal rate (a display refresh lock). Under
+ * the APU lock; a change past RTL_AUDIO_PACE_SLACK rebuilds the bridge on the
+ * next render. */
+void RtlAudioSetPaceScale(double scale) {
+  if (isnan(scale)) scale = 1.0;
+  else if (scale < 0.25) scale = 0.25;
+  else if (scale > 4) scale = 4;
+  if (g_snes && g_snes->apu) RtlApuLock();
+  s_render_pace_scale = scale;
+  if (g_snes && g_snes->apu) RtlApuUnlock();
+}
+
+uint32_t RtlAudioQueuedNatives(void) {
+  uint32_t queued = g_snes && g_snes->apu ? dsp_available(g_snes->apu->dsp) : 0;
+  if (s_audio_bridge)
+    queued += (uint32_t)(recomp_audio_fill_ms(s_audio_bridge) *
+                         RTL_AUDIO_NATIVE_RATE / 1000.0);
+  return queued;
+}
+
+/* Move the queued natives into the bridge. During fast-forward only the
+ * newest natives that fit the startup cushion enter it, so turbo plays
+ * current audio and leaves no stale latency behind when it ends. */
+static void rtl_audio_drain_natives(Dsp *dsp) {
   uint32_t available = dsp_available(dsp);
-
-  if (s_render_priming) {
-    if (available < RTL_AUDIO_TARGET_NATIVES || s_render_fade_out) {
-      rtl_render_wait(out, frames);
-      audio_trace_on_output_priming(available);
-      return;
-    }
-    s_render_priming = false;
-    s_render_occ_ema = (double)available;
-    s_render_starved = 1;
-    s_render_fade_pos = 0;
-  }
-
-  /* Servo: steer ring occupancy toward the target cushion, on top of the fixed
-   * native->device rate conversion. */
-  if (s_render_occ_ema < 0.0) s_render_occ_ema = (double)available;
-  else s_render_occ_ema += RTL_AUDIO_OCC_EMA *
-                           ((double)available - s_render_occ_ema);
-  double err = (s_render_occ_ema - (double)RTL_AUDIO_TARGET_NATIVES) /
-               (double)RTL_AUDIO_TARGET_NATIVES;
-  double servo = 1.0 + RTL_AUDIO_SERVO_GAIN * err;
-  if (servo > 1.0 + RTL_AUDIO_SERVO_MAX) servo = 1.0 + RTL_AUDIO_SERVO_MAX;
-  if (servo < 1.0 - RTL_AUDIO_SERVO_MAX) servo = 1.0 - RTL_AUDIO_SERVO_MAX;
-  /* Natives to advance per output frame: the rate ratio, trimmed by the servo. */
-  double ratio = (RTL_AUDIO_NATIVE_RATE / s_render_output_rate) * servo;
-
-  /* Natives spanned by this request, including the carried phase. The last
-   * output frame interpolates between floor(pos) and floor(pos)+1, so one
-   * extra native must be present. */
-  double span = s_render_phase + (double)(frames - 1) * ratio;
-  uint32_t need = (uint32_t)span + 2;
-
-  int usable = frames;
-  if (available < need) {
-    /* Starving. Emit every frame we can actually source rather than blanking
-     * the whole request — the old behaviour memset the full block even when
-     * 533 perfectly good samples were queued. */
-    if (available < 2) {
-      usable = 0;
-    } else {
-      double max_span = (double)(available - 2) - s_render_phase;
-      usable = max_span <= 0.0 ? 0 : (int)(max_span / ratio) + 1;
-      if (usable > frames) usable = frames;
+  if (!available) return;
+  uint32_t got = dsp_getSamples(dsp, s_audio_drain, (int)available);
+  const int16 *first = s_audio_drain;
+  if (g_audio_fast_forward) {
+    double fill = recomp_audio_fill_ms(s_audio_bridge);
+    double room_ms = RTL_AUDIO_TARGET_MS - fill;
+    uint32_t room = room_ms > 0 ? (uint32_t)(room_ms * RTL_AUDIO_NATIVE_RATE / 1000.0) : 0;
+    if (got > room) {
+      uint32_t dropped = got - room;
+      audio_trace_on_fast_forward_discard(dropped, room);
+      s_audio_bridge_fast_forward_drops += dropped;
+      first += (size_t)dropped * 2;
+      got = room;
     }
   }
+  recomp_audio_push(s_audio_bridge, first, (int)got);
+}
 
-  for (int i = 0; i < usable; i++) {
-    double pos = s_render_phase + (double)i * ratio;
-    uint32_t idx = (uint32_t)pos;
-    double frac = pos - (double)idx;
-    int16 l0, r0, l1, r1;
-    dsp_peek(dsp, idx, &l0, &r0);
-    dsp_peek(dsp, idx + 1, &l1, &r1);
-    int16 l = (int16)((double)l0 + ((double)l1 - (double)l0) * frac);
-    int16 r = (int16)((double)r0 + ((double)r1 - (double)r0) * frac);
-    /* Fade in out of a starvation episode so the recovery edge is not a step.
-     * The fade-out below ends at silence, so this ramps 0 -> signal.
-     *
-     * Progress is carried in a static across calls rather than derived from `i`.
-     * Keyed on `i`, a recovery spread over several short callbacks restarts the
-     * ramp from zero every call — a buzz at the callback rate rather than a
-     * fade — and the flag would never clear at all if no single call ever
-     * delivered more than RTL_AUDIO_FADE_FRAMES frames, leaving every
-     * subsequent callback permanently ramped despite a healthy ring. */
-    if (s_render_starved) {
-      int32_t w = s_render_fade_pos < RTL_AUDIO_FADE_FRAMES
-                      ? s_render_fade_pos : RTL_AUDIO_FADE_FRAMES;
-      l = (int16)(((int32_t)l * w) / RTL_AUDIO_FADE_FRAMES);
-      r = (int16)(((int32_t)r * w) / RTL_AUDIO_FADE_FRAMES);
-      if (++s_render_fade_pos >= RTL_AUDIO_FADE_FRAMES) s_render_starved = 0;
+static void rtl_audio_deliver(Dsp *dsp, int16 *out, int frames) {
+  if (!rtl_audio_bridge_ready()) {
+    memset(out, 0, (size_t)frames * 2 * sizeof(int16));
+    return;
+  }
+  rtl_audio_drain_natives(dsp);
+  const double fill = recomp_audio_fill_ms(s_audio_bridge);
+  const uint32_t occupancy = (uint32_t)(fill * RTL_AUDIO_NATIVE_RATE / 1000.0);
+  /* The bridge's startup gate opens once its fill reaches the target. */
+  if (!s_audio_bridge_primed) {
+    if (fill >= RTL_AUDIO_TARGET_MS) s_audio_bridge_primed = true;
+    else audio_trace_on_output_priming(occupancy);
+  }
+  recomp_audio_pull(s_audio_bridge, out, frames);
+  rab_stats stats;
+  recomp_audio_stats(s_audio_bridge, &stats);
+  if (stats.underrun_events != s_audio_bridge_underruns) {
+    audio_trace_on_output_underflow(
+        occupancy, (uint32_t)(stats.underrun_events - s_audio_bridge_underruns));
+    s_audio_bridge_underruns = stats.underrun_events;
+    if (recomp_audio_fill_ms(s_audio_bridge) < RTL_AUDIO_DRAINED_MS) {
+      rtl_reset_audio_delivery();
+      ++s_audio_bridge_recoveries;
     }
-    out[i * 2] = l;
-    out[i * 2 + 1] = r;
-  }
-
-  if (usable > 0) {
-    s_render_hold_l = out[(usable - 1) * 2];
-    s_render_hold_r = out[(usable - 1) * 2 + 1];
-    /* Retire only the natives fully behind the new phase, so the interpolation
-     * partner for the next call stays resident. */
-    double consumed_span = s_render_phase + (double)usable * ratio;
-    uint32_t retire = (uint32_t)consumed_span;
-    dsp_advance(dsp, retire);
-    s_render_phase = consumed_span - (double)retire;
-  }
-
-  if (usable < frames) {
-    /* One fade per starvation episode, followed by a real refill. Draining
-     * each newly arriving block immediately creates repeated tiny gaps until
-     * the slow drift servo eventually rebuilds the scheduling cushion. */
-    s_render_starved = 1;
-    s_render_fade_pos = 0;
-    s_render_priming = true;
-    s_render_phase = 0;
-    s_render_fade_out = RTL_AUDIO_FADE_FRAMES;
-    audio_trace_on_output_underflow(available, (uint32_t)(frames - usable));
-    rtl_render_wait(out + usable*2, frames - usable);
   }
 }
 
 void RtlRenderAudio(int16 *audio_buffer, int samples, int channels) {
   assert(channels == 2);
-
-
+  if (samples <= 0) return;
   /* SPC state is guest-frame driven by RtlAudioSyncFrame. The host callback is
    * a consumer only: allowing it to invent SPC cycles makes its wall-clock
-   * schedule a second, competing emulation clock and is what let audio drift
-   * behind visuals after turbo. */
+   * schedule a second, competing emulation clock. */
   RtlApuLock();
-  rtl_render_native(g_snes->apu->dsp, audio_buffer, samples);
-  /* Mix MSU-1 streaming audio on top of the S-DSP block. Inert (no-op)
-   * unless a pack is armed and a track is playing. Runs under the APU
-   * lock we already hold, which serialises it against MSU register
-   * writes on the CPU thread (msu1_read/msu1_write take the same lock). */
+  rtl_audio_deliver(g_snes->apu->dsp, audio_buffer, samples);
+  /* Mix MSU-1 streaming audio on top of the delivered S-DSP block. Inert
+   * unless a pack is armed and a track is playing. Runs under the APU lock,
+   * which serialises it against MSU register writes on the CPU thread. */
   msu1_mix(audio_buffer, samples);
-  /* Overlay follows the native+MSU mix and precedes recovery fade, so trusted
-   * one-shots share the final discontinuity smoothing. */
   snes_mod_audio_mix(audio_buffer, samples,
                       (uint32_t)(RtlAudioOutputRate() + 0.5), channels);
-  for (int i = 0; i < samples && g_audio_recovery_remaining != 0; i++) {
-    uint32_t progressed = RTL_AUDIO_RECOVERY_RAMP -
-                          g_audio_recovery_remaining + 1;
-    uint32_t old_weight = RTL_AUDIO_RECOVERY_RAMP - progressed;
-    audio_buffer[i * 2] = (int16)(((int32_t)g_audio_recovery_anchor_l *
-                                   (int32_t)old_weight +
-                                   (int32_t)audio_buffer[i * 2] *
-                                   (int32_t)progressed) /
-                                  (int32_t)RTL_AUDIO_RECOVERY_RAMP);
-    audio_buffer[i * 2 + 1] = (int16)(((int32_t)g_audio_recovery_anchor_r *
-                                       (int32_t)old_weight +
-                                       (int32_t)audio_buffer[i * 2 + 1] *
-                                       (int32_t)progressed) /
-                                      (int32_t)RTL_AUDIO_RECOVERY_RAMP);
-    g_audio_recovery_remaining--;
-  }
-  if (samples > 0) {
-    g_audio_last_output_l = audio_buffer[(samples - 1) * 2];
-    g_audio_last_output_r = audio_buffer[(samples - 1) * 2 + 1];
-  }
   RtlApuUnlock();
+}
+
+int RtlAudioDeliveryStatsJson(char *out, size_t capacity) {
+  rab_stats stats = {0};
+  double fill = 0;
+  RtlApuLock();
+  const bool open = s_audio_bridge != NULL;
+  if (open) {
+    recomp_audio_stats(s_audio_bridge, &stats);
+    fill = recomp_audio_fill_ms(s_audio_bridge);
+  }
+  const rab_stats past = s_audio_bridge_past;
+  const uint64_t recoveries = s_audio_bridge_recoveries;
+  const uint64_t ff_drops = s_audio_bridge_fast_forward_drops;
+  const double rate = s_render_output_rate;
+  RtlApuUnlock();
+  return snprintf(out, capacity,
+      "{\"open\":%s,\"core\":\"recomp-audio-core\",\"profile\":\"gba\","
+      "\"source_hz\":%.0f,\"output_hz\":%.0f,\"target_ms\":%.3f,\"fill_ms\":%.3f,"
+      "\"correction\":%.6f,\"pushed_frames\":%llu,\"pulled_frames\":%llu,"
+      "\"underrun_events\":%llu,\"overflow_drops\":%llu,\"stretch_events\":%llu,"
+      "\"stretch_frames\":%llu,\"fast_forward_drops\":%llu,\"recoveries\":%llu}",
+      open ? "true" : "false", RTL_AUDIO_NATIVE_RATE, rate, RTL_AUDIO_TARGET_MS, fill,
+      stats.last_correction,
+      (unsigned long long)(past.pushed_frames + stats.pushed_frames),
+      (unsigned long long)(past.pulled_frames + stats.pulled_frames),
+      (unsigned long long)(past.underrun_events + stats.underrun_events),
+      (unsigned long long)(past.overflow_drops + stats.overflow_drops),
+      (unsigned long long)(past.stretch_events + stats.stretch_events),
+      (unsigned long long)(past.stretch_frames + stats.stretch_frames),
+      (unsigned long long)ff_drops, (unsigned long long)recoveries);
 }
 
 /* Battery-backed SRAM + savestate slots live under RtlSaveRoot() (default
@@ -3254,6 +3420,8 @@ static char s_save_root[RTL_SAVE_ROOT_MAX] = "saves";
 static char s_save_base[RTL_SAVE_ROOT_MAX] = "saves";
 static char s_save_context[RTL_SAVE_ROOT_MAX] = "saves";
 static char s_quick_save_root[RTL_SAVE_ROOT_MAX];
+static void (*s_sram_file_hook)(void);
+void RtlSetSramFileHook(void (*hook)(void)) { s_sram_file_hook = hook; }
 
 static bool save_path_safe(const char *path) {
   if (!path || !*path) return false;
@@ -3418,21 +3586,24 @@ void RtlMigrateLegacySram(const char *legacy_title) {
   FILE *in = fopen(legacy, "rb");
   if (!in) return;
   RtlEnsureSaveDir();
-  FILE *out = fopen(cur_path, "wb");
-  if (!out) { fclose(in); return; }
-  char buf[4096];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
-    fwrite(buf, 1, n, out);
+  /* Whole or not at all: from then on save.srm wins, so half a copy would hide
+   * the good file. After a failure the next start tries again. */
+  long length = -1;
+  if (fseek(in, 0, SEEK_END) == 0) length = ftell(in);
+  uint8 *bytes = length > 0 && fseek(in, 0, SEEK_SET) == 0 ? malloc((size_t)length) : NULL;
+  const int ok = bytes && fread(bytes, 1, (size_t)length, in) == (size_t)length &&
+                 RtlWriteSramImage(cur_path, bytes, (size_t)length);
+  free(bytes);
   fclose(in);
-  fclose(out);
-  fprintf(stderr, "[saves] migrated legacy %s -> %s\n", legacy, cur_path);
+  fprintf(stderr, "[saves] %s legacy %s -> %s\n", ok ? "migrated" : "could not migrate",
+          legacy, cur_path);
 }
 
 void RtlReadSram(void) {
   if (!g_sram || g_sram_size <= 0)
     return;
   char path[RTL_SAVE_PATH_MAX];
+  if (s_sram_file_hook) s_sram_file_hook();
   RtlMigrateLegacySram(g_rtl_game_info->title);
   RtlSramFilePath(path, sizeof(path));
   if (!path[0]) {
@@ -3445,56 +3616,63 @@ void RtlReadSram(void) {
       fprintf(stderr, "Error reading %s\n", path);
     fclose(f);
   }
+  if (s_sram_file_hook) s_sram_file_hook();   /* memory holds the file now */
 }
 
 int RtlWriteSramImage(const char *path, const uint8 *bytes, size_t size) {
   if (!path || !*path || (!bytes && size))
     return 0;
-  size_t length = strlen(path);
-  if (length > SIZE_MAX / 2 - 5)
-    return 0;
-  char *bak = malloc((length + 5) * 2);
-  if (!bak)
-    return 0;
-  char *tmp = bak + length + 5;
-  memcpy(bak, path, length); memcpy(bak + length, ".bak", 5);
-  memcpy(tmp, path, length); memcpy(tmp + length, ".tmp", 5);
-  /* The shared backend owns unique temporary creation, durable writes and
-   * staging publication. SNES keeps its one-revision backup/rollback policy. */
-  if (!recomp_atomic_file_store(tmp, bytes, size)) {
-    fprintf(stderr, "Unable to write %s\n", tmp);
-    free(bak);
-    return 0;
-  }
-  /* Keep exactly one previous revision. A missing current file (first save
-   * in this namespace) is not an error. */
-  remove(bak);
+  /* The file already holds these bytes: keep it, and keep the backup one
+   * revision behind it. */
+  uint8 *previous = NULL;
+  size_t previous_size = 0;
   FILE *cur = fopen(path, "rb");
   if (cur) {
+    long length = -1;
+    if (fseek(cur, 0, SEEK_END) == 0) length = ftell(cur);
+    if (length >= 0 && fseek(cur, 0, SEEK_SET) == 0)
+      previous = malloc(length ? (size_t)length : 1);
+    const int read = previous && fread(previous, 1, (size_t)length, cur) == (size_t)length;
     fclose(cur);
-    if (rename(path, bak) != 0) {
-      fprintf(stderr, "Unable to rotate %s to %s\n", path, bak);
-      remove(tmp);
-      free(bak);
+    if (!read) {
+      fprintf(stderr, "Unable to back up %s\n", path);
+      free(previous);
       return 0;
     }
+    previous_size = (size_t)length;
+    if (previous_size == size && (!size || memcmp(previous, bytes, size) == 0)) {
+      free(previous);
+      return 1;
+    }
   }
-  if (rename(tmp, path) != 0) {
-    fprintf(stderr, "Unable to publish %s\n", path);
-    /* Put the previous revision back so the namespace still has a file. */
-    rename(bak, path);
-    remove(tmp);
+  /* Both files are replaced in one step each, the backup first: whenever the
+   * process dies, `path` is a complete old or a complete new save. */
+  int ok = 1;
+  if (previous) {
+    const size_t length = strlen(path);
+    char *bak = malloc(length + 5);
+    ok = bak != NULL;
+    if (ok) {
+      memcpy(bak, path, length);
+      memcpy(bak + length, ".bak", 5);
+      ok = recomp_atomic_file_store(bak, previous, previous_size);
+    }
     free(bak);
-    return 0;
+    free(previous);
+    if (!ok) fprintf(stderr, "Unable to back up %s\n", path);
   }
-  free(bak);
-  return 1;
+  if (ok && !recomp_atomic_file_store(path, bytes, size)) {
+    fprintf(stderr, "Unable to write %s\n", path);
+    ok = 0;
+  }
+  return ok;
 }
 
 int RtlTryWriteSram(void) {
   if (!g_sram || g_sram_size <= 0)
     return 1;
   char path[RTL_SAVE_PATH_MAX];
+  if (s_sram_file_hook) s_sram_file_hook();
   RtlEnsureSaveDir();
   RtlSramFilePath(path, sizeof(path));
   if (!path[0]) {

@@ -24,7 +24,7 @@
 #include <stddef.h>
 
 /* Optional host PCM routing. Called when selecting a track, under the APU
- * lock; do not call MSU APIs from the callback. Write the full PCM filename
+ * lock; do not call MSU APIs from the callback, and do not read files in it. Write the full PCM filename
  * and return true, or return false for missing-track/SPC fallback. A NULL
  * callback restores ordinary <base>-<N>.pcm lookup. Registration survives
  * chip resets; it does not change the .msu data channel or enable the chip. */
@@ -68,9 +68,7 @@ void msu1_state_absent(void);
 
 /* Read the SNESRECOMP_MSU1 environment variable and arm the chip.
  *
- *   SNESRECOMP_MSU1 unset/empty  -> disabled, unless msu1_set_rom_path() finds
- *                               "<rom base name>.msu" beside the ROM, which
- *                               enables it with that base (auto-detect).
+ *   SNESRECOMP_MSU1 unset/empty  -> disabled unless a pack is selected.
  *   SNESRECOMP_MSU1=0|off|false|no|none -> disabled, no auto-detect.
  *   SNESRECOMP_MSU1=<file.msu> -> explicit pack file; tracks resolve beside it
  *                               as <file>-<N>.pcm. The data port reads that file.
@@ -87,9 +85,28 @@ void msu1_init(void);
  * When false, msu1_read returns 0 and msu1_write / msu1_mix are no-ops. */
 bool msu1_enabled(void);
 
+/* Whether the GUEST sees the chip at $2000-$2007 (default true). Pass false
+ * when only host code drives it through msu1_read / msu1_write, for a game
+ * with no MSU-1 driver of its own: guest reads then return open bus and guest
+ * writes go nowhere, as on the console without the chip, while the host's own
+ * calls and the audio keep working. Survives msu1_init. */
+void msu1_set_guest_port(bool connected);
+/* msu1_enabled(), and the guest's port is connected. */
+bool msu1_guest_port(void);
+
+/* Whether track files are opened and read on a thread of their own (default
+ * false: in the caller, which keeps captures and tests repeatable). With true,
+ * neither the CPU thread nor the audio callback waits for a slow disk: the ring
+ * holds about 3 seconds, and what is not read yet plays as silence without
+ * moving the playback position. The shared desktop host turns it on when it
+ * opens a sound device; a title with its own host should do the same.
+ * $2005 still answers at once: the error bit says whether the file exists. A file
+ * that exists but cannot be opened sets the bit a moment later. Survives
+ * msu1_init. Returns whether reads are in the background now. */
+bool msu1_set_background_reads(bool on);
+
 /* Supply the loaded ROM's path so an "auto" base can be derived (strips
- * the directory-preserving extension: foo/game.sfc -> foo/game). Also
- * auto-detects: with the env var unset, an existing foo/game.msu enables MSU-1.
+ * the directory-preserving extension: foo/game.sfc -> foo/game).
  * Ignored when an explicit base path was given to the env var, or on opt-out. Optional —
  * lets a game's main.c enable MSU with zero per-pack configuration. */
 void msu1_set_rom_path(const char *rom_path);
@@ -107,7 +124,7 @@ void    msu1_write(uint16_t reg, uint8_t val);
  * emulated 60 Hz frame, nor with a fixed chunk size. msu1_mix continuously
  * resamples the fixed 44.1 kHz track rate onto that rate proportionally to
  * out_frames, carrying the fractional resample phase across calls (the same
- * pattern rtl_render_native uses in common_rtl.c for the S-DSP output), so
+ * way recomp-audio-core carries its phase for the S-DSP output), so
  * playback speed and pitch are correct regardless of call frequency/size and
  * there is no seam at chunk boundaries.
  *

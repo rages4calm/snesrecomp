@@ -67,7 +67,7 @@ impl DecodeKey {
 }
 
 /// One instruction decoded at one specific (pc, m, x) entry state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedInsn {
     pub key: DecodeKey,
     pub insn: Insn, // m_flag/x_flag set to entry m/x
@@ -75,7 +75,7 @@ pub struct DecodedInsn {
 }
 
 /// JSR (abs,X) site whose fall-through edge was severed (no cfg dispatch table).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuppressedIndirectCall {
     pub site_pc24: u32,
     pub table_base: u32,
@@ -86,7 +86,7 @@ pub struct SuppressedIndirectCall {
 
 /// Dispatch-table entry the decoder refused because the target lands in a
 /// cfg `data_region`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchTargetSuppressed {
     pub site_pc24: u32,
     pub target_pc24: u32,
@@ -96,7 +96,7 @@ pub struct DispatchTargetSuppressed {
 
 /// Indirect JMP/JML/JSR whose static target list could not be recovered.
 /// v2_regen hard-fails on any non-empty list (no-stub policy).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedIndirect {
     pub site_pc24: u32,
     pub mnem: String, // 'JMP' | 'JML' | 'JSR'
@@ -108,7 +108,7 @@ pub struct UnresolvedIndirect {
 }
 
 /// BEQ/BNE rewritten to an unconditional Goto by the constant-Z fold pass.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstZFold {
     pub branch_pc24: u32,
     pub prev_pc24: u32,
@@ -128,7 +128,7 @@ pub struct ConstZFold {
 /// Output of `decode_function` for one function entry. `insns` preserves
 /// insertion order (the Python used an insertion-ordered dict); lookup is via
 /// the `index` side-map.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionDecodeGraph {
     pub entry: Option<DecodeKey>,
     pub authority_conflict: bool,
@@ -141,6 +141,10 @@ pub struct FunctionDecodeGraph {
     index: HashMap<DecodeKey, usize>,
     pub suppressed_indirect_calls: Vec<SuppressedIndirectCall>,
     pub const_z_folds: Vec<ConstZFold>,
+    /// Instructions the constant-Z fold removed as unreachable. Not part of
+    /// the function; kept because the walk consulted callee facts for them,
+    /// so a cached decode depends on those facts too (see `compute_deps`).
+    pub pruned_insns: Vec<DecodedInsn>,
     pub dispatch_targets_suppressed: Vec<DispatchTargetSuppressed>,
     pub unresolved_indirects: Vec<UnresolvedIndirect>,
     /// PCs explicitly declared as data that are reached by real control flow.
@@ -160,6 +164,19 @@ pub struct FunctionDecodeGraph {
     /// whole-function value idioms (the TSC/TCS entry-stack restore) are not
     /// proven. Port of the Python graph's `mod_hook_barrier`.
     pub mod_hook_barrier: bool,
+    /// Tail jumps taken with this function's own bytes still pushed, whose
+    /// return was followed through the target (see `resolve_framed_tails`).
+    /// Set only on the copy the exit analysis reads, never by a decode.
+    pub framed_tails: HashMap<DecodeKey, FramedTail>,
+}
+
+/// Exits of a tail jump that was followed with the jumper's stack height.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FramedTail {
+    /// Widths of the returns reached with the entry stack restored.
+    pub modes: BTreeSet<(u8, u8)>,
+    /// Ordinary tail jumps reached with the entry stack restored.
+    pub tails: BTreeSet<(u32, u8, u8)>,
 }
 
 impl FunctionDecodeGraph {
@@ -401,10 +418,10 @@ fn dispatch_target_is_padding(
         Some(o) => o,
         None => return true,
     };
-    if off + WINDOW > rom.len() {
+    if !crate::source_reads::available(rom, off + WINDOW) {
         return true;
     }
-    let blob = &rom[off..off + WINDOW];
+    let blob = crate::source_reads::slice(rom, off..off + WINDOW);
     if blob.iter().all(|&b| b == 0xFF) {
         return true;
     }
@@ -569,12 +586,13 @@ fn autorecover_indirect_xtable(
             Some(o) => o,
             None => break,
         };
-        if off + (entry_size as usize) > rom.len() {
+        if !crate::source_reads::available(rom, off + (entry_size as usize)) {
             break;
         }
-        let addr16 = rom[off] as u32 | ((rom[off + 1] as u32) << 8);
+        let addr16 = crate::source_reads::byte(rom, off) as u32
+            | ((crate::source_reads::byte(rom, off + 1) as u32) << 8);
         let (eb, full) = if entry_size == 3 {
-            let eb = rom[off + 2] as u32;
+            let eb = crate::source_reads::byte(rom, off + 2) as u32;
             (eb, (eb << 16) | addr16)
         } else {
             (bank, (bank << 16) | addr16)
@@ -640,7 +658,7 @@ fn autorecover_local_stride_runway(
             return None;
         }
         let offset = try_rom_offset(mapping, bank, pc, reloc)?;
-        rom.get(offset).copied()
+        crate::source_reads::get_byte(rom, offset).copied()
     };
 
     let site_pc = site_pc & 0xFFFF;
@@ -756,7 +774,9 @@ fn resolve_indirect_dispatch_targets(
                     // Preserve an explicit null slot instead of turning it
                     // into bank:$0000; every downstream consumer skips zero.
                     Some(0)
-                } else if mapping == RomMapping::HiRom && !is_long_dispatch(insn, bases) {
+                } else if matches!(mapping, RomMapping::HiRom | RomMapping::ExHiRom(_))
+                    && !is_long_dispatch(insn, bases)
+                {
                     // A copied physical contract may name its authored bank;
                     // a near transfer still executes in this bank's PB.
                     Some((bank << 16) | (target & 0xFFFF))
@@ -780,17 +800,17 @@ fn resolve_indirect_dispatch_targets(
         for i in 0..count {
             let lo_off = try_rom_offset(mapping, bank, (lo_base + i) & 0xFFFF, reloc)?;
             let hi_off = try_rom_offset(mapping, bank, (hi_base + i) & 0xFFFF, reloc)?;
-            if lo_off.max(hi_off) >= rom.len() {
+            if !crate::source_reads::available(rom, lo_off.max(hi_off) + 1) {
                 return None;
             }
-            let lo = rom[lo_off] as u32;
-            let hi = rom[hi_off] as u32;
+            let lo = crate::source_reads::byte(rom, lo_off) as u32;
+            let hi = crate::source_reads::byte(rom, hi_off) as u32;
             if let Some(bk) = bk_base {
                 let bk_off = try_rom_offset(mapping, bank, (bk + i) & 0xFFFF, reloc)?;
-                if bk_off >= rom.len() {
+                if !crate::source_reads::available(rom, bk_off + 1) {
                     return None;
                 }
-                let eb = rom[bk_off] as u32;
+                let eb = crate::source_reads::byte(rom, bk_off) as u32;
                 entries.push((eb << 16) | (hi << 8) | lo);
             } else {
                 entries.push((bank << 16) | (hi << 8) | lo);
@@ -805,19 +825,26 @@ fn resolve_indirect_dispatch_targets(
         insn.operand & 0xFFFF
     };
     let entry_size: u32 = if is_long_dispatch(insn, bases) { 3 } else { 2 };
+    // `JMP (abs)` / `JML [abs]` read their own operand's pointer from bank 0.
+    let table_bank = if insn.mode == Mode::Indir && base == (insn.operand & 0xFFFF) {
+        0
+    } else {
+        bank
+    };
     let mut entries = Vec::new();
     let mut tbl_pc = base;
     for _ in 0..count {
         if tbl_pc + entry_size - 1 > 0xFFFF {
             return None;
         }
-        let off = try_rom_offset(mapping, bank, tbl_pc & 0xFFFF, reloc)?;
-        if off + (entry_size as usize) > rom.len() {
+        let off = try_rom_offset(mapping, table_bank, tbl_pc & 0xFFFF, reloc)?;
+        if !crate::source_reads::available(rom, off + (entry_size as usize)) {
             return None;
         }
-        let addr16 = rom[off] as u32 | ((rom[off + 1] as u32) << 8);
+        let addr16 = crate::source_reads::byte(rom, off) as u32
+            | ((crate::source_reads::byte(rom, off + 1) as u32) << 8);
         if entry_size == 3 {
-            let eb = rom[off + 2] as u32;
+            let eb = crate::source_reads::byte(rom, off + 2) as u32;
             entries.push((eb << 16) | addr16);
         } else {
             entries.push((bank << 16) | addr16);
@@ -842,10 +869,12 @@ fn pea_ptrcall_return_pc(
     let Some(off) = try_rom_offset(mapping, bank, prev_pc, reloc) else {
         return fallback_next & 0xFFFF;
     };
-    if off + 2 >= rom.len() || rom[off] != 0xF4 {
+    if !crate::source_reads::available(rom, off + 3) || crate::source_reads::byte(rom, off) != 0xF4
+    {
         return fallback_next & 0xFFFF;
     }
-    let pea_operand = rom[off + 1] as u32 | ((rom[off + 2] as u32) << 8);
+    let pea_operand = crate::source_reads::byte(rom, off + 1) as u32
+        | ((crate::source_reads::byte(rom, off + 2) as u32) << 8);
     (pea_operand + 1) & 0xFFFF
 }
 
@@ -931,6 +960,7 @@ fn labeled_successors(
         let mut eff_next_pc = next_pc;
         let skip_map = env.callee_inline_skip.or(env.global_inline_skip);
         if let (Some(map), Some(tp)) = (skip_map, target_pc24) {
+            crate::source_reads::fact("inline", tp, post_m, post_x);
             let mut skip = map.get(&tp).copied();
             if skip.is_none() {
                 let tbank = (tp >> 16) & 0xFF;
@@ -947,6 +977,7 @@ fn labeled_successors(
         let mut callee_exit_known = false;
         if let Some(cem) = env.callee_exit_mx {
             if let Some(tp) = target_pc24 {
+                crate::source_reads::fact("exit", tp, post_m, post_x);
                 let mut hit = cem.get(&(tp, post_m, post_x)).copied();
                 if hit.is_none() {
                     let tbank = (tp >> 16) & 0xFF;
@@ -1056,33 +1087,18 @@ pub fn decode_function(
     end: Option<u32>,
     env: &DecodeEnv,
 ) -> FunctionDecodeGraph {
-    // A jump onto a sibling entry is a tail edge only when the path holds no
-    // bytes of its own on the stack. With outstanding PHB/PHA/PHX/PHY/PHD/...
-    // the sibling's pulls consume this entry's pushes, and split there its
-    // RTS looks like an outer-caller return (issue #323). Decode such
-    // siblings through, as for a pending PHP, until no split site holds a
-    // positive local stack delta.
-    //
     // An RTS that pops a word this function pushed (PEA <cont-1> ... RTS, or
     // a cfg `rtsstack` PHA) is a local goto, not a return. Which RTSes do
     // that is a property of the decoded graph, so decode, solve the pushed
     // words, and decode again with those RTSes as gotos until the set is
     // stable. A set that keeps changing is abandoned: those RTSes stay
     // returns and the variant keeps its unproven-nonlocal-return dependency.
-    let mut through: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut rts_gotos: HashMap<DecodeKey, Vec<u32>> = HashMap::new();
     let mut rts_rounds = 0usize;
     let mut rts_abandoned = false;
     loop {
-        let graph = decode_function_pass(
-            rom, bank, start, entry_m, entry_x, end, env, &through, &rts_gotos,
-        );
+        let graph = decode_function_pass(rom, bank, start, entry_m, entry_x, end, env, &rts_gotos);
         let mut changed = false;
-        if let Some(sib) = env.sibling_entry_pcs {
-            let before = through.len();
-            through.extend(sibling_splits_with_pending_push(&graph, sib));
-            changed |= through.len() != before;
-        }
         if !rts_abandoned {
             let found = rts_continuation_targets(&graph, env);
             if found != rts_gotos {
@@ -1105,31 +1121,6 @@ pub fn decode_function(
 /// Re-decode rounds allowed for the pushed-continuation RTS set to settle.
 const RTS_GOTO_MAX_ROUNDS: usize = 16;
 
-/// 16-bit sibling entry PCs this graph splits at while the jumping path
-/// holds a positive local stack delta.
-fn sibling_splits_with_pending_push(
-    graph: &FunctionDecodeGraph,
-    sib: &std::collections::BTreeSet<u32>,
-) -> Vec<u32> {
-    let (out_states, _) = stack_delta_dataflow(graph);
-    let mut out = Vec::new();
-    for di in graph.insns() {
-        for successor in &di.successors {
-            let pc16 = successor.pc & 0xFFFF;
-            if graph.contains(successor) || !sib.contains(&pc16) {
-                continue;
-            }
-            let pending = out_states.get(&di.key).is_some_and(|states| {
-                states.iter().any(|state| matches!(state, Some(v) if *v > 0))
-            });
-            if pending {
-                out.push(pc16);
-            }
-        }
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn decode_function_pass(
     rom: &[u8],
@@ -1139,7 +1130,6 @@ fn decode_function_pass(
     entry_x: u8,
     end: Option<u32>,
     env: &DecodeEnv,
-    through: &std::collections::BTreeSet<u32>,
     rts_gotos: &HashMap<DecodeKey, Vec<u32>>,
 ) -> FunctionDecodeGraph {
     let mapping = env.rom_mapping;
@@ -1215,7 +1205,7 @@ fn decode_function_pass(
                 && sib.contains(&pc)
                 && !pred_in_territory
                 && key.p_stack.is_empty()
-                && !through.contains(&pc)
+                && !pending_local_push(&graph, addr24(bank, pred_pc as u32))
             {
                 let boundary = (addr24(bank, pred_pc as u32), key.clone());
                 if !graph.boundary_exits.contains(&boundary) {
@@ -1233,8 +1223,11 @@ fn decode_function_pass(
             Some(o) => o,
             None => continue,
         };
-        if offset >= rom.len()
-            || (!in_reloc && env.rom_image_size.is_some_and(|size| offset >= size))
+        if !crate::source_reads::available(rom, offset + 1)
+            || (!in_reloc
+                && env
+                    .rom_image_size
+                    .is_some_and(|size| !crate::source_reads::original_available(size, offset + 1)))
         {
             continue;
         }
@@ -1263,7 +1256,7 @@ fn decode_function_pass(
         // runs from a code start into data remain authority conflicts.
         let pred_is_cond_branch = pred_pc >= 0
             && try_rom_offset(mapping, bank, (pred_pc as u32) & 0xFFFF, reloc)
-                .and_then(|o| rom.get(o).copied())
+                .and_then(|o| crate::source_reads::get_byte(rom, o).copied())
                 .is_some_and(|op| {
                     matches!(op, 0x10 | 0x30 | 0x50 | 0x70 | 0x90 | 0xB0 | 0xD0 | 0xF0)
                 });
@@ -1291,7 +1284,9 @@ fn decode_function_pass(
         if let Some(authority) = env.authority_bytes.filter(|_| !authority_data_trap) {
             let size = insn.length as usize;
             if authority.get(&key.pc).is_some_and(|raw| {
-                raw.len() != size || rom.get(offset..offset + size) != Some(raw.as_slice())
+                raw.len() != size
+                    || crate::source_reads::get_slice(rom, offset..offset + size)
+                        != Some(raw.as_slice())
             }) || (1..size).any(|n| {
                 authority
                     .get(&(key.pc + n as u32))
@@ -1333,6 +1328,9 @@ fn decode_function_pass(
         // JSL/JML dispatch-helper table.
         let is_jsl_or_jml = insn.mnem == "JSL" || (insn.mnem == "JMP" && insn.length == 4);
         let helper_kind: Option<String> = if is_jsl_or_jml {
+            if env.dispatch_helpers.is_some() {
+                crate::source_reads::fact("helper", insn.operand, key.m, key.x);
+            }
             env.dispatch_helpers
                 .and_then(|m| m.get(&(insn.operand & 0xFFFFFF)).cloned())
         } else {
@@ -1377,14 +1375,14 @@ fn decode_function_pass(
                     Some(o) => o,
                     None => break,
                 };
-                if tbl_off + (entry_size as usize) > rom.len() {
+                if !crate::source_reads::available(rom, tbl_off + (entry_size as usize)) {
                     break;
                 }
-                let lo = rom[tbl_off] as u32;
-                let hi = rom[tbl_off + 1] as u32;
+                let lo = crate::source_reads::byte(rom, tbl_off) as u32;
+                let hi = crate::source_reads::byte(rom, tbl_off + 1) as u32;
                 let addr16 = lo | (hi << 8);
                 if hk == "long" {
-                    let eb = rom[tbl_off + 2] as u32;
+                    let eb = crate::source_reads::byte(rom, tbl_off + 2) as u32;
                     if addr16 == 0 && eb == 0 {
                         entries.push(0);
                         tbl_pc += entry_size;
@@ -1536,18 +1534,20 @@ fn decode_function_pass(
                 } else {
                     2usize
                 };
-                let rom_ok = match try_rom_offset(mapping, bank, tbl_pc, reloc) {
-                    Some(tbl_off) => tbl_off + need - 1 < rom.len(),
+                // The CPU reads this pointer from bank 0, not the program bank.
+                let rom_ok = match try_rom_offset(mapping, 0, tbl_pc, reloc) {
+                    Some(tbl_off) => crate::source_reads::available(rom, tbl_off + need),
                     None => false,
                 };
                 if rom_ok {
-                    let tbl_off = try_rom_offset(mapping, bank, tbl_pc, reloc).unwrap();
-                    let tgt16 = rom[tbl_off] as u32 | ((rom[tbl_off + 1] as u32) << 8);
+                    let tbl_off = try_rom_offset(mapping, 0, tbl_pc, reloc).unwrap();
+                    let tgt16 = crate::source_reads::byte(rom, tbl_off) as u32
+                        | ((crate::source_reads::byte(rom, tbl_off + 1) as u32) << 8);
                     // A 24-bit `JML [abs]` pointer names its own bank; gate
                     // the target where it actually lives (as the Python
                     // decoder does), not in the site's bank.
                     let tgt_bank = if need == 3 {
-                        rom[tbl_off + 2] as u32
+                        crate::source_reads::byte(rom, tbl_off + 2) as u32
                     } else {
                         bank
                     };
@@ -1709,7 +1709,8 @@ fn decode_function_pass(
                         }
                         if missing_targets.is_empty() || !env.stop_on_unknown_callee_exit {
                             for &target in &missing_targets {
-                                match discovered_callee_exits(env, mapping, target, site_m, site_x) {
+                                match discovered_callee_exits(env, mapping, target, site_m, site_x)
+                                {
                                     Some(found) => return_modes.extend(found),
                                     None => {
                                         return_modes.insert((site_m, site_x));
@@ -1793,9 +1794,7 @@ fn decode_function_pass(
                 insn.dispatch_rts_pop = true;
                 let successors: Vec<DecodeKey> = targets
                     .iter()
-                    .map(|&target| {
-                        DecodeKey::with_stack(target, key.m, key.x, key.p_stack.clone())
-                    })
+                    .map(|&target| DecodeKey::with_stack(target, key.m, key.x, key.p_stack.clone()))
                     .collect();
                 graph.insert(DecodedInsn {
                     key: key.clone(),
@@ -1881,8 +1880,8 @@ fn decode_function_pass(
                 .and_then(|o| rom.get(o..o + 3))
                 .filter(|b| b[0] == 0xAD)
                 .map(|b| u32::from(b[1]) | (u32::from(b[2]) << 8));
-            insn.longjmp_restore = lda
-                .is_some_and(|slot| env.longjmp_slots.is_some_and(|s| s.contains(&slot)));
+            insn.longjmp_restore =
+                lda.is_some_and(|slot| env.longjmp_slots.is_some_and(|s| s.contains(&slot)));
         }
         if insn.mnem == "PHA" {
             if let Some(site) = env
@@ -2061,39 +2060,41 @@ fn decode_function_pass(
                             }
                         }
                     }
-                    let labeled_succ =
-                        if !missing_targets.is_empty() && env.stop_on_unknown_callee_exit {
-                            Vec::new()
-                        } else {
-                            for &target_pc24 in &missing_targets {
-                                match discovered_callee_exits(env, mapping, target_pc24, site_m, site_x) {
-                                    Some(found) => return_modes.extend(found),
-                                    None => {
-                                        return_modes.insert((site_m, site_x));
-                                    }
+                    let labeled_succ = if !missing_targets.is_empty()
+                        && env.stop_on_unknown_callee_exit
+                    {
+                        Vec::new()
+                    } else {
+                        for &target_pc24 in &missing_targets {
+                            match discovered_callee_exits(env, mapping, target_pc24, site_m, site_x)
+                            {
+                                Some(found) => return_modes.extend(found),
+                                None => {
+                                    return_modes.insert((site_m, site_x));
                                 }
                             }
-                            if return_modes.is_empty() && env.callee_exit_discovered.is_none() {
-                                return_modes.insert((site_m, site_x));
-                            }
-                            let mut modes: Vec<_> = return_modes.into_iter().collect();
-                            modes.sort();
-                            let return_pc = (pc + insn.length as u32) & 0xFFFF;
-                            modes
-                                .into_iter()
-                                .map(|(m, x)| {
-                                    (
-                                        DecodeKey::with_stack(
-                                            addr24(bank, return_pc),
-                                            m & 1,
-                                            x & 1,
-                                            key.p_stack.clone(),
-                                        ),
-                                        "fall",
-                                    )
-                                })
-                                .collect()
-                        };
+                        }
+                        if return_modes.is_empty() && env.callee_exit_discovered.is_none() {
+                            return_modes.insert((site_m, site_x));
+                        }
+                        let mut modes: Vec<_> = return_modes.into_iter().collect();
+                        modes.sort();
+                        let return_pc = (pc + insn.length as u32) & 0xFFFF;
+                        modes
+                            .into_iter()
+                            .map(|(m, x)| {
+                                (
+                                    DecodeKey::with_stack(
+                                        addr24(bank, return_pc),
+                                        m & 1,
+                                        x & 1,
+                                        key.p_stack.clone(),
+                                    ),
+                                    "fall",
+                                )
+                            })
+                            .collect()
+                    };
                     let succ: Vec<DecodeKey> = labeled_succ
                         .iter()
                         .map(|(successor, _)| successor.clone())
@@ -2127,12 +2128,13 @@ fn decode_function_pass(
                         Some(o) => o,
                         None => break,
                     };
-                    if tbl_off + (entry_size as usize) > rom.len() {
+                    if !crate::source_reads::available(rom, tbl_off + (entry_size as usize)) {
                         break;
                     }
-                    let addr16 = rom[tbl_off] as u32 | ((rom[tbl_off + 1] as u32) << 8);
+                    let addr16 = crate::source_reads::byte(rom, tbl_off) as u32
+                        | ((crate::source_reads::byte(rom, tbl_off + 1) as u32) << 8);
                     if kind == "long" {
-                        let eb = rom[tbl_off + 2] as u32;
+                        let eb = crate::source_reads::byte(rom, tbl_off + 2) as u32;
                         entries.push((eb << 16) | addr16);
                     } else {
                         entries.push(addr16);
@@ -2467,12 +2469,22 @@ fn apply_constant_z_fold(
             }
         }
     }
-    let kept: Vec<DecodedInsn> = graph
+    let (kept, pruned): (Vec<DecodedInsn>, Vec<DecodedInsn>) = graph
         .insns_vec
         .drain(..)
-        .filter(|d| reachable.contains(&d.key))
-        .collect();
+        .partition(|d| reachable.contains(&d.key));
     graph.insns_vec = kept;
+    graph.pruned_insns = pruned;
+    // A call on the removed path is not part of the function: its unproven
+    // callee must not hold the live code back.
+    let live_pcs: HashSet<u32> = graph
+        .insns_vec
+        .iter()
+        .map(|d| d.key.pc & 0xFFFFFF)
+        .collect();
+    graph
+        .unknown_callee_exit_sites
+        .retain(|&(site, _, _, _)| live_pcs.contains(&(site & 0xFFFFFF)));
     graph.index = graph
         .insns_vec
         .iter()
@@ -2499,6 +2511,158 @@ fn direct_tail_exit_keys(graph: &FunctionDecodeGraph, di: &DecodedInsn) -> Vec<(
         return vec![(ins.operand & 0xFFFFFF, ins.m_flag & 1, ins.x_flag & 1)];
     }
     Vec::new()
+}
+
+/// Follow the tail jumps this function takes while its own bytes are still on
+/// the stack.
+///
+/// `A: PHD ... JML B` / `B: ... JML A2` / `A2: ... PLD; RTS` returns to A's
+/// caller, but A2 summarized alone pulls a frame it did not push, so its RTS
+/// reads as an outer caller's and A inherits "never returns" through the tail
+/// jumps. A patched ROM is full of these: the patch jumps out of the middle of
+/// a routine and back. Here each fragment's stack heights are taken relative
+/// to the height it was entered with (the unbalanced-left summaries of Reps,
+/// Horwitz & Sagiv, POPL 1995), so only a return that restores A's entry stack
+/// counts as A's exit. The generated tail call already inherits A's return
+/// context, so such a return is a normal one at run time.
+///
+/// `fetch` returns a fragment's graph, or None when it is not completely
+/// decoded. A site is resolved only when every path from it is: otherwise the
+/// ordinary tail dependency stands. Returns the graph with `framed_tails` set,
+/// or None when there is nothing to add.
+pub fn resolve_framed_tails(
+    graph: &FunctionDecodeGraph,
+    fetch: &mut dyn FnMut((u32, u8, u8)) -> Option<FunctionDecodeGraph>,
+) -> Option<FunctionDecodeGraph> {
+    const MAX_FRAGMENTS: usize = 64;
+    let sites: Vec<_> = graph
+        .insns()
+        .iter()
+        .map(|di| (di, direct_tail_exit_keys(graph, di)))
+        .filter(|(_, targets)| !targets.is_empty())
+        .collect();
+    if sites.is_empty() || graph.mod_hook_barrier {
+        return None;
+    }
+    let (heights, _) = stack_delta_dataflow(graph);
+    let mut framed = HashMap::new();
+    for (di, targets) in sites {
+        let Some(held) = positive_heights(heights.get(&di.key)) else {
+            continue;
+        };
+        let mut pending: Vec<((u32, u8, u8), i32)> = targets
+            .iter()
+            .flat_map(|&target| held.iter().map(move |&h| (target, h)))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut result = FramedTail::default();
+        let mut proven = true;
+        while let Some((target, base)) = pending.pop() {
+            if !seen.insert((target, base)) {
+                continue;
+            }
+            proven = seen.len() <= MAX_FRAGMENTS
+                && fetch(target).is_some_and(|fragment| {
+                    follow_fragment(&fragment, base, &mut result, &mut pending)
+                });
+            if !proven {
+                break;
+            }
+        }
+        if proven {
+            framed.insert(di.key.clone(), result);
+        }
+    }
+    if framed.is_empty() {
+        return None;
+    }
+    let mut resolved = graph.clone();
+    resolved.framed_tails = framed;
+    Some(resolved)
+}
+
+/// The heights of a site where every path holds bytes of its own.
+fn positive_heights(states: Option<&HashSet<Option<i32>>>) -> Option<BTreeSet<i32>> {
+    let held: BTreeSet<i32> = states?
+        .iter()
+        .map(|state| state.filter(|&h| h > 0))
+        .collect::<Option<_>>()?;
+    (!held.is_empty()).then_some(held)
+}
+
+/// One fragment entered `base` bytes above the summarized function's entry
+/// stack. False when some path cannot be followed.
+fn follow_fragment(
+    fragment: &FunctionDecodeGraph,
+    base: i32,
+    result: &mut FramedTail,
+    pending: &mut Vec<((u32, u8, u8), i32)>,
+) -> bool {
+    let (heights, returns) = stack_delta_dataflow(fragment);
+    let mut leave = |states: Option<&HashSet<Option<i32>>>, target: (u32, u8, u8)| {
+        let Some(states) = states.filter(|states| !states.is_empty()) else {
+            return false;
+        };
+        for state in states {
+            match state.map(|h| h + base) {
+                Some(0) => {
+                    result.tails.insert(target);
+                }
+                Some(total) if total > 0 => pending.push((target, total)),
+                _ => return false,
+            }
+        }
+        true
+    };
+    for di in fragment.insns() {
+        let ins = &di.insn;
+        // This PLP pulls a P the fragment did not push, so the widths it was
+        // decoded with after it are a guess.
+        if ins.mnem == "PLP"
+            && heights
+                .get(&di.key)
+                .is_none_or(|states| states.iter().any(|s| s.is_none_or(|h| h < 0)))
+        {
+            return false;
+        }
+        if is_function_return(ins) {
+            let (Some(frame), Some(states)) =
+                (return_frame_size(ins), returns.get(&(ins.addr & 0xFFFFFF)))
+            else {
+                return false;
+            };
+            for state in states {
+                match state.map(|h| h + base) {
+                    Some(0) => {
+                        result.modes.insert((ins.m_flag & 1, ins.x_flag & 1));
+                    }
+                    Some(total) if total < frame => {}
+                    _ => return false,
+                }
+            }
+            continue;
+        }
+        for target in direct_tail_exit_keys(fragment, di) {
+            if !leave(heights.get(&di.key), target) {
+                return false;
+            }
+        }
+        if ins.dispatch_entries.is_some()
+            && di.successors.is_empty()
+            && matches!(ins.mnem, "JSL" | "JMP")
+        {
+            return false;
+        }
+    }
+    for (site, target) in &fragment.boundary_exits {
+        let target = (target.pc & 0xFFFFFF, target.m & 1, target.x & 1);
+        for di in fragment.insns() {
+            if di.key.pc & 0xFFFFFF == site & 0xFFFFFF && !leave(heights.get(&di.key), target) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Prove the narrow `TSC; STA scratch ... LDA scratch; TCS` entry-stack
@@ -2669,6 +2833,18 @@ fn return_stack_delta_states(graph: &FunctionDecodeGraph) -> HashMap<u32, HashSe
     stack_delta_dataflow(graph).1
 }
 
+/// True when the instruction at `pc24` hands its successor a positive local
+/// stack delta. A sibling jump with outstanding local pushes still belongs to
+/// this frame (issue #323): the sibling's pulls consume this entry's pushes.
+/// Uses the exit solver's stack model. Peer: `_pending_local_push` in
+/// decoder.py.
+fn pending_local_push(graph: &FunctionDecodeGraph, pc24: u32) -> bool {
+    let (out_states, _) = stack_delta_dataflow(graph);
+    out_states.iter().any(|(key, states)| {
+        (key.pc & 0xFFFFFF) == pc24 && states.iter().any(|s| matches!(s, Some(n) if *n > 0))
+    })
+}
+
 /// Per-key local stack deltas after each non-return instruction executes
 /// (what its successors receive), and the deltas reaching each return.
 #[allow(clippy::type_complexity)]
@@ -2744,7 +2920,10 @@ fn db_holds_across_window(
         let (mut db, mut bytes) = in_states[&key].clone();
         let ins = &d.insn;
         let out = single(&key);
-        let delta = adjusting_tcs.get(&key).copied().or_else(|| local_stack_delta(ins));
+        let delta = adjusting_tcs
+            .get(&key)
+            .copied()
+            .or_else(|| local_stack_delta(ins));
         match (out, delta) {
             (Some(top), Some(delta)) => {
                 if ins.mnem == "PLB" {
@@ -2788,7 +2967,9 @@ fn db_holds_across_window(
             }
         }
     }
-    in_states.get(&c.tcs).is_some_and(|(db, _)| *db == DbValue::AtSave)
+    in_states
+        .get(&c.tcs)
+        .is_some_and(|(db, _)| *db == DbValue::AtSave)
 }
 
 /// The saved-stack restores (`TSC; STA slot ... LDA slot; TCS`) the height
@@ -2980,7 +3161,10 @@ fn saved_stack_restore_candidates(graph: &FunctionDecodeGraph) -> Vec<SavedStack
         let mut stack = vec![start.clone()];
         while let Some(key) = stack.pop() {
             let next: Vec<DecodeKey> = if forward {
-                graph.get(&key).map(|d| d.successors.clone()).unwrap_or_default()
+                graph
+                    .get(&key)
+                    .map(|d| d.successors.clone())
+                    .unwrap_or_default()
             } else {
                 predecessors.get(&key).cloned().unwrap_or_default()
             };
@@ -3024,11 +3208,22 @@ fn saved_stack_restore_candidates(graph: &FunctionDecodeGraph) -> Vec<SavedStack
             let ins = &d.insn;
             let writes_slot = matches!(
                 ins.mnem,
-                "STA" | "STX" | "STY" | "STZ" | "INC" | "DEC" | "ASL" | "LSR" | "ROL"
-                    | "ROR" | "TRB" | "TSB"
+                "STA"
+                    | "STX"
+                    | "STY"
+                    | "STZ"
+                    | "INC"
+                    | "DEC"
+                    | "ASL"
+                    | "LSR"
+                    | "ROL"
+                    | "ROR"
+                    | "TRB"
+                    | "TSB"
             ) && ins.mode == slot.0
                 && (ins.operand & 0xFFFF) == slot.1;
-            stack_relative_store |= ins.mnem == "STA" && matches!(ins.mode, Mode::Stk | Mode::StkIy);
+            stack_relative_store |=
+                ins.mnem == "STA" && matches!(ins.mode, Mode::Stk | Mode::StkIy);
             let moves_base = match slot.0 {
                 Mode::Dp => matches!(ins.mnem, "PLD" | "TCD"),
                 _ => {
@@ -3117,8 +3312,10 @@ fn stack_state_dataflow(
     let Some(entry) = graph.entry.as_ref() else {
         return flow;
     };
-    flow.in_states
-        .insert(entry.clone(), BTreeMap::from([(Some(0), PushedWords::new())]));
+    flow.in_states.insert(
+        entry.clone(),
+        BTreeMap::from([(Some(0), PushedWords::new())]),
+    );
     let mut worklist = vec![entry.clone()];
     while let Some(key) = worklist.pop() {
         let Some(di) = graph.get(&key) else {
@@ -3136,7 +3333,10 @@ fn stack_state_dataflow(
                 .extend(states.keys().copied());
             continue;
         }
-        let delta = adjusting_tcs.get(&key).copied().or_else(|| local_stack_delta(ins));
+        let delta = adjusting_tcs
+            .get(&key)
+            .copied()
+            .or_else(|| local_stack_delta(ins));
         let pushed_value: PushedWord = match ins.mnem {
             "PEA" => Some(BTreeSet::from([(ins.operand & 0xFFFF) as u16])),
             "PHA" if !ins.rts_push_targets.is_empty() => Some(
@@ -3188,7 +3388,10 @@ fn stack_state_dataflow(
                     *word = None;
                 }
             }
-            flow.out_heights.entry(key.clone()).or_default().insert(new_height);
+            flow.out_heights
+                .entry(key.clone())
+                .or_default()
+                .insert(new_height);
             next.push((new_height, new_words, popped));
         }
         for successor in &di.successors {
@@ -3199,7 +3402,10 @@ fn stack_state_dataflow(
             let target = flow.in_states.entry(successor.clone()).or_default();
             let mut changed = false;
             for (height, words, popped) in &next {
-                if popped.as_ref().is_some_and(|values| !values.contains(&selector)) {
+                if popped
+                    .as_ref()
+                    .is_some_and(|values| !values.contains(&selector))
+                {
                     continue;
                 }
                 match target.get_mut(height) {
@@ -3228,8 +3434,11 @@ const OUTER_FRAME_HEIGHT: i32 = -64;
 /// decoder stamped them for). A proven local save/restore of the same slot
 /// takes precedence (proven_stack_restores is consulted first).
 fn longjmp_restore_keys(graph: &FunctionDecodeGraph) -> HashSet<DecodeKey> {
-    let stamped: Vec<&DecodedInsn> =
-        graph.insns().iter().filter(|d| d.insn.longjmp_restore).collect();
+    let stamped: Vec<&DecodedInsn> = graph
+        .insns()
+        .iter()
+        .filter(|d| d.insn.longjmp_restore)
+        .collect();
     if stamped.is_empty() {
         return HashSet::new();
     }
@@ -3392,6 +3601,11 @@ pub fn function_exit_mx_equation(
             local_modes.insert((ins.m_flag & 1, ins.x_flag & 1));
             continue;
         }
+        if let Some(framed) = graph.framed_tails.get(&di.key) {
+            local_modes.extend(framed.modes.iter().copied());
+            dependencies.extend(framed.tails.iter().copied());
+            continue;
+        }
         let tail_keys = direct_tail_exit_keys(graph, di);
         if !tail_keys.is_empty() {
             dependencies.extend(
@@ -3437,6 +3651,7 @@ fn lookup_exit_mx(
     x: u8,
 ) -> Option<(u8, u8)> {
     let map = callee_exit_mx?;
+    crate::source_reads::fact("exit", pc24, m, x);
     let key = (pc24 & 0xFFFFFF, m & 1, x & 1);
     map.get(&key).copied().or_else(|| {
         let bank = (pc24 >> 16) & 0xFF;
@@ -3461,6 +3676,7 @@ fn lookup_exit_mx_modes(
         return Some(vec![(exact.0 & 1, exact.1 & 1)]);
     }
     let map = callee_exit_mx_modes?;
+    crate::source_reads::fact("exit", pc24, m, x);
     let key = (pc24 & 0xFFFFFF, m & 1, x & 1);
     let mut result = map.get(&key).cloned().or_else(|| {
         let bank = (pc24 >> 16) & 0xFF;
@@ -3537,8 +3753,23 @@ pub fn analyze_function_exit_mx(
             );
             continue;
         }
-        let tail_keys = direct_tail_exit_keys(graph, di);
-        if !tail_keys.is_empty() {
+        let framed = graph.framed_tails.get(&di.key);
+        for &(em, ex) in framed.iter().flat_map(|framed| &framed.modes) {
+            accumulate(
+                em,
+                ex,
+                &mut exit_m,
+                &mut exit_x,
+                &mut have_any,
+                &mut m_ambig,
+                &mut x_ambig,
+            );
+        }
+        let tail_keys = match framed {
+            Some(framed) => framed.tails.iter().copied().collect(),
+            None => direct_tail_exit_keys(graph, di),
+        };
+        if framed.is_some() || !tail_keys.is_empty() {
             for (target, site_m, site_x) in tail_keys {
                 let Some((em, ex)) =
                     lookup_exit_mx(mapping, callee_exit_mx, target, site_m, site_x)
@@ -3578,6 +3809,7 @@ pub fn analyze_function_exit_mx(
                 } else {
                     (dispatcher_bank << 16) | (entry & 0xFFFF)
                 };
+                crate::source_reads::fact("exit", tgt_pc24, site_m, site_x);
                 match cem.get(&(tgt_pc24, site_m, site_x)) {
                     None => return (None, None),
                     Some(&(hm, hx)) => accumulate(
@@ -3653,8 +3885,13 @@ pub fn analyze_function_exit_mx_modes_with_sets(
             modes.insert((ins.m_flag & 1, ins.x_flag & 1));
             continue;
         }
-        let tail_keys = direct_tail_exit_keys(graph, di);
-        if !tail_keys.is_empty() {
+        let framed = graph.framed_tails.get(&di.key);
+        modes.extend(framed.iter().flat_map(|framed| &framed.modes));
+        let tail_keys = match framed {
+            Some(framed) => framed.tails.iter().copied().collect(),
+            None => direct_tail_exit_keys(graph, di),
+        };
+        if framed.is_some() || !tail_keys.is_empty() {
             for (target, site_m, site_x) in tail_keys {
                 modes.extend(lookup_exit_mx_modes(
                     mapping,
@@ -3757,7 +3994,7 @@ pub fn classify_dispatch_helper_with_barrier(
             return None;
         }
         let offset = rom_offset_opt(mapping, bank, pc)?;
-        if offset >= rom.len() {
+        if !crate::source_reads::available(rom, offset + 1) {
             return None;
         }
         let ins = decode_insn(rom, offset, pc, bank, m, x)?;
@@ -3826,6 +4063,12 @@ pub fn classify_dispatch_helper_with_barrier(
 /// Instructions that clobber the tracked carrier register reset that carrier,
 /// which keeps ordinary routines that merely inspect their return address from
 /// being classified as inline-argument callees.
+///
+/// `INC A` / `DEC A` step the carrier by one each (Breath of Fire's shared
+/// tail at $8B:F2B1: LDA $04,S / INC A / STA $00 / INC A / STA $04,S, two
+/// bytes). The scan follows an unconditional `JMP abs` or `BRA` to its
+/// target, so a routine that sets up and then jumps into a shared tail is
+/// read along the path it runs; stack depth and widths carry across.
 pub fn detect_inline_arg_bytes(
     rom: &[u8],
     mapping: RomMapping,
@@ -4039,7 +4282,7 @@ pub fn detect_inline_arg_bytes_with_barrier(
             return None;
         }
         let offset = rom_offset_opt(mapping, bank, pc)?;
-        if offset >= rom.len() {
+        if !crate::source_reads::available(rom, offset + 1) {
             return None;
         }
         let ins = decode_insn(rom, offset, pc, bank, m, x)?;
@@ -4309,6 +4552,21 @@ pub fn detect_inline_arg_bytes_with_barrier(
                 x_pulled_size = 0;
                 x_added = 0;
             }
+            "INC" | "DEC"
+                if matches!(ins.opcode, 0x1A | 0x3A) && (a_slot.is_some() || a_pulled) =>
+            {
+                // +-1, carry neither read nor written.
+                let width_mask = if m != 0 { 0xFF } else { 0xFFFF };
+                a_added = if ins.opcode == 0x1A {
+                    (a_added + 1) & width_mask
+                } else {
+                    a_added.wrapping_sub(1) & width_mask
+                };
+            }
+            "JMP" | "BRA" if matches!(ins.opcode, 0x4C | 0x80) => {
+                pc = ins.operand & 0xFFFF;
+                continue;
+            }
             "TXS" | "TCS" | "XCE" => return None,
             _ if breaks_carrier_flow(ins.opcode) => {
                 a_slot = None;
@@ -4415,7 +4673,7 @@ pub(crate) fn compute_deps(
 ) -> (Vec<CemDep>, Vec<CmmDep>, Vec<u32>) {
     let mut cem_keys: Vec<CemKey> = Vec::new();
     let mut sib_pcs: Vec<u32> = Vec::new();
-    for di in graph.insns() {
+    for di in graph.insns().iter().chain(&graph.pruned_insns) {
         let ins = &di.insn;
         let dispatch_targets: Vec<u32> = if ins.dispatch_call && ins.dispatch_entries.is_some() {
             let bank = (ins.addr >> 16) & 0xFF;
@@ -5176,6 +5434,77 @@ mod tests {
         }
     }
 
+    /// Bank 0 LoROM with code at $8000, a helper at $9000 and a tail at $A000.
+    fn rom_with_tail(entry: &[u8], tail: &[u8]) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x8000];
+        rom[..entry.len()].copy_from_slice(entry);
+        rom[0x1000] = 0x60; // $9000: RTS
+        rom[0x2000..0x2000 + tail.len()].copy_from_slice(tail);
+        rom
+    }
+
+    /// Breath of Fire's $8B:F2B1 shape: steps the return address with INC A.
+    const SHARED_TAIL: [u8; 19] = [
+        0x08, // PHP
+        0x0B, // PHD
+        0xC2, 0x20, // REP #$20
+        0xA9, 0x00, 0x00, // LDA #$0000
+        0x5B, // TCD
+        0xA3, 0x04, // LDA $04,S (the return address, past P and D)
+        0x1A, // INC A
+        0x85, 0x00, // STA $00 (pointer to the inline bytes)
+        0x1A, // INC A
+        0x83, 0x04, // STA $04,S
+        0x2B, // PLD
+        0x28, // PLP
+        0x60, // RTS
+    ];
+
+    #[test]
+    fn follows_jmp_into_a_shared_tail_that_steps_with_inc_a() {
+        let rom = rom_with_tail(
+            &[0x20, 0x00, 0x90, 0x4C, 0x00, 0xA0], // JSR $9000 / JMP $A000
+            &SHARED_TAIL,
+        );
+        for m in 0..2 {
+            for x in 0..2 {
+                assert_eq!(
+                    detect_inline_arg_bytes(&rom, RomMapping::LoRom, 0, 0x8000, m, x),
+                    Some(2)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn follows_bra_and_reads_the_path_that_runs() {
+        // The bytes after the BRA spell an idiom that never runs.
+        let rom = rom_at_8000(&[
+            0x80, 0x0A, // BRA $800C
+            0xC2, 0x20, // REP #$20 (skipped)
+            0xA3, 0x01, // LDA $01,S (skipped)
+            0x18, // CLC (skipped)
+            0x69, 0x03, 0x00, // ADC #$0003 (skipped)
+            0x83, 0x01, // STA $01,S (skipped)
+            0x60, // $800C: RTS
+        ]);
+        assert_eq!(
+            detect_inline_arg_bytes(&rom, RomMapping::LoRom, 0, 0x8000, 1, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn inc_a_into_another_slot_is_not_a_return_adjustment() {
+        let mut tail = SHARED_TAIL;
+        tail[15] = 0x06; // STA $06,S: not the return address
+        let rom = rom_with_tail(&[0x4C, 0x00, 0xA0], &tail);
+        assert_eq!(
+            detect_inline_arg_bytes(&rom, RomMapping::LoRom, 0, 0x8000, 1, 1),
+            None
+        );
+    }
+
     #[test]
     fn detects_sec_adc_return_adjustment() {
         let rom = rom_at_8000(&[
@@ -5412,7 +5741,11 @@ mod tests {
             ..DecodeEnv::default()
         };
         let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &env);
-        let jsl = graph.insns().iter().find(|d| d.insn.addr & 0xFFFF == 0x8004).unwrap();
+        let jsl = graph
+            .insns()
+            .iter()
+            .find(|d| d.insn.addr & 0xFFFF == 0x8004)
+            .unwrap();
         assert_eq!(jsl.insn.callee_stack_args, 2);
         assert_eq!(
             function_return_stack_delta_states(&graph).get(&0x008009),
@@ -5766,6 +6099,33 @@ mod tests {
     }
 
     #[test]
+    fn const_z_fold_drops_unproven_calls_on_the_dead_path() {
+        // LDA #$00 ; BNE ->$8007 ; JMP $800B ; JSR $9000 (dead) ; NOP ; RTS
+        let rom = rom_at_8000(&[
+            0xA9, 0x00, 0xD0, 0x03, 0x4C, 0x0B, 0x80, 0x20, 0x00, 0x90, 0xEA, 0x60,
+        ]);
+        let unknown = HashMap::new();
+        let known = HashMap::from([((0x009000, 1, 1), (1, 1))]);
+        let env = |exact| DecodeEnv {
+            callee_exit_mx: Some(exact),
+            stop_on_unknown_callee_exit: true,
+            ..DecodeEnv::default()
+        };
+        let mut cache = DecodeCache::new();
+        let before = cache.get_or_decode_local(&rom, 0, 0x8000, 1, 1, None, &env(&unknown));
+        assert_eq!(before.const_z_folds.len(), 1);
+        assert!(before.get(&k(0x8007)).is_none());
+        assert!(before.unknown_callee_exit_sites.is_empty());
+        // The walk went through the dead call, so a cached decode must not
+        // outlive a change of that callee's exit fact.
+        let after = cache.get_or_decode_local(&rom, 0, 0x8000, 1, 1, None, &env(&known));
+        assert_eq!(
+            *after,
+            decode_function(&rom, 0, 0x8000, 1, 1, None, &env(&known))
+        );
+    }
+
+    #[test]
     fn const_z_fold_does_not_cross_a_mod_hook_or_target() {
         // LDA #$00 ; BEQ +2 ; RTS ; db 0 ; RTS -- a hook at the branch (or a
         // redirect target there) may change Z after the load.
@@ -6102,6 +6462,30 @@ mod tests {
         }
     }
 
+    /// `JMP ($9000)` / `JML [$9000]` running in bank 1 read the pointer at
+    /// $00:9000, not at $01:9000. A short jump still lands in bank 1.
+    #[test]
+    fn single_target_indirect_pointer_comes_from_bank_zero() {
+        for (opcode, expected) in [(0x6C, 0x01A000), (0xDC, 0x01A000)] {
+            let mut rom = lorom_bank0(&[(0x9000, &[0x00, 0xA0, 0x01])]);
+            rom.resize(0x10000, 0);
+            rom[0x8000..0x8003].copy_from_slice(&[opcode, 0x00, 0x90]);
+            rom[0x9000..0x9003].copy_from_slice(&[0x00, 0xB0, 0x01]); // decoy, $01:9000
+            rom[0xA000] = 0x60; // $01:A000 RTS
+            rom[0xB000] = 0x60; // $01:B000 RTS
+            let graph = decode_function(&rom, 1, 0x8000, 1, 1, None, &DecodeEnv::default());
+            assert_eq!(
+                graph
+                    .get(&DecodeKey::new(0x018000, 1, 1))
+                    .unwrap()
+                    .insn
+                    .dispatch_entries,
+                Some(vec![expected]),
+                "opcode {opcode:02x}"
+            );
+        }
+    }
+
     /// `JML [$9000]` reads a 24-bit pointer: the data-region gate applies in
     /// the pointer's own bank, as in the Python decoder.
     #[test]
@@ -6156,7 +6540,15 @@ mod tests {
 
     #[test]
     fn pea_rts_is_a_local_goto() {
-        let graph = decode_function(&pea_continuation_rom(), 0, 0x8000, 1, 1, None, &DecodeEnv::default());
+        let graph = decode_function(
+            &pea_continuation_rom(),
+            0,
+            0x8000,
+            1,
+            1,
+            None,
+            &DecodeEnv::default(),
+        );
         let goto = insn_at(&graph, 0x008003);
         assert!(goto.insn.dispatch_rts_pop);
         assert_eq!(goto.insn.dispatch_entries, Some(vec![0x008006]));
@@ -6176,7 +6568,9 @@ mod tests {
         ]);
         let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &DecodeEnv::default());
         assert!(!insn_at(&graph, 0x008006).insn.dispatch_rts_pop);
-        assert!(function_exit_mx_equation(&graph).1.contains(&NONLOCAL_RETURN_DEPENDENCY));
+        assert!(function_exit_mx_equation(&graph)
+            .1
+            .contains(&NONLOCAL_RETURN_DEPENDENCY));
     }
 
     #[test]
@@ -6212,7 +6606,10 @@ mod tests {
             ..DecodeEnv::default()
         };
         let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &env);
-        assert_eq!(insn_at(&graph, 0x008005).insn.rts_push_targets, vec![0x00800C, 0x00800E]);
+        assert_eq!(
+            insn_at(&graph, 0x008005).insn.rts_push_targets,
+            vec![0x00800C, 0x00800E]
+        );
         let goto = insn_at(&graph, 0x008008);
         assert!(goto.insn.dispatch_rts_pop);
         assert_eq!(goto.insn.dispatch_entries, Some(vec![0x00800C, 0x00800E]));
@@ -6230,14 +6627,11 @@ mod tests {
             0x48, // PHA ; path A: extra word
             0xF4, 0x15, 0x80, // PEA $8015 ; continuation $8016
             0x4C, 0x12, 0x80, // JMP $8012
-            0x00,
-            0xF4, 0x18, 0x80, // $800F: PEA $8018 ; continuation $8019
+            0x00, 0xF4, 0x18, 0x80, // $800F: PEA $8018 ; continuation $8019
             0x60, // $8012: RTS ; joined goto
-            0x00, 0x00, 0x00,
-            0x68, // $8016: PLA
+            0x00, 0x00, 0x00, 0x68, // $8016: PLA
             0x60, // $8017: RTS
-            0x00,
-            0x60, // $8019: RTS
+            0x00, 0x60, // $8019: RTS
         ]);
         let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &DecodeEnv::default());
         let goto = insn_at(&graph, 0x008012);
@@ -6290,7 +6684,9 @@ mod tests {
             0x6B, // RTL
         ]);
         let plain = decode_function(&rom, 0, 0x8000, 1, 1, None, &DecodeEnv::default());
-        assert!(function_exit_mx_equation(&plain).1.contains(&NONLOCAL_RETURN_DEPENDENCY));
+        assert!(function_exit_mx_equation(&plain)
+            .1
+            .contains(&NONLOCAL_RETURN_DEPENDENCY));
         let slots = HashSet::from([0x0105u32]);
         let env = DecodeEnv {
             longjmp_slots: Some(&slots),

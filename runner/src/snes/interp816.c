@@ -66,7 +66,8 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode);
 /* cfg `mod_operand`: the operand bytes of the current immediate, when a mod
  * has replaced them. Set by interp816_adrImm, dropped at the next opcode. */
 static Interp816OperandOverride s_operand_override;
-static struct { Interp816 *cpu; uint32_t lo, hi; uint16_t value; } s_imm;
+typedef struct { Interp816 *cpu; uint32_t lo, hi; uint16_t value; } Interp816Imm;
+static Interp816Imm s_imm;
 
 void interp816_set_operand_override(Interp816OperandOverride fn) {
   s_operand_override = fn;
@@ -84,6 +85,32 @@ static uint8_t interp816_read(Interp816* cpu, uint32_t adr) {
 static void interp816_write(Interp816* cpu, uint32_t adr, uint8_t val) {
   cpu->write(cpu->mem, adr, val);
 }
+
+/* An internal cycle, reported where the 65816 spends it (WDC W65C816S data
+ * sheet, table 5-7). Pure timing: no state changes. */
+static inline void interp816_idle(Interp816* cpu) {
+  if(cpu->idle) cpu->idle(cpu->mem);
+}
+
+void interp816_set_idle_handler(Interp816 *cpu, void (*idle)(void *mem)) {
+  if(cpu) cpu->idle = idle;
+}
+
+/* Internal cycles of an instruction that come right after the opcode fetch
+ * (implied operations, pushes, pulls, returns) and at its end (REP/SEP after
+ * the operand, RTS after the pulls, BRA and BRL, block moves). Others sit between
+ * bus cycles and are reported in place. */
+static const uint8_t kIdleAfterOpcode[256] = {
+  [0x08]=1,[0x0a]=1,[0x0b]=1,[0x18]=1,[0x1a]=1,[0x1b]=1,[0x28]=2,[0x2a]=1,[0x2b]=2,
+  [0x38]=1,[0x3a]=1,[0x3b]=1,[0x40]=2,[0x48]=1,[0x4a]=1,[0x4b]=1,[0x58]=1,[0x5a]=1,
+  [0x5b]=1,[0x60]=2,[0x68]=2,[0x6a]=1,[0x6b]=2,[0x78]=1,[0x7a]=2,[0x7b]=1,[0x88]=1,
+  [0x8a]=1,[0x8b]=1,[0x98]=1,[0x9a]=1,[0x9b]=1,[0xa8]=1,[0xaa]=1,[0xab]=2,[0xb8]=1,
+  [0xba]=1,[0xbb]=1,[0xc8]=1,[0xca]=1,[0xcb]=2,[0xd8]=1,[0xda]=1,[0xdb]=2,[0xe8]=1,
+  [0xea]=1,[0xeb]=2,[0xf8]=1,[0xfa]=2,[0xfb]=1,
+};
+static const uint8_t kIdleAtEnd[256] = {
+  [0x44]=2,[0x54]=2,[0x60]=1,[0x80]=1,[0x82]=1,[0xc2]=1,[0xe2]=1,
+};
 
 Interp816* interp816_init(void* mem, Interp816ReadHandler read, Interp816WriteHandler write) {
   Interp816* cpu = malloc(sizeof(Interp816));
@@ -374,7 +401,9 @@ int interp816_runOpcode(Interp816* cpu) {
    * probe itself doesn't skew the number under test. Dumped via
    * interp816_opcode_hist_dump(). No behaviour change. */
   OPCODE_HIST_BEGIN();
+  for(int i = 0; cpu->idle && i < kIdleAfterOpcode[opcode]; i++) interp816_idle(cpu);
   interp816_doOpcode(cpu, opcode);
+  for(int i = 0; cpu->idle && i < kIdleAtEnd[opcode]; i++) interp816_idle(cpu);
   OPCODE_HIST_END(opcode);
   s_interp816_insns++;
   s_interp816_cycles += (uint64_t)cpu->cyclesUsed;
@@ -392,6 +421,33 @@ int interp816_runOpcode(Interp816* cpu) {
     g_i816_ring_head++; }
 #endif
   return cpu->cyclesUsed;
+}
+
+int interp816_replayOpcode(Interp816* cpu) {
+  const uint64_t opcodes_run = s_interp816_opcodes_run, insns = s_interp816_insns,
+                 cycles = s_interp816_cycles;
+  const uint32_t cur_pc = g_interp816_cur_pc, sample_skip = s_pc_sample_skip;
+  const unsigned page = (unsigned)((((uint32_t)cpu->k << 16) | cpu->pc) >> 8) & 0xFFFFu;
+  const uint64_t page_cycles = s_interp_page_cycles[page], page_insns = s_interp_page_insns[page];
+#ifdef SNES_COSIM
+  const uint64_t ring_head = g_i816_ring_head;
+#endif
+  const Interp816Imm imm = s_imm;
+  cpu->nmiWanted = cpu->irqWanted = false;
+  cpu->waiting = cpu->stopped = false;
+  const int used = interp816_runOpcode(cpu);
+  s_imm = imm;
+  s_interp816_opcodes_run = opcodes_run;
+  s_interp816_insns = insns;
+  s_interp816_cycles = cycles;
+  g_interp816_cur_pc = cur_pc;
+  s_pc_sample_skip = sample_skip;
+  s_interp_page_cycles[page] = page_cycles;
+  s_interp_page_insns[page] = page_insns;
+#ifdef SNES_COSIM
+  g_i816_ring_head = ring_head;
+#endif
+  return used;
 }
 
 static uint8_t interp816_readOpcode(Interp816* cpu) {
@@ -448,6 +504,7 @@ static void interp816_setZN(Interp816* cpu, uint16_t value, bool byte) {
 static void interp816_doBranch(Interp816* cpu, uint8_t value, bool check) {
   if(check) {
     cpu->cyclesUsed++; // taken branch: 1 extra cycle
+    interp816_idle(cpu);
     cpu->pc += (int8_t) value;
   }
 }
@@ -498,19 +555,18 @@ static void interp816_writeWord(Interp816* cpu, uint32_t adrl, uint32_t adrh, ui
 }
 
 static void interp816_doInterrupt(Interp816* cpu, bool irq) {
-  interp816_pushByte(cpu, cpu->k);
+  /* As COP and BRK: emulation mode stacks no program bank and has its own
+   * vectors. A hardware interrupt also stacks P with B (bit 4) clear there,
+   * which is how a handler sharing $FFFE tells it from BRK. */
+  if(!cpu->e) interp816_pushByte(cpu, cpu->k);
   interp816_pushWord(cpu, cpu->pc);
-  interp816_pushByte(cpu, interp816_getFlags(cpu));
-  cpu->cyclesUsed++; // native mode: 1 extra cycle
+  interp816_pushByte(cpu, interp816_getFlags(cpu) & (cpu->e ? 0xef : 0xff));
+  if(!cpu->e) cpu->cyclesUsed++; // native mode: 1 extra cycle
   cpu->i = true;
   cpu->d = false;
   cpu->k = 0;
-  if(irq) {
-    cpu->pc = interp816_readWord(cpu, 0xffee, 0xffef);
-  } else {
-    // nmi
-    cpu->pc = interp816_readWord(cpu, 0xffea, 0xffeb);
-  }
+  const uint32_t vector = cpu->e ? (irq ? 0xfffe : 0xfffa) : (irq ? 0xffee : 0xffea);
+  cpu->pc = interp816_readWord(cpu, vector, vector + 1);
 }
 
 // addressing modes
@@ -534,30 +590,58 @@ static uint32_t interp816_adrImm(Interp816* cpu, uint32_t* low, bool xFlag) {
   return high;
 }
 
+/* The instructions the 65816 added (PHD, PLD, PEA, PEI, PER, JSL, RTL and
+ * JSR (abs,X)) address the stack with all 16 bits of S, also in emulation mode:
+ * a word pushed at $0100 goes to $0100 and $00FF. S is back in page 1 when the
+ * instruction ends (interp816_stackPage). */
+static uint8_t interp816_pullByteFull(Interp816* cpu) {
+  return interp816_read(cpu, ++cpu->sp);
+}
+
+static void interp816_pushByteFull(Interp816* cpu, uint8_t value) {
+  interp816_write(cpu, cpu->sp--, value);
+}
+
+static void interp816_stackPage(Interp816* cpu) {
+  if(cpu->e) cpu->sp = (cpu->sp & 0xff) | 0x100;
+}
+
+static uint16_t interp816_pullWordFull(Interp816* cpu) {
+  uint8_t value = interp816_pullByteFull(cpu);
+  return value | (interp816_pullByteFull(cpu) << 8);
+}
+
+static void interp816_pushWordFull(Interp816* cpu, uint16_t value) {
+  interp816_pushByteFull(cpu, value >> 8);
+  interp816_pushByteFull(cpu, value & 0xff);
+}
+
 static uint32_t interp816_adrDp(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { cpu->cyclesUsed++; interp816_idle(cpu); } // dpr not 0: 1 extra cycle
   *low = (cpu->dp + adr) & 0xffff;
   return (cpu->dp + adr + 1) & 0xffff;
 }
 
 static uint32_t interp816_adrDpx(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { cpu->cyclesUsed++; interp816_idle(cpu); } // dpr not 0: 1 extra cycle
+  interp816_idle(cpu); // indexing
   *low = (cpu->dp + adr + cpu->x) & 0xffff;
   return (cpu->dp + adr + cpu->x + 1) & 0xffff;
 }
 
 static uint32_t interp816_adrDpy(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { cpu->cyclesUsed++; interp816_idle(cpu); } // dpr not 0: 1 extra cycle
+  interp816_idle(cpu); // indexing
   *low = (cpu->dp + adr + cpu->y) & 0xffff;
   return (cpu->dp + adr + cpu->y + 1) & 0xffff;
 }
 
 static uint32_t interp816_adrIdp(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { cpu->cyclesUsed++; interp816_idle(cpu); } // dpr not 0: 1 extra cycle
   uint16_t pointer = interp816_readWord(cpu, (cpu->dp + adr) & 0xffff, (cpu->dp + adr + 1) & 0xffff);
   *low = (cpu->db << 16) + pointer;
   return ((cpu->db << 16) + pointer + 1) & 0xffffff;
@@ -565,7 +649,8 @@ static uint32_t interp816_adrIdp(Interp816* cpu, uint32_t* low) {
 
 static uint32_t interp816_adrIdx(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { cpu->cyclesUsed++; interp816_idle(cpu); } // dpr not 0: 1 extra cycle
+  interp816_idle(cpu); // indexing
   uint16_t pointer = interp816_readWord(cpu, (cpu->dp + adr + cpu->x) & 0xffff, (cpu->dp + adr + cpu->x + 1) & 0xffff);
   *low = (cpu->db << 16) + pointer;
   return ((cpu->db << 16) + pointer + 1) & 0xffffff;
@@ -573,19 +658,20 @@ static uint32_t interp816_adrIdx(Interp816* cpu, uint32_t* low) {
 
 static uint32_t interp816_adrIdy(Interp816* cpu, uint32_t* low, bool write) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { cpu->cyclesUsed++; interp816_idle(cpu); } // dpr not 0: 1 extra cycle
   uint16_t pointer = interp816_readWord(cpu, (cpu->dp + adr) & 0xffff, (cpu->dp + adr + 1) & 0xffff);
   bool crossed = (pointer >> 8) != ((pointer + cpu->y) >> 8);
   // W65C816S cycle-table note 4: read penalty for X=0 OR crossing.
   // Store/RMW base cycles already include the unconditional indexing cycle.
   if(!write && (!cpu->xf || crossed)) cpu->cyclesUsed++;
+  if(write || !cpu->xf || crossed) interp816_idle(cpu);
   *low = ((cpu->db << 16) + pointer + cpu->y) & 0xffffff;
   return ((cpu->db << 16) + pointer + cpu->y + 1) & 0xffffff;
 }
 
 static uint32_t interp816_adrIdl(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { cpu->cyclesUsed++; interp816_idle(cpu); } // dpr not 0: 1 extra cycle
   uint32_t pointer = interp816_readWord(cpu, (cpu->dp + adr) & 0xffff, (cpu->dp + adr + 1) & 0xffff);
   pointer |= interp816_read(cpu, (cpu->dp + adr + 2) & 0xffff) << 16;
   *low = pointer;
@@ -594,7 +680,7 @@ static uint32_t interp816_adrIdl(Interp816* cpu, uint32_t* low) {
 
 static uint32_t interp816_adrIly(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
-  if(cpu->dp & 0xff) cpu->cyclesUsed++; // dpr not 0: 1 extra cycle
+  if(cpu->dp & 0xff) { cpu->cyclesUsed++; interp816_idle(cpu); } // dpr not 0: 1 extra cycle
   uint32_t pointer = interp816_readWord(cpu, (cpu->dp + adr) & 0xffff, (cpu->dp + adr + 1) & 0xffff);
   pointer |= interp816_read(cpu, (cpu->dp + adr + 2) & 0xffff) << 16;
   *low = (pointer + cpu->y) & 0xffffff;
@@ -603,13 +689,16 @@ static uint32_t interp816_adrIly(Interp816* cpu, uint32_t* low) {
 
 static uint32_t interp816_adrSr(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
+  interp816_idle(cpu);
   *low = (cpu->sp + adr) & 0xffff;
   return (cpu->sp + adr + 1) & 0xffff;
 }
 
 static uint32_t interp816_adrIsy(Interp816* cpu, uint32_t* low) {
   uint8_t adr = interp816_readOpcode(cpu);
+  interp816_idle(cpu);
   uint16_t pointer = interp816_readWord(cpu, (cpu->sp + adr) & 0xffff, (cpu->sp + adr + 1) & 0xffff);
+  interp816_idle(cpu);
   *low = ((cpu->db << 16) + pointer + cpu->y) & 0xffffff;
   return ((cpu->db << 16) + pointer + cpu->y + 1) & 0xffffff;
 }
@@ -624,6 +713,7 @@ static uint32_t interp816_adrAbx(Interp816* cpu, uint32_t* low, bool write) {
   uint16_t adr = interp816_readOpcodeWord(cpu);
   bool crossed = (adr >> 8) != ((adr + cpu->x) >> 8);
   if(!write && (!cpu->xf || crossed)) cpu->cyclesUsed++;
+  if(write || !cpu->xf || crossed) interp816_idle(cpu);
   *low = ((cpu->db << 16) + adr + cpu->x) & 0xffffff;
   return ((cpu->db << 16) + adr + cpu->x + 1) & 0xffffff;
 }
@@ -632,6 +722,7 @@ static uint32_t interp816_adrAby(Interp816* cpu, uint32_t* low, bool write) {
   uint16_t adr = interp816_readOpcodeWord(cpu);
   bool crossed = (adr >> 8) != ((adr + cpu->y) >> 8);
   if(!write && (!cpu->xf || crossed)) cpu->cyclesUsed++;
+  if(write || !cpu->xf || crossed) interp816_idle(cpu);
   *low = ((cpu->db << 16) + adr + cpu->y) & 0xffffff;
   return ((cpu->db << 16) + adr + cpu->y + 1) & 0xffffff;
 }
@@ -652,6 +743,7 @@ static uint32_t interp816_adrAlx(Interp816* cpu, uint32_t* low) {
 
 static uint16_t interp816_adrIax(Interp816* cpu) {
   uint16_t adr = interp816_readOpcodeWord(cpu);
+  interp816_idle(cpu);
   return interp816_readWord(cpu, (cpu->k << 16) | ((adr + cpu->x) & 0xffff), (cpu->k << 16) | ((adr + cpu->x + 1) & 0xffff));
 }
 
@@ -902,12 +994,14 @@ static void interp816_ror(Interp816* cpu, uint32_t low, uint32_t high) {
   int result = 0;
   if(cpu->mf) {
     uint8_t value = interp816_read(cpu, low);
+    interp816_idle(cpu);
     carry = value & 1;
     result = (value >> 1) | (cpu->c << 7);
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     uint16_t value = interp816_readWord(cpu, low, high);
+    interp816_idle(cpu);
     carry = value & 1;
     result = (value >> 1) | (cpu->c << 15);
     interp816_writeWord(cpu, low, high, result, true);
@@ -920,11 +1014,13 @@ static void interp816_rol(Interp816* cpu, uint32_t low, uint32_t high) {
   int result = 0;
   if(cpu->mf) {
     result = (interp816_read(cpu, low) << 1) | cpu->c;
+    interp816_idle(cpu);
     cpu->c = result & 0x100;
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     result = (interp816_readWord(cpu, low, high) << 1) | cpu->c;
+    interp816_idle(cpu);
     cpu->c = result & 0x10000;
     interp816_writeWord(cpu, low, high, result, true);
   }
@@ -935,12 +1031,14 @@ static void interp816_lsr(Interp816* cpu, uint32_t low, uint32_t high) {
   int result = 0;
   if(cpu->mf) {
     uint8_t value = interp816_read(cpu, low);
+    interp816_idle(cpu);
     cpu->c = value & 1;
     result = value >> 1;
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     uint16_t value = interp816_readWord(cpu, low, high);
+    interp816_idle(cpu);
     cpu->c = value & 1;
     result = value >> 1;
     interp816_writeWord(cpu, low, high, result, true);
@@ -952,11 +1050,13 @@ static void interp816_asl(Interp816* cpu, uint32_t low, uint32_t high) {
   int result = 0;
   if(cpu->mf) {
     result = interp816_read(cpu, low) << 1;
+    interp816_idle(cpu);
     cpu->c = result & 0x100;
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     result = interp816_readWord(cpu, low, high) << 1;
+    interp816_idle(cpu);
     cpu->c = result & 0x10000;
     interp816_writeWord(cpu, low, high, result, true);
   }
@@ -967,10 +1067,12 @@ static void interp816_inc(Interp816* cpu, uint32_t low, uint32_t high) {
   int result = 0;
   if(cpu->mf) {
     result = interp816_read(cpu, low) + 1;
+    interp816_idle(cpu);
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     result = interp816_readWord(cpu, low, high) + 1;
+    interp816_idle(cpu);
     interp816_writeWord(cpu, low, high, result, true);
   }
   interp816_setZN(cpu, result, cpu->mf);
@@ -980,10 +1082,12 @@ static void interp816_dec(Interp816* cpu, uint32_t low, uint32_t high) {
   int result = 0;
   if(cpu->mf) {
     result = interp816_read(cpu, low) - 1;
+    interp816_idle(cpu);
     interp816_write(cpu, low, result);
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     result = interp816_readWord(cpu, low, high) - 1;
+    interp816_idle(cpu);
     interp816_writeWord(cpu, low, high, result, true);
   }
   interp816_setZN(cpu, result, cpu->mf);
@@ -992,11 +1096,13 @@ static void interp816_dec(Interp816* cpu, uint32_t low, uint32_t high) {
 static void interp816_tsb(Interp816* cpu, uint32_t low, uint32_t high) {
   if(cpu->mf) {
     uint8_t value = interp816_read(cpu, low);
+    interp816_idle(cpu);
     cpu->z = ((cpu->a & 0xff) & value) == 0;
     interp816_write(cpu, low, value | (cpu->a & 0xff));
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     uint16_t value = interp816_readWord(cpu, low, high);
+    interp816_idle(cpu);
     cpu->z = (cpu->a & value) == 0;
     interp816_writeWord(cpu, low, high, value | cpu->a, true);
   }
@@ -1005,11 +1111,13 @@ static void interp816_tsb(Interp816* cpu, uint32_t low, uint32_t high) {
 static void interp816_trb(Interp816* cpu, uint32_t low, uint32_t high) {
   if(cpu->mf) {
     uint8_t value = interp816_read(cpu, low);
+    interp816_idle(cpu);
     cpu->z = ((cpu->a & 0xff) & value) == 0;
     interp816_write(cpu, low, value & ~(cpu->a & 0xff));
   } else {
     cpu->cyclesUsed += 2; // m = 0: 2 extra cycles
     uint16_t value = interp816_readWord(cpu, low, high);
+    interp816_idle(cpu);
     cpu->z = (cpu->a & value) == 0;
     interp816_writeWord(cpu, low, high, value & ~cpu->a, true);
   }
@@ -1076,14 +1184,16 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x02: { // cop imm(s)
       interp816_readOpcode(cpu);
-      interp816_pushByte(cpu, cpu->k);
+      if(!cpu->e) interp816_pushByte(cpu, cpu->k);
       interp816_pushWord(cpu, cpu->pc);
       interp816_pushByte(cpu, interp816_getFlags(cpu));
-      cpu->cyclesUsed++; // native mode: 1 extra cycle
+      if(!cpu->e) cpu->cyclesUsed++; // native mode: the program bank is stacked, 1 extra cycle
       cpu->i = true;
       cpu->d = false;
       cpu->k = 0;
-      cpu->pc = interp816_readWord(cpu, 0xffe4, 0xffe5);
+      cpu->pc = cpu->e
+          ? interp816_readWord(cpu, 0xfff4, 0xfff5)
+          : interp816_readWord(cpu, 0xffe4, 0xffe5);
       break;
     }
     case 0x03: { // ora sr
@@ -1138,7 +1248,8 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x0b: { // phd imp
-      interp816_pushWord(cpu, cpu->dp);
+      interp816_pushWordFull(cpu, cpu->dp);
+      interp816_stackPage(cpu);
       break;
     }
     case 0x0c: { // tsb abs
@@ -1232,6 +1343,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x1b: { // tcs imp
       cpu->sp = cpu->a;
+      interp816_stackPage(cpu);
       break;
     }
     case 0x1c: { // trb abs
@@ -1260,6 +1372,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x20: { // jsr abs
       uint16_t value = interp816_readOpcodeWord(cpu);
+      interp816_idle(cpu);
       interp816_pushWord(cpu, cpu->pc - 1);
       cpu->pc = value;
       break;
@@ -1271,10 +1384,14 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x22: { // jsl abl
+      /* Bus order: the program bank is stacked before the target bank is
+       * fetched. */
       uint16_t value = interp816_readOpcodeWord(cpu);
+      interp816_pushByteFull(cpu, cpu->k);
+      interp816_idle(cpu);
       uint8_t newK = interp816_readOpcode(cpu);
-      interp816_pushByte(cpu, cpu->k);
-      interp816_pushWord(cpu, cpu->pc - 1);
+      interp816_pushWordFull(cpu, cpu->pc - 1);
+      interp816_stackPage(cpu);
       cpu->pc = value;
       /* Do not mask PB to 7 bits. JSL $9E:xxxx must keep K=$9E so PHK/PLB
        * sets DB into the $80-$BF register window (Metal Warriors Konami). */
@@ -1334,7 +1451,8 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x2b: { // pld imp
-      cpu->dp = interp816_pullWord(cpu);
+      cpu->dp = interp816_pullWordFull(cpu);
+      interp816_stackPage(cpu);
       interp816_setZN(cpu, cpu->dp, false);
       break;
     }
@@ -1458,9 +1576,13 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x40: { // rti imp
       interp816_setFlags(cpu, interp816_pullByte(cpu));
-      cpu->cyclesUsed++; // native mode: 1 extra cycle
       cpu->pc = interp816_pullWord(cpu);
-      cpu->k = interp816_pullByte(cpu);
+      /* Only native mode stacks PB: emulation RTI pulls P, PCL, PCH and
+       * takes 6 cycles (W65C816S datasheet; bsnes). */
+      if(!cpu->e) {
+        cpu->cyclesUsed++; // native mode: 1 extra cycle
+        cpu->k = interp816_pullByte(cpu);
+      }
       break;
     }
     case 0x41: { // eor idx
@@ -1683,7 +1805,9 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x62: { // per rll
       uint16_t value = interp816_readOpcodeWord(cpu);
-      interp816_pushWord(cpu, cpu->pc + (int16_t) value);
+      interp816_idle(cpu);
+      interp816_pushWordFull(cpu, cpu->pc + (int16_t) value);
+      interp816_stackPage(cpu);
       break;
     }
     case 0x63: { // adc sr
@@ -1744,8 +1868,9 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0x6b: { // rtl imp
-      cpu->pc = interp816_pullWord(cpu) + 1;
-      cpu->k = interp816_pullByte(cpu);
+      cpu->pc = interp816_pullWordFull(cpu) + 1;
+      cpu->k = interp816_pullByteFull(cpu);
+      interp816_stackPage(cpu);
       break;
     }
     case 0x6c: { // jmp ind
@@ -2032,6 +2157,7 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     }
     case 0x9a: { // txs imp
       cpu->sp = cpu->x;
+      interp816_stackPage(cpu);
       break;
     }
     case 0x9b: { // txy imp
@@ -2389,7 +2515,8 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
     case 0xd4: { // pei dp
       uint32_t low = 0;
       uint32_t high = interp816_adrDp(cpu, &low);
-      interp816_pushWord(cpu, interp816_readWord(cpu, low, high));
+      interp816_pushWordFull(cpu, interp816_readWord(cpu, low, high));
+      interp816_stackPage(cpu);
       break;
     }
     case 0xd5: { // cmp dpx
@@ -2576,11 +2703,8 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xf4: { // pea imm(l)
-      uint16_t w = interp816_readOpcodeWord(cpu);
-      if (w == 0xC2AE)
-        cpu->y = 0;
-      interp816_pushWord(cpu, w);
-  
+      interp816_pushWordFull(cpu, interp816_readOpcodeWord(cpu));
+      interp816_stackPage(cpu);
       break;
     }
     case 0xf5: { // sbc dpx
@@ -2629,9 +2753,15 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
       break;
     }
     case 0xfc: { // jsr iax
-      uint16_t value = interp816_adrIax(cpu);
-      interp816_pushWord(cpu, cpu->pc - 1);
-      cpu->pc = value;
+      /* Bus order: the return address (the operand's high byte) is stacked
+       * between the two operand fetches. */
+      uint8_t lo = interp816_readOpcode(cpu);
+      interp816_pushWordFull(cpu, cpu->pc);
+      interp816_stackPage(cpu);
+      uint16_t adr = lo | (interp816_readOpcode(cpu) << 8);
+      interp816_idle(cpu);
+      cpu->pc = interp816_readWord(cpu, (cpu->k << 16) | ((adr + cpu->x) & 0xffff),
+                                   (cpu->k << 16) | ((adr + cpu->x + 1) & 0xffff));
       break;
     }
     case 0xfd: { // sbc abx(r)

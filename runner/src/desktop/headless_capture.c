@@ -3,6 +3,9 @@
 
 #include "../host_args.h"
 
+#include <retro_presentation/capture.h>
+#include <retro_presentation/png.h>
+
 #include <ctype.h>
 #include <errno.h>
 #include <stddef.h>
@@ -35,9 +38,11 @@ static struct {
   FILE *wav;
   uint64_t wav_frames;
   uint64_t png_count;
-  uint8_t *canvas;     /* RGB24 */
-  uint8_t *png_buf;
-  size_t png_cap;
+  uint32_t *canvas;    /* ARGB, the output canvas */
+  uint32_t *placed;    /* the picture fitted into its viewport */
+  size_t placed_cap;
+  uint32_t *rows;      /* bottom-up sources, flipped top-down */
+  size_t rows_cap;
   /* Input schedule. */
   struct Step { long frame; int pad; uint16_t buttons; } *steps;
   int step_count;
@@ -47,104 +52,17 @@ static struct {
 
 /* ---- helpers ---- */
 
-static uint32_t hc_crc_table[256];
-static int hc_crc_ready;
-static uint32_t hc_crc(uint32_t crc, const uint8_t *p, size_t n) {
-  if (!hc_crc_ready) {
-    for (uint32_t i = 0; i < 256; i++) {
-      uint32_t c = i;
-      for (int j = 0; j < 8; j++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-      hc_crc_table[i] = c;
-    }
-    hc_crc_ready = 1;
-  }
-  crc = ~crc;
-  while (n--) crc = hc_crc_table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
-  return ~crc;
-}
+/* Frames are encoded by recomp-presentation-core's dependency-free PNG writer
+ * (stored deflate, RGB): large files, an intermediate that
+ * tools/frames_to_raw.py packs into a lossless video. */
 
-static void put32be(uint8_t *p, uint32_t v) {
-  p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
-  p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
-}
-
-static void write_chunk(FILE *f, const char *type, const uint8_t *data, size_t n) {
-  uint8_t head[8];
-  put32be(head, (uint32_t)n);
-  memcpy(head + 4, type, 4);
-  fwrite(head, 1, 8, f);
-  uint32_t crc = hc_crc(0, (const uint8_t *)type, 4);
-  if (n) {
-    fwrite(data, 1, n, f);
-    crc = hc_crc(crc, data, n);
-  }
-  uint8_t tail[4];
-  put32be(tail, crc);
-  fwrite(tail, 1, 4, f);
-}
-
-/* RGB24 -> PNG using stored (uncompressed) deflate blocks: no zlib needed, and
- * a frame is written in one pass. Files are large; they are an intermediate
- * that tools/frames_to_raw.py packs into a lossless video. */
-static bool write_png(const char *path, const uint8_t *rgb, int w, int h) {
-  FILE *f = fopen(path, "wb");
-  if (!f) return false;
-  static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-  fwrite(sig, 1, 8, f);
-  uint8_t ihdr[13];
-  put32be(ihdr, (uint32_t)w);
-  put32be(ihdr + 4, (uint32_t)h);
-  ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-  write_chunk(f, "IHDR", ihdr, 13);
-
-  const size_t row = (size_t)w * 3 + 1;
-  const size_t raw_len = row * (size_t)h;
-  /* zlib stream: 2 header bytes, stored blocks, adler32. */
-  const size_t blocks = (raw_len + 65534) / 65535;
-  const size_t z_len = 2 + raw_len + blocks * 5 + 4;
-  if (g_hc.png_cap < z_len) {
-    uint8_t *nb = (uint8_t *)realloc(g_hc.png_buf, z_len);
-    if (!nb) { fclose(f); return false; }
-    g_hc.png_buf = nb;
-    g_hc.png_cap = z_len;
-  }
-  uint8_t *z = g_hc.png_buf;
-  size_t zo = 0;
-  z[zo++] = 0x78; z[zo++] = 0x01;
-  uint32_t a = 1, b = 0;
-  size_t done = 0;
-  size_t in_block = 0;
-  uint8_t *block_hdr = NULL;
-  for (int y = 0; y < h; y++) {
-    for (size_t x = 0; x <= (size_t)w * 3; x++) {
-      if (in_block == 0) {
-        size_t remain = raw_len - done;
-        size_t take = remain > 65535 ? 65535 : remain;
-        block_hdr = z + zo;
-        block_hdr[0] = (done + take == raw_len) ? 1 : 0;
-        block_hdr[1] = (uint8_t)(take & 0xFF);
-        block_hdr[2] = (uint8_t)(take >> 8);
-        block_hdr[3] = (uint8_t)(~take & 0xFF);
-        block_hdr[4] = (uint8_t)((~take >> 8) & 0xFF);
-        zo += 5;
-        in_block = take;
-      }
-      uint8_t v = (x == 0) ? 0 : rgb[(size_t)y * (size_t)w * 3 + (x - 1)];
-      z[zo++] = v;
-      a = (a + v) % 65521u;
-      b = (b + a) % 65521u;
-      in_block--;
-      done++;
-    }
-  }
-  uint8_t ad[4];
-  put32be(ad, (b << 16) | a);
-  memcpy(z + zo, ad, 4);
-  zo += 4;
-  write_chunk(f, "IDAT", z, zo);
-  write_chunk(f, "IEND", NULL, 0);
-  const bool wrote = !ferror(f);
-  return fclose(f) == 0 && wrote;
+static bool grow(uint32_t **buf, size_t *cap, size_t pixels) {
+  if (*cap >= pixels) return true;
+  uint32_t *grown = (uint32_t *)realloc(*buf, pixels * sizeof(uint32_t));
+  if (!grown) return false;
+  *buf = grown;
+  *cap = pixels;
+  return true;
 }
 
 /* ---- WAV ---- */
@@ -223,9 +141,10 @@ static bool load_input(const char *path) {
       void RtlSetPadConnected(int slot, int connected);
       char a[16] = "", b[16] = "";
       if (sscanf(p + 5, "%15s %15s", a, b) != 2) return fclose(f), false;
+        if ((strcmp(a, "pad") != 0 && strcmp(a, "none") != 0) ||
+            (strcmp(b, "pad") != 0 && strcmp(b, "none") != 0)) return fclose(f), false;
       for (int port = 0; port < 2; port++) {
         const char *v = port ? b : a;
-        if (strcmp(v, "pad") != 0 && strcmp(v, "none") != 0) return fclose(f), false;
         RtlSetPadConnected(port, strcmp(v, "pad") == 0);
       }
       continue;
@@ -266,7 +185,11 @@ bool HeadlessCapture_Configure(const struct SnesrecompHostArgs *args) {
   const char *out = args ? args->capture_out : NULL;
   const char *wav = args ? args->capture_wav : NULL;
   const char *in = args ? args->input_script : NULL;
+  /* SNESRECOMP_CAPTURE_OUT=<dir>: headless capture frame directory, used when --capture-out
+   * is not given; enables capture mode. */
   const char *env_out = getenv("SNESRECOMP_CAPTURE_OUT");
+  /* SNESRECOMP_CAPTURE_WAV=<path>: headless capture audio WAV file, used when --capture-wav
+   * is not given; enables capture mode. */
   const char *env_wav = getenv("SNESRECOMP_CAPTURE_WAV");
   if (!out && env_out && *env_out) out = env_out;
   if (!wav && env_wav && *env_wav) wav = env_wav;
@@ -294,7 +217,7 @@ bool HeadlessCapture_Configure(const struct SnesrecompHostArgs *args) {
       return true;
     }
     memcpy(g_hc.out_dir, out, strlen(out) + 1);
-    g_hc.canvas = (uint8_t *)malloc((size_t)g_hc.width * (size_t)g_hc.height * 3);
+    g_hc.canvas = (uint32_t *)malloc((size_t)g_hc.width * (size_t)g_hc.height * sizeof(uint32_t));
     if (!g_hc.canvas) {
       fprintf(stderr, "capture: cannot allocate %dx%d frame canvas\n",
               g_hc.width, g_hc.height);
@@ -321,6 +244,8 @@ void HeadlessCapture_SelectVideoDriver(bool opengl) {
     HC_SETENV("SDL_VIDEODRIVER", "dummy");
   }
 #if defined(__linux__) && !defined(__ANDROID__)
+  /* DISPLAY / WAYLAND_DISPLAY (Linux): when both are unset and no video driver is forced,
+   * OpenGL headless capture uses SDL's offscreen driver. */
   else if (!getenv("SDL_VIDEODRIVER") && !getenv("DISPLAY") &&
            !getenv("WAYLAND_DISPLAY")) {
     HC_SETENV("SDL_VIDEODRIVER", "offscreen");
@@ -342,45 +267,76 @@ static bool frame_in_range(uint32_t frame) {
   return true;
 }
 
-bool HeadlessCapture_FrameWanted(uint32_t frame) {
+static bool png_wanted(uint32_t frame) {
   const long base = g_hc.from >= 0 ? g_hc.from : 1;
   return g_hc.canvas && frame_in_range(frame) && ((long)frame - base) % g_hc.every == 0;
 }
 
+/* SNESRECOMP_PPU_DUMP=1 reads back every frame into the canvas (not only the ones written as PNGs), so that
+ * HeadlessCapture_SaveLast can write the frame a checkpoint falls on. */
+static bool keep_last(void) {
+  static int keep = -1;
+  if (keep < 0) keep = getenv("SNESRECOMP_PPU_DUMP") != NULL;
+  return keep && g_hc.canvas;
+}
+
+bool HeadlessCapture_FrameWanted(uint32_t frame) { return png_wanted(frame) || keep_last(); }
+
 void HeadlessCapture_Present(const uint8_t *bgra, int pitch, int w, int h,
                              int vx, int vy, int vw, int vh, uint32_t frame) {
   if (!HeadlessCapture_FrameWanted(frame)) return;
+  const bool wanted = png_wanted(frame);
   if (!bgra || w <= 0 || h <= 0) {
     fprintf(stderr, "capture: no presented pixels for frame %u\n", frame);
     g_hc.failed = true;
     return;
   }
   const int W = g_hc.width, H = g_hc.height;
-  memset(g_hc.canvas, 0, (size_t)W * (size_t)H * 3);
   if (vw <= 0 || vh <= 0) { vx = 0; vy = 0; vw = W; vh = H; }
-  for (int y = 0; y < vh; y++) {
-    int oy = vy + y;
-    if (oy < 0 || oy >= H) continue;
-    int sy = (int)(((int64_t)y * h) / vh);
-    const uint32_t *srow = (const uint32_t *)(bgra + (ptrdiff_t)sy * pitch);
-    uint8_t *drow = g_hc.canvas + (size_t)oy * (size_t)W * 3;
-    for (int x = 0; x < vw; x++) {
-      int ox = vx + x;
-      if (ox < 0 || ox >= W) continue;
-      uint32_t p = srow[(int)(((int64_t)x * w) / vw)];
-      drow[ox * 3 + 0] = (uint8_t)(p >> 16);
-      drow[ox * 3 + 1] = (uint8_t)(p >> 8);
-      drow[ox * 3 + 2] = (uint8_t)p;
+  /* The shared capture fit wants top-down rows with a positive stride. */
+  const uint32_t *source = (const uint32_t *)bgra;
+  int stride = pitch / 4;
+  if (pitch < 0) {
+    if (!grow(&g_hc.rows, &g_hc.rows_cap, (size_t)w * (size_t)h)) {
+      fprintf(stderr, "capture: cannot allocate %dx%d source rows\n", w, h);
+      g_hc.failed = true;
+      return;
     }
+    for (int y = 0; y < h; y++)
+      memcpy(g_hc.rows + (size_t)y * (size_t)w, bgra + (ptrdiff_t)y * pitch,
+             (size_t)w * sizeof(uint32_t));
+    source = g_hc.rows;
+    stride = w;
   }
+  /* recomp-presentation-core scales the picture into the presenter's
+   * viewport (nearest sampling, opaque); the canvas around it stays black. */
+  if (!grow(&g_hc.placed, &g_hc.placed_cap, (size_t)vw * (size_t)vh)) {
+    fprintf(stderr, "capture: cannot allocate %dx%d viewport\n", vw, vh);
+    g_hc.failed = true;
+    return;
+  }
+  rp_capture_argb(source, w, h, stride, g_hc.placed, vw, vh);
+  for (size_t i = 0; i < (size_t)W * (size_t)H; i++) g_hc.canvas[i] = 0xFF000000u;
+  const int x0 = vx < 0 ? 0 : vx, x1 = vx + vw > W ? W : vx + vw;
+  const int y0 = vy < 0 ? 0 : vy, y1 = vy + vh > H ? H : vy + vh;
+  for (int y = y0; y < y1 && x0 < x1; y++)
+    memcpy(g_hc.canvas + (size_t)y * (size_t)W + (size_t)x0,
+           g_hc.placed + (size_t)(y - vy) * (size_t)vw + (size_t)(x0 - vx),
+           (size_t)(x1 - x0) * sizeof(uint32_t));
+  if (!wanted) return;
   char path[1200];
   snprintf(path, sizeof(path), "%s/frame_%06u.png", g_hc.out_dir, frame);
-  if (write_png(path, g_hc.canvas, W, H)) {
+  if (rp_png_write_argb(path, g_hc.canvas, W, H, W) == 0) {
     g_hc.png_count++;
   } else {
     fprintf(stderr, "capture: failed to write frame '%s'\n", path);
     g_hc.failed = true;
   }
+}
+
+bool HeadlessCapture_SaveLast(const char *path) {
+  return g_hc.canvas &&
+         rp_png_write_argb(path, g_hc.canvas, g_hc.width, g_hc.height, g_hc.width) == 0;
 }
 
 int HeadlessCapture_AudioFramesFor(uint32_t frame) {
@@ -399,6 +355,72 @@ void HeadlessCapture_Audio(const int16_t *samples, int frames, uint32_t frame) {
   g_hc.wav_frames += (uint64_t)frames;
 }
 
+/* The script's frame numbers count host frames by default. With SNESRECOMP_INPUT_CLOCK=joypad they count game
+ * frames: host frames in which the guest read its controllers. Two builds whose timing differs by a few lag
+ * frames (the compiled tier and the interpreter) then receive every press on the same game frame. */
+/* The guest's controller-read flag (set by the joypad on every read, cleared here each host frame), wired by the
+ * host with HeadlessCapture_SetJoypadReadMark. Without it the game-frame clock does not advance. */
+static uint8_t *g_hc_joypad_mark;
+
+void HeadlessCapture_SetJoypadReadMark(uint8_t *mark) { g_hc_joypad_mark = mark; }
+static int g_hc_clock_mode = -1;      /* -1 unresolved, 0 host frames, 1 game frames */
+static uint32_t g_hc_last_host, g_hc_game_frames;
+static int g_hc_start_done;
+static FILE *g_hc_clock_log;          /* SNESRECOMP_INPUT_CLOCK_LOG: "<host frame> <game frame>" per frame */
+
+static uint32_t hc_clock(uint32_t frame, bool tick) {
+  if (g_hc_clock_mode < 0) {
+    const char *e = getenv("SNESRECOMP_INPUT_CLOCK");
+    g_hc_clock_mode = (e && strcmp(e, "joypad") == 0) ? 1 : 0;
+    const char *lp = getenv("SNESRECOMP_INPUT_CLOCK_LOG");
+    if (lp && lp[0]) g_hc_clock_log = fopen(lp, "w");
+  }
+  if (g_hc_clock_mode && !g_hc_start_done) {
+    /* SNESRECOMP_GAME_FRAME_START=N: the run starts after game frame N, e.g. from a state saved by
+     * SNESRECOMP_STATE_SAVE at N and loaded with --load-state, so the input script stays on the same frames. */
+    g_hc_start_done = 1;
+    const char *e = getenv("SNESRECOMP_GAME_FRAME_START");
+    if (e && e[0]) g_hc_game_frames = (uint32_t)strtoul(e, NULL, 10);
+  }
+  if (tick && frame != g_hc_last_host) {
+    if (g_hc_joypad_mark && *g_hc_joypad_mark) g_hc_game_frames++;
+    if (g_hc_joypad_mark) *g_hc_joypad_mark = 0;
+    g_hc_last_host = frame;
+    if (g_hc_clock_log) fprintf(g_hc_clock_log, "%u %u\n", frame, g_hc_game_frames + 1);
+  }
+  return g_hc_clock_mode ? g_hc_game_frames + 1 : frame;
+}
+
+uint32_t HeadlessCapture_GameFramesDone(void) { return g_hc_game_frames; }
+
+/* SNESRECOMP_INPUT_RECORD=FILE: write player 1's buttons as an --input-script on the game-frame clock (replay with
+ * SNESRECOMP_INPUT_CLOCK=joypad). A line is written whenever the buttons change; when several changes fall on one
+ * game frame (lag frames), the last one is what the game read, and replay applies the last one too. */
+static FILE *g_hc_rec;
+static int g_hc_rec_init;
+static uint16_t g_hc_rec_last;
+
+void HeadlessCapture_RecordInput(uint32_t frame, uint32_t word) {
+  static const char *const kNames[12] = {"B", "Y", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT",
+                                         "A", "X", "L", "R"};
+  if (!g_hc_rec_init) {
+    g_hc_rec_init = 1;
+    const char *p = getenv("SNESRECOMP_INPUT_RECORD");
+    if (p && p[0] && !(g_hc_rec = fopen(p, "w")))
+      fprintf(stderr, "input record: cannot open %s\n", p);
+  }
+  if (!g_hc_rec) return;
+  const uint16_t b = (uint16_t)(word & 0xFFF);
+  if (b == g_hc_rec_last) return;
+  g_hc_rec_last = b;
+  fprintf(g_hc_rec, "%u ", hc_clock(frame, false));
+  if (!b) fputs("-", g_hc_rec);
+  for (int i = 0, first = 1; i < 12; i++)
+    if (b & (1u << i)) { fprintf(g_hc_rec, "%s%s", first ? "" : "+", kNames[i]); first = 0; }
+  fputc('\n', g_hc_rec);
+  fflush(g_hc_rec);
+}
+
 static void hc_advance(uint32_t frame) {
   while (g_hc.next_step < g_hc.step_count &&
          g_hc.steps[g_hc.next_step].frame <= (long)frame) {
@@ -408,14 +430,18 @@ static void hc_advance(uint32_t frame) {
 }
 
 bool HeadlessCapture_HasInput(void) { return g_hc.step_count > 0; }
+void HeadlessCapture_ReleaseInput(void) {
+  g_hc.step_count = g_hc.next_step = 0;
+  memset(g_hc.held, 0, sizeof(g_hc.held));
+}
 
 uint16_t HeadlessCapture_Pad(unsigned seat, uint32_t frame) {
-  hc_advance(frame);
+  hc_advance(hc_clock(frame, false));
   return seat < 4 ? g_hc.held[seat] : 0;
 }
 
 uint32_t HeadlessCapture_InputWord(uint32_t frame) {
-  hc_advance(frame);
+  hc_advance(hc_clock(frame, true));
   return (uint32_t)g_hc.held[0] | ((uint32_t)g_hc.held[1] << 12);
 }
 
@@ -434,11 +460,13 @@ void HeadlessCapture_Finish(void) {
   }
   free(g_hc.steps);
   free(g_hc.canvas);
-  free(g_hc.png_buf);
+  free(g_hc.placed);
+  free(g_hc.rows);
   g_hc.steps = NULL;
   g_hc.canvas = NULL;
-  g_hc.png_buf = NULL;
-  g_hc.png_cap = 0;
+  g_hc.placed = NULL;
+  g_hc.rows = NULL;
+  g_hc.placed_cap = g_hc.rows_cap = 0;
   if (g_hc.enabled)
     fprintf(stderr,
             "capture: %llu frames written, %llu audio samples, present size %dx%d\n",

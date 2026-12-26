@@ -33,9 +33,12 @@ typedef int socket_t;
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <limits.h>
 #include <errno.h>
+#define SNESRECOMP_DEBUG_SERVER_IMPLEMENTATION 1
 #include "debug_server.h"
+#include "program_sources.h"
 
 #ifndef SNESRECOMP_FRAME_FINGERPRINTS
 #define SNESRECOMP_FRAME_FINGERPRINTS 1
@@ -54,10 +57,12 @@ extern int snes_frame_counter;
 #endif
 #include "snes/cpu.h"
 #include "common_cpu_infra.h"
+#include "common_rtl.h"
 #include "snes/dma.h"
 #include "snes/apu.h"
 #include "snes/spc.h"
 #include "snes/snes.h"
+#include "snes/joypad.h"
 #include "snes/saveload.h"
 #include "snes/cart.h"
 #include "snes/superfx.h"
@@ -99,6 +104,7 @@ static uint8_t *s_ram = NULL;
 static uint32_t s_ram_size = 0;
 // Note: s_frame_counter pointer removed — use snes_frame_counter directly
 static volatile int s_paused = 0;
+static atomic_int s_native_capture_parked;
 static volatile int s_step_remaining = 0;  // frames remaining before auto-re-pause
 static volatile int s_run_to_frame_target = -1;  // -1 = disabled
 static volatile int s_pending_loadstate = -1;  // -1 = none, 0-11 = slot to load
@@ -618,7 +624,11 @@ static void dma_tripwire_check(uint8_t mdmaen) {
         s_dma_tripwire.triggered = 1;
         s_dma_tripwire.frame = snes_frame_counter;
         s_dma_tripwire.main_cycles = g_main_cpu_cycles_estimate;
+#if SNESRECOMP_TRACE
         s_dma_tripwire.trace_idx = g_cpu_trace_idx;
+#else
+        s_dma_tripwire.trace_idx = 0;
+#endif
         s_dma_tripwire.channel = (uint8_t)ch;
         s_dma_tripwire.dmap   = reg_latest_value((uint16_t)(base + 0));
         s_dma_tripwire.bbus   = bbus;
@@ -1409,7 +1419,13 @@ void debug_server_profile_latch(int frame_num) {
 // smaller big-state ring). The small-state ring still holds ~100s
 // of every-frame CPU/PPU/DMA/CGRAM/OAM/zeropage/wram_1000 without
 // the 196KB/frame adds.
+#if SNESRECOMP_TRACE
 #define FRAME_HISTORY_SIZE 6000
+#else
+/* Existing history command implementations can compile with the gameplay
+ * server, but no full-state history is allocated or recorded in that build. */
+#define FRAME_HISTORY_SIZE 1
+#endif
 
 // Key RAM addresses snapshotted each frame (must match oracle debug_server.c)
 #define SNAP_BYTES 64
@@ -1745,6 +1761,9 @@ void debug_server_record_frame(int frame) {
 frange_done: ;
     }
 
+#if !SNESRECOMP_TRACE
+    return; /* frame gates and explicit captures work without frame histories */
+#endif
     lock_mutex();
 
     FrameRecord *r = &s_frame_history[s_history_write_idx];
@@ -2332,7 +2351,16 @@ static void request_runtime_control(int control) {
 }
 static void cmd_runtime_pause(const char *args) { (void)args; request_runtime_control(1); }
 static void cmd_runtime_resume(const char *args) { (void)args; request_runtime_control(2); }
-static void cmd_runtime_quit(const char *args) { (void)args; request_runtime_control(3); }
+static void cmd_runtime_quit(const char *args) {
+    (void)args;
+    request_runtime_control(3);
+    /* The host consumes this request on its own thread. Let that thread
+     * leave an explicit debugger/frame-step stop so normal shutdown can
+     * drain recordings and saves without another client command. */
+    s_run_to_frame_target = -1;
+    s_step_remaining = 0;
+    s_paused = 0;
+}
 static void cmd_runtime_refresh(const char *args) { (void)args; request_runtime_control(4); }
 static void cmd_runtime_status(const char *args) {
     (void)args;
@@ -2646,10 +2674,15 @@ static void emit_controller_state(void) {
     uint32_t p2 = (s_controller_inputs >> 12) & 0x0FFFu;
     uint32_t active = s_controller_active & 0x3u;
     send_fmt("{\"ok\":true,\"p1\":\"0x%03x\",\"p2\":\"0x%03x\","
-             "\"p1_active\":%s,\"p2_active\":%s}",
+             "\"p1_active\":%s,\"p2_active\":%s,"
+             "\"guest_p1\":%u,\"auto_read_enabled\":%s,\"auto_p1\":%u}",
              p1, p2,
              (active & 1u) ? "true" : "false",
-             (active & 2u) ? "true" : "false");
+             (active & 2u) ? "true" : "false",
+             g_snes ? g_snes->input1_currentState : 0,
+             g_snes && g_snes->autoJoyRead ? "true" : "false",
+             g_snes ? joypad_auto_read_reg_addr(g_snes, 0x4218) |
+                 (unsigned)joypad_auto_read_reg_addr(g_snes, 0x4219) << 8 : 0);
 }
 
 static void cmd_set_controller(const char *args) {
@@ -2996,7 +3029,7 @@ static void cmd_resume_ring(const char *args) {
  * was never consulted" or "consulted and missed". */
 static void cmd_ws_shadow_stats(const char *args) {
     (void)args;
-    char buf[1024];
+    char buf[2048];
     int pos = snprintf(buf, sizeof(buf), "{\"layers\":[");
     for (int l = 0; l < 2; l++) {
         WsShadowMarginStat st;
@@ -3009,7 +3042,8 @@ static void cmd_ws_shadow_stats(const char *args) {
             "\"prefillSeed\":%llu,\"prefillRefresh\":%llu,"
             "\"westFold\":%llu,\"eastFold\":%llu,"
             "\"westBlank\":%llu,\"eastBlank\":%llu,"
-            "\"westRawFallback\":%llu,\"eastRawFallback\":%llu}",
+            "\"westRawFallback\":%llu,\"eastRawFallback\":%llu,"
+            "\"westHidden\":%llu,\"eastHidden\":%llu}",
             l ? "," : "", l, WsShadowLayerActive(l) ? "true" : "false",
             (unsigned)WsShadowWorldX(l), (unsigned)WsShadowWorldY(l),
             (unsigned)WsShadowScrollX(l), (unsigned)WsShadowScrollY(l),
@@ -3022,7 +3056,9 @@ static void cmd_ws_shadow_stats(const char *args) {
             (unsigned long long)st.westBlank,
             (unsigned long long)st.eastBlank,
             (unsigned long long)st.westRawFallback,
-            (unsigned long long)st.eastRawFallback);
+            (unsigned long long)st.eastRawFallback,
+            (unsigned long long)st.westHidden,
+            (unsigned long long)st.eastHidden);
     }
     pos += snprintf(buf + pos, sizeof(buf) - pos, "]}");
     send_line(buf);
@@ -4304,7 +4340,7 @@ static void _file_sli_func(SaveLoadInfo *info, void *data, size_t size) {
 
 // 4-byte magic + 4-byte version lets us evolve the format.
 #define L3_SNAP_MAGIC 0x4c33534e  /* "L3SN" */
-#define L3_SNAP_VERSION 1
+#define L3_SNAP_VERSION 2
 
 static void cmd_save_state(const char *args) {
     char filename[512];
@@ -4485,6 +4521,10 @@ static void cmd_load_state(const char *args) {
     if (fs.error) {
         send_fmt("{\"error\":\"read failed after %zu bytes\"}", fs.total);
         return;
+    }
+    if (g_snes->cart) {
+      cx4_state_restored(g_snes->cart->cx4);
+      superfx_state_restored(g_snes->cart->superfx);
     }
     PpuResetWidescreenOamHistory(g_snes->ppu);
     send_fmt("{\"ok\":true,\"bytes\":%zu,\"file\":\"%s\"}", fs.total + 8, filename);
@@ -5929,7 +5969,9 @@ static void cmd_get_superfx_state(const char *args) {
         pos += snprintf(buf + pos, sizeof(buf) - pos, "%s\"0x%04x\"",
                         i ? "," : "", f->r[i].data);
     if (pos > 0 && pos < (int)sizeof(buf))
-        pos += snprintf(buf + pos, sizeof(buf) - pos, "],\"trace\":[");
+        pos += snprintf(buf + pos, sizeof(buf) - pos, "],\"trace_enabled\":%s,\"trace\":[",
+                        SNESRECOMP_DEBUG_RINGS ? "true" : "false");
+#if SNESRECOMP_DEBUG_RINGS
     uint64_t first = instruction_count > 16 ? instruction_count - 15 : 1;
     for (uint64_t sequence = first;
          sequence <= instruction_count && pos > 0 && pos < (int)sizeof(buf);
@@ -5943,6 +5985,7 @@ static void cmd_get_superfx_state(const char *args) {
                         (unsigned long long)t->sequence, t->pbr, t->r15,
                         t->opcode, t->sfr);
     }
+#endif
     if (pos > 0 && pos < (int)sizeof(buf) - 2) {
         buf[pos++] = ']';
         buf[pos++] = '}';
@@ -6582,6 +6625,14 @@ extern void cpu_dispatch_found_totals(uint64_t *found1, uint64_t *found0);
 extern long interp_tier_hit_count(void);
 extern void interp_tier2_stats(int *sites, unsigned long long *clean,
                                unsigned long long *bail);
+static void cmd_native_plan_capture(const char *args) {
+    if (!atomic_load(&s_native_capture_parked)) {
+        send_fmt("{\"ok\":false,\"error\":\"pause the guest first\"}"); return;
+    }
+    while (*args == ' ') ++args;
+    send_fmt("{\"ok\":%s}", snes_program_sources_capture(args) ? "true" : "false");
+}
+
 static void cmd_interp_stats(const char *args) {
     (void)args;
     uint64_t f1 = 0, f0 = 0;
@@ -6634,7 +6685,6 @@ static void cmd_interp_stats(const char *args) {
              "\"found1\":%llu,\"found0\":%llu,\"found0_pct\":%.3f,"
              "\"tier_hits\":%ld,\"tier2_sites\":%d,"
              "\"tier2_clean\":%llu,\"tier2_bail\":%llu,"
-             "\"native_irq_runs\":\"unavailable\",\"native_irq_miss\":\"unavailable\","
              "\"interp_insns\":%llu,\"interp_cycles\":%llu,"
              "\"cpu_cycles\":%llu,\"master_cycles\":%llu,"
              "\"interp_cycle_pct\":%.4f,\"aot_cycle_pct\":%.4f,"
@@ -8324,6 +8374,7 @@ static void cmd_post_mortem_dump(const char *args) {
 }
 
 // ---- task #7 focused OAM-overflow trace commands ----
+#if SNESRECOMP_TRACE || SNESRECOMP_REVERSE_DEBUG
 static void cmd_oamblk_range(const char *args) {
     unsigned int lo = 0, hi = 0;
     if (sscanf(args, "%x %x", &lo, &hi) < 2 || hi < lo) {
@@ -8401,6 +8452,7 @@ static void cmd_get_rtstrace(const char *args) {
     send_line(buf);
 }
 
+#endif
 /* ---- Audio observability (always-on rings in audio_trace.c) ---- */
 #include "audio_trace.h"
 #include <math.h>  /* sqrt/log10 for cmd_audio_shadow_div */
@@ -8483,6 +8535,19 @@ static void cmd_audio_stats(const char *args) {
     }
     snprintf(buf + pos, sizeof(buf) - pos, "]}");
     send_line(buf);
+}
+
+/* audio_delivery — recomp-audio-core host delivery counters: output rate,
+ * bridge fill, servo correction, pushed/pulled frames, underruns, overflow
+ * drops, concealment, turbo drops and drained-bridge recoveries. */
+static void cmd_audio_delivery(const char *args) {
+    (void)args;
+    char stats[768];
+    if (RtlAudioDeliveryStatsJson(stats, sizeof(stats)) <= 0) {
+        send_fmt("{\"error\":\"audio delivery unavailable\"}");
+        return;
+    }
+    send_fmt("{\"ok\":true,\"delivery\":%s}", stats);
 }
 
 /* audio_events — DSP reg writes / drop runs / consume events / CPU<->SPC
@@ -8966,12 +9031,14 @@ static void cmd_spc_dump(const char *args) {
 
 typedef struct { const char *name; void (*handler)(const char *args); } CmdEntry;
 static const CmdEntry s_commands[] = {
+#if SNESRECOMP_TRACE
     {"game",          cmd_game},
     {"cyc_anchor",       cmd_cyc_anchor},
     {"cyc_region",       cmd_cyc_region},
     {"cyc_anchor_reset", cmd_cyc_anchor_reset},
     {"cyc_ring",         cmd_cyc_ring},
     {"audio_stats",   cmd_audio_stats},
+    {"audio_delivery", cmd_audio_delivery},
     {"audio_events",  cmd_audio_events},
     {"audio_wav",     cmd_audio_wav},
     {"spc_dump",      cmd_spc_dump},
@@ -9001,6 +9068,7 @@ static const CmdEntry s_commands[] = {
     {"db_trip_get",    cmd_db_trip_get},
     {"dispatch_log_get", cmd_dispatch_log_get},
     {"interp_stats", cmd_interp_stats},
+    {"native_plan_capture", cmd_native_plan_capture},
     {"interp_profile", cmd_interp_profile},
     {"ppu_frames",     cmd_ppu_frames},
     {"ppu_dmas",       cmd_ppu_dmas},
@@ -9176,6 +9244,36 @@ static const CmdEntry s_commands[] = {
     {"muldiv_check",   cmd_muldiv_check},
     {"get_frame_extended", cmd_get_frame_extended},
     {"get_frame_range_extended", cmd_get_frame_range_extended},
+#else
+    {"game", cmd_game},
+    {"ping", cmd_ping},
+    {"frame", cmd_frame},
+    {"read_ram", cmd_read_ram},
+    {"write_ram", cmd_write_ram},
+    {"dump_ram", cmd_dump_ram},
+    {"read_sram", cmd_read_sram},
+    {"get_v2_cpu", cmd_get_v2_cpu},
+    {"get_ppu_state", cmd_get_ppu_state},
+    {"interp_stats", cmd_interp_stats},
+    {"interp_profile", cmd_interp_profile},
+    {"pause", cmd_pause},
+    {"continue", cmd_continue},
+    {"step", cmd_step},
+    {"run_to_frame", cmd_run_to_frame},
+    {"runtime_pause", cmd_runtime_pause},
+    {"runtime_resume", cmd_runtime_resume},
+    {"runtime_quit", cmd_runtime_quit},
+    {"runtime_refresh", cmd_runtime_refresh},
+    {"runtime_status", cmd_runtime_status},
+    {"set_controller", cmd_set_controller},
+    {"get_controller", cmd_get_controller},
+    {"clear_controller", cmd_clear_controller},
+    {"save_state", cmd_save_state},
+    {"load_state", cmd_load_state},
+    {"savestate", cmd_savestate},
+    {"loadstate", cmd_loadstate},
+    {"screenshot", cmd_screenshot},
+#endif
     {NULL, NULL}
 };
 
@@ -9254,6 +9352,7 @@ int debug_server_init(int port) {
      * ~30 MB, render ring ~170 KB), unlike the REVERSE_DEBUG-gated VRAM
      * rings. They record from this point so probes query a recent window
      * rather than arm-then-capture. */
+#if SNESRECOMP_TRACE
     s_oam_wr.log = (OamWriteEntry *)calloc(OAM_WRITE_RING_ENTRIES, sizeof(OamWriteEntry));
     s_oam_rd.log = (OamRenderEntry *)calloc(OAM_RENDER_RING_ENTRIES, sizeof(OamRenderEntry));
     fprintf(stderr,
@@ -9263,6 +9362,9 @@ int debug_server_init(int port) {
         OAM_RENDER_RING_ENTRIES,
         (unsigned long long)(((uint64_t)OAM_RENDER_RING_ENTRIES * sizeof(OamRenderEntry)) >> 10),
         (s_oam_wr.log && s_oam_rd.log) ? "" : " [ALLOC FAILED]");
+#else
+    fprintf(stderr, "[debug_server] gameplay controls; forensic histories disabled\n");
+#endif
 
 #if SNESRECOMP_REVERSE_DEBUG
     // Always-on WRAM trace: arm a single full-WRAM range so every store
@@ -9317,6 +9419,7 @@ int debug_server_init(int port) {
     }
 #endif
 
+    /* SNESRECOMP_RASTER_INSPECTION=1: allocate the per-scanline raster inspection history the debug server uses to list and redraw past frames; default off. */
     const char *inspection = getenv("SNESRECOMP_RASTER_INSPECTION");
     if (inspection && !strcmp(inspection, "1")) {
         s_raster_inspection = SnesRasterInspectionCreate();
@@ -9499,6 +9602,7 @@ void debug_server_start_paused(void) {
 }
 
 void debug_server_wait_if_paused(void) {
+    if (s_paused) atomic_store(&s_native_capture_parked, 1);
     while (s_paused) {
 #ifdef _WIN32
         Sleep(10);
@@ -9506,6 +9610,7 @@ void debug_server_wait_if_paused(void) {
         usleep(10000);
 #endif
     }
+    atomic_store(&s_native_capture_parked, 0);
 }
 
 void debug_server_on_trace_block(CpuState *cpu, uint32_t pc24) {
@@ -9586,6 +9691,10 @@ int debug_server_consume_savestate(void) {
 
 uint32_t debug_server_get_controller_inputs(void) {
     return s_controller_inputs;
+}
+void debug_server_release_controller_inputs(void) {
+    s_controller_inputs = s_controller_active = 0;
+    SnesReviewReleaseInput();
 }
 
 uint32_t debug_server_get_controller_active_mask(void) {

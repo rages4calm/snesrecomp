@@ -191,8 +191,32 @@ normalisation and the same redirect.
 | Another body reaches the PC (fall-through, `end:` range covering it) | once, in that body | none |
 | Mirror-bank body (`$80:xxxx`) | once, with the mirror `pc24` | none |
 | A variant with no compiled body (LLE-only) | none | once per execution |
+| The block hands its instruction back (region-paced: unmodeled, MMIO, a pointer it cannot preview) | once, before the hand-back | none: the same execution |
+| The interpreter resumes a suspended compiled frame at the hooked PC | none: the same execution | once, before the resume |
 | Redirect | `goto` the target block | `interp_bridge_pre_opcode_redirect` |
 | Disarmed | one load + branch, no call | no registration |
+
+### One call per execution
+
+Two tier changes put one execution of the hooked instruction in front of
+both tiers before it runs. Region-paced compiled code calls the hook, then
+hands the instruction itself to the interpreter when it does not model it
+(Breath of Fire's `JMP ($BA4B,X)` at `$80:BA48`); the interpreter would run
+its pre-opcode registration for the same instruction. And when a deadline
+suspends a compiled frame at the hooked block, the interpreter resumes at
+that PC, runs the hook, then continues the frame compiled from there
+(`$80:BA6E`); the block would run it again. Before the runtime handled this,
+a text-to-speech hook spoke "aacqquirredd".
+
+`snes_mod_hook_invoke`, which both tiers call, remembers the last call that
+let its instruction go ahead (returned 0) together with `g_cpu.cycles` and
+`g_interp_bridge_state_loads`. Every executed instruction advances
+`g_cpu.cycles` in both tiers, so a later call for a PC of the same hook with
+both values unchanged is the same execution: it returns 0 without calling the
+callback. A state load takes the cycle counter back, so it counts as a new
+execution even at the same cycle (run-ahead replays the frames it ran ahead).
+A host or test that resets the CPU some other way and expects a hook to run
+again at the same cycle count increments `g_interp_bridge_state_loads`.
 
 ## Analysis
 
@@ -229,11 +253,16 @@ like any other unresolved site. Move the hook, or declare the jump with
   * redirect to a mid-routine target and to an `RTS`;
   * the `$80` mirror body;
   * a deadline in the prologue, at the hooked block and on a loop back-edge;
+  * a repeated call for one execution not repeated, a new execution or a
+    state load running it again;
   * recursion;
   * fall-through from another body;
   * the `LDA #0 ; BEQ` fold that would be wrong without the barrier;
 * the same scenarios through `interp_bridge` with the real interpreter,
   reaching identical final states;
+* one call when the hooked instruction changes tier, through the real
+  interpreter and `tests/interp816/bridge_test.c`'s compiled-resume fixture:
+  a compiled hand-back and an interpreted resume of a compiled frame;
 * dev-build traps and production corrections;
 * program emission into every body, the mirror and the table, and no change
   without the directive.

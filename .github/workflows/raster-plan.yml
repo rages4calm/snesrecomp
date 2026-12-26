@@ -22,6 +22,8 @@ on:
       - 'runner/tests/raster_plan/**'
       - '.github/workflows/raster-plan.yml'
   workflow_dispatch:
+  schedule:
+    - cron: '17 9 * * 3'
 permissions:
   contents: read
 jobs:
@@ -29,7 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS: weekly and by hand only. GitHub often has no free Mac, which fails the whole run.
+        os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'pull_request') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6

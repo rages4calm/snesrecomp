@@ -153,6 +153,9 @@ explains how to compare execution with an independent emulator.
 
 ## 6. Keep the stock game working as you add features
 
+[What this fork adds](../README.md#what-this-fork-adds) lists the widescreen,
+presentation and menu features a port can turn on, each with its guide.
+
 Once the original game is reliable, add one enhancement at a time and replay
 the same checks. A wider picture needs correct scenery, object visibility
 and HUD placement. A multiplayer menu needs an actual synchronized game.

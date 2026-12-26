@@ -28,6 +28,7 @@ Public API:
 """
 
 from dataclasses import dataclass, field
+from v2.source_reads import image_length, record_decoded_graph
 from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -80,7 +81,7 @@ def _dispatch_target_is_padding(rom: bytes, bank: int, pc16: int,
         off = lorom_offset(bank, pc16)
     except AssertionError:
         return True
-    if off + window > len(rom):
+    if off + window > image_length(rom):
         return True
     blob = rom[off:off + window]
     if all(b == 0xFF for b in blob):
@@ -239,7 +240,7 @@ def _autorecover_indirect_xtable(rom: bytes, bank: int, insn,
             off = lorom_offset(bank, tbl_pc & 0xFFFF)
         except AssertionError:
             break
-        if off + entry_size - 1 >= len(rom):
+        if off + entry_size - 1 >= image_length(rom):
             break
         addr16 = rom[off] | (rom[off + 1] << 8)
         if entry_size == 3:
@@ -328,7 +329,7 @@ def _autorecover_local_stride_runway(rom: bytes, bank: int, func_start: int,
             off = lorom_offset(bank, pc16)
         except AssertionError:
             return None
-        if off >= len(rom):
+        if off >= image_length(rom):
             return None
         return rom[off]
 
@@ -713,8 +714,9 @@ def _resolve_indirect_dispatch_targets(rom: bytes, bank: int, insn,
                    index. Target = (rom[bk+i] << 16) | (rom[hi+i] << 8) | rom[lo+i].
                    This is the Module_MainRouting / JML [DP] form.
 
-    All table reads are in the dispatching insn's bank (`bank`). LoROM
-    range check + ROM-length check applied per entry; out-of-range
+    Table reads are in the dispatching insn's bank (`bank`), except that
+    `JMP (abs)` / `JML [abs]` read the pointer named by their own operand
+    from bank 0, whatever bank they run in. LoROM range check + ROM-length check applied per entry; out-of-range
     returns None (cfg/ROM mismatch).
     """
     count = int(auth['count'])
@@ -732,7 +734,7 @@ def _resolve_indirect_dispatch_targets(rom: bytes, bank: int, insn,
             # so every downstream consumer can skip the slot consistently.
             if tv == 0:
                 entries.append(0)
-            elif get_rom_mapping() == 'hirom' and _dispatch_kind(insn, bases) == 'short':
+            elif get_rom_mapping() in ('hirom', 'exhirom') and _dispatch_kind(insn, bases) == 'short':
                 # An inherited contract may spell the physical target in its
                 # authored bank. Near transfers keep the executing PB, which
                 # can give the same bytes different successors (ROM vs RAM).
@@ -756,7 +758,7 @@ def _resolve_indirect_dispatch_targets(rom: bytes, bank: int, insn,
                 hi_off = lorom_offset(bank, (hi_base + i) & 0xFFFF)
             except AssertionError:
                 return None
-            if max(lo_off, hi_off) >= len(rom):
+            if max(lo_off, hi_off) >= image_length(rom):
                 return None
             lo = rom[lo_off]
             hi = rom[hi_off]
@@ -765,7 +767,7 @@ def _resolve_indirect_dispatch_targets(rom: bytes, bank: int, insn,
                     bk_off = lorom_offset(bank, (bk_base + i) & 0xFFFF)
                 except AssertionError:
                     return None
-                if bk_off >= len(rom):
+                if bk_off >= image_length(rom):
                     return None
                 eb = rom[bk_off]
                 entries.append((eb << 16) | (hi << 8) | lo)
@@ -781,16 +783,18 @@ def _resolve_indirect_dispatch_targets(rom: bytes, bank: int, insn,
     # Entry size: 3 for JML/JSL and for opcode DC (`JMP [abs]`, a
     # 3-byte instruction that loads a 24-bit target); otherwise 2.
     entry_size = 3 if _dispatch_kind(insn) == 'long' else 2
+    table_bank = (0 if insn.mode == INDIR and base == (insn.operand & 0xFFFF)
+                  else bank)
     entries: List[int] = []
     tbl_pc = base
     for _i in range(count):
         if tbl_pc + entry_size - 1 > 0xFFFF:
             return None
         try:
-            off = lorom_offset(bank, tbl_pc & 0xFFFF)
+            off = lorom_offset(table_bank, tbl_pc & 0xFFFF)
         except AssertionError:
             return None
-        if off + entry_size - 1 >= len(rom):
+        if off + entry_size - 1 >= image_length(rom):
             return None
         addr16 = rom[off] | (rom[off + 1] << 8)
         if entry_size == 3:
@@ -1091,7 +1095,7 @@ def _pea_ptrcall_return_pc(rom: Optional[bytes], bank: int, pc: int,
         off = lorom_offset(bank, prev_pc)
     except AssertionError:
         return fallback_next & 0xFFFF
-    if off + 2 >= len(rom) or rom[off] != 0xF4:  # PEA abs
+    if off + 2 >= image_length(rom) or rom[off] != 0xF4:  # PEA abs
         return fallback_next & 0xFFFF
     pea_operand = rom[off + 1] | (rom[off + 2] << 8)
     return (pea_operand + 1) & 0xFFFF
@@ -1112,6 +1116,12 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
         ... (A preserved: STA dp/abs, CLC/SEC) ...
         ADC #N           ; advance the return address by N
         STA $rr,S        ; write it back to the SAME slot
+
+    `INC A` / `DEC A` advance it by one each (Breath of Fire's shared tail at
+    $8B:F2B1: LDA $04,S / INC A / STA $00 / INC A / STA $04,S, 2 bytes). The
+    scan follows an unconditional JMP abs or BRA to its target, so a routine
+    that sets up and then jumps into a shared tail is read along the path it
+    runs; its stack depth and widths carry across the jump.
 
     N is the count of inline bytes every call site must skip after the
     JSR/JSL (see `_labeled_successors`). Auto-detecting this from the
@@ -1223,7 +1233,7 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
             off = lorom_offset(bank, pc)
         except AssertionError:
             return None
-        if off >= len(rom):
+        if off >= image_length(rom):
             return None
         try:
             ins = decode_insn(rom, off, pc, bank, m=m, x=x)
@@ -1459,6 +1469,13 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
             x_pulled = False
             x_pulled_size = 0
             x_added = 0
+        elif op in (0x1A, 0x3A) and (a_slot is not None or a_pulled):
+            # INC A / DEC A: +-1, carry neither read nor written.
+            width_mask = 0xFF if m else 0xFFFF
+            a_added = (a_added + (1 if op == 0x1A else -1)) & width_mask
+        elif op in (0x4C, 0x80):                  # JMP abs / BRA: follow
+            pc = ins.operand & 0xFFFF
+            continue
         elif op in (0x9A, 0x1B, 0xFB):           # TXS / TCS / XCE
             return None
         elif op in CONTROL_TRANSFER:
@@ -1598,7 +1615,7 @@ def detect_dp_return_inline_arg_bytes(rom: bytes, bank: int, addr: int,
             off = lorom_offset(bank, pc)
         except AssertionError:
             return None
-        if off >= len(rom):
+        if off >= image_length(rom):
             return None
         try:
             ins = decode_insn(rom, off, pc, bank, m=m, x=x)
@@ -1701,7 +1718,7 @@ def classify_dispatch_helper(rom: bytes, bank: int, addr: int,
             offset = lorom_offset(bank, pc)
         except AssertionError:
             return None
-        if offset >= len(rom):
+        if offset >= image_length(rom):
             return None
         try:
             ins = decode_insn(rom, offset, pc, bank, m=m, x=x)
@@ -1946,6 +1963,7 @@ def _identity(obj):
     return _ObjectIdentity(obj) if obj is not None else None
 
 
+@record_decoded_graph
 def decode_function(rom: bytes, bank: int, start: int,
                     entry_m: int, entry_x: int,
                     *, end: Optional[int] = None,
@@ -2060,13 +2078,7 @@ def decode_function(rom: bytes, bank: int, start: int,
 def _decode_function_uncached(rom: bytes, bank: int, start: int,
                               entry_m: int, entry_x: int,
                               **kwargs) -> "FunctionDecodeGraph":
-    """Decode passes until no sibling split holds a pending push.
-
-    A jump onto a sibling entry is a tail edge only when the path holds no
-    bytes of its own on the stack. With an outstanding PHB/PHA/PHX/PHY/PHD/...
-    the sibling's pulls consume this entry's pushes, and split there its RTS
-    looks like an outer-caller return (issue #323). Such siblings are decoded
-    through, as for a pending PHP. Mirrors decode_function in decoder.rs.
+    """Decode passes until the pushed-continuation RTS set is stable.
 
     An RTS that pops a word this function pushed (PEA <cont-1> ... RTS, or a
     cfg `rtsstack` PHA) is a local goto, not a return. Which RTSes do that is
@@ -2075,21 +2087,13 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
     keeps changing is abandoned: those RTSes stay returns and the variant
     keeps its unproven-nonlocal-return dependency.
     """
-    through: Set[int] = set()
     rts_gotos: Dict[DecodeKey, Tuple[int, ...]] = {}
     rts_rounds = 0
     rts_abandoned = False
     while True:
         graph = _decode_function_pass(rom, bank, start, entry_m, entry_x,
-                                      through=frozenset(through),
                                       rts_gotos=dict(rts_gotos), **kwargs)
         changed = False
-        sibling_entry_pcs = kwargs.get('sibling_entry_pcs')
-        if sibling_entry_pcs is not None:
-            before = len(through)
-            through.update(_sibling_splits_with_pending_push(
-                graph, sibling_entry_pcs))
-            changed |= len(through) != before
         if not rts_abandoned:
             found = _rts_continuation_targets(graph)
             if found != rts_gotos:
@@ -2106,23 +2110,6 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
 
 # Re-decode rounds allowed for the pushed-continuation RTS set to settle.
 _RTS_GOTO_MAX_ROUNDS = 16
-
-
-def _sibling_splits_with_pending_push(graph: "FunctionDecodeGraph",
-                                      sibling_entry_pcs) -> List[int]:
-    """16-bit sibling entry PCs this graph splits at while the jumping path
-    holds a positive local stack delta."""
-    out_states, _ = _stack_delta_dataflow(graph)
-    out: List[int] = []
-    for key, di in graph.insns.items():
-        for succ in di.successors:
-            pc16 = succ.pc & 0xFFFF
-            if succ in graph.insns or pc16 not in sibling_entry_pcs:
-                continue
-            if any(state is not None and state > 0
-                   for state in out_states.get(key, ())):
-                out.append(pc16)
-    return out
 
 
 def _decode_function_pass(rom: bytes, bank: int, start: int,
@@ -2146,7 +2133,6 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
                      live_operand_sites: Optional[set] = None,
                      mod_hook_sites: Optional[set] = None,
                      mod_hook_target_sites: Optional[set] = None,
-                     through: frozenset = frozenset(),
                      rts_gotos: Optional[Dict] = None,
                     ) -> FunctionDecodeGraph:
     """Decode a function starting at (bank, start) with entry (m, x) state.
@@ -2300,7 +2286,7 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
                 and not getattr(graph, 'has_internal_stack_dispatch', False)
                 and not key.p_stack
                 and pc in sibling_entry_pcs
-                and pc not in through):
+                and not _pending_local_push(graph, addr24(bank, pred_pc))):
             boundary = ((bank << 16) | (pred_pc & 0xFFFF), key)
             if boundary not in graph.boundary_exits:
                 graph.boundary_exits.append(boundary)
@@ -2316,7 +2302,7 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
             offset = lorom_offset(bank, pc)
         except AssertionError:
             continue
-        if offset >= len(rom) or not is_materialized_rom_address(bank, pc, offset):
+        if offset >= image_length(rom) or not is_materialized_rom_address(bank, pc, offset):
             continue
 
         insn = decode_insn(rom, offset, pc, bank, m=key.m, x=key.x)
@@ -2339,7 +2325,7 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
                 pred_offset = lorom_offset(bank, pred_pc & 0xFFFF)
             except AssertionError:
                 pred_offset = None
-            pred_is_cond_branch = (pred_offset is not None and pred_offset < len(rom)
+            pred_is_cond_branch = (pred_offset is not None and pred_offset < image_length(rom)
                                    and rom[pred_offset] in (0x10, 0x30, 0x50, 0x70,
                                                             0x90, 0xB0, 0xD0, 0xF0))
         authority_data_trap = (pred_is_cond_branch and insn.mnem == 'BRK'
@@ -2425,7 +2411,7 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
                     tbl_off = lorom_offset(bank, tbl_pc)
                 except AssertionError:
                     break
-                if tbl_off + entry_size - 1 >= len(rom):
+                if tbl_off + entry_size - 1 >= image_length(rom):
                     break
                 lo = rom[tbl_off]
                 hi = rom[tbl_off + 1]
@@ -2604,7 +2590,8 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
                         }
             # Static single-target form: `JMP ($<abs>)` / `JML [$<abs>]`
             # where <abs> is in ROM range ($8000+). The pointer lives
-            # directly in ROM at (bank, abs) — read it once at decode
+            # directly in ROM at (0, abs): the CPU reads this pointer from
+            # bank 0, not from the program bank. Read it once at decode
             # time and treat the site as a 1-entry dispatch. Equivalent
             # to a plain JMP to the read target, but produced as a
             # dispatch so the same emit path applies.
@@ -2613,8 +2600,8 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
                 tbl_pc = insn.operand & 0xFFFF
                 entry_size = 3 if _dispatch_kind(insn) == 'long' else 2
                 try:
-                    tbl_off = lorom_offset(bank, tbl_pc)
-                    rom_ok = tbl_off + entry_size - 1 < len(rom)
+                    tbl_off = lorom_offset(0, tbl_pc)
+                    rom_ok = tbl_off + entry_size - 1 < image_length(rom)
                 except AssertionError:
                     rom_ok = False
                 if rom_ok:
@@ -2672,7 +2659,7 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
                     elif is_ptr_call:
                         # Value-matched switch on the pointer loaded from the
                         # operand address (codegen INDIR path keys on a single
-                        # table_base to read `cpu_read16(PB, operand)`).
+                        # table_base to read `cpu_read16(0, operand)`).
                         insn.dispatch_table_bases = (insn.operand & 0xFFFF,)
                         insn.dispatch_call = True
                     elif is_local_goto:
@@ -2788,11 +2775,11 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
                 if helper == '__balanced_interp__' and rom is not None:
                     try:
                         pea = lorom_offset(bank, (pc - 3) & 0xFFFF)
-                        if (pea + 2 < len(rom) and rom[pea] == 0xF4):
+                        if (pea + 2 < image_length(rom) and rom[pea] == 0xF4):
                             pushed_call_size = 2
                             try:
                                 phk = lorom_offset(bank, (pc - 4) & 0xFFFF)
-                                if phk < len(rom) and rom[phk] == 0x4B:
+                                if phk < image_length(rom) and rom[phk] == 0x4B:
                                     pushed_call_size = 3
                             except AssertionError:
                                 pass
@@ -3078,7 +3065,7 @@ def _decode_function_pass(rom: bytes, bank: int, start: int,
                         tbl_off = lorom_offset(bank, tbl_pc)
                     except AssertionError:
                         break
-                    if tbl_off + entry_size - 1 >= len(rom):
+                    if tbl_off + entry_size - 1 >= image_length(rom):
                         break
                     addr16 = rom[tbl_off] | (rom[tbl_off + 1] << 8)
                     if kind == 'long':
@@ -3337,6 +3324,19 @@ def _return_stack_delta_states(
 ) -> Dict[int, Set[Optional[int]]]:
     """Return local stack deltas reaching each RTS/RTL/RTI site."""
     return _stack_delta_dataflow(graph)[1]
+
+
+def _pending_local_push(graph: 'FunctionDecodeGraph', pc24: int) -> bool:
+    """True when the instruction at `pc24` hands its successor a positive
+    local stack delta. A sibling jump with outstanding local pushes still
+    belongs to this frame (issue #323): the sibling's pulls consume this
+    entry's pushes. Uses the exit solver's stack model. Peer:
+    pending_local_push in decoder.rs."""
+    out_states, _ = _stack_delta_dataflow(graph)
+    return any(state is not None and state > 0
+               for key, states in out_states.items()
+               if (key.pc & 0xFFFFFF) == pc24
+               for state in states)
 
 
 def _stack_delta_dataflow(
@@ -4464,3 +4464,9 @@ def _apply_constant_z_fold(graph: FunctionDecodeGraph,
     for k in list(graph.insns.keys()):
         if k not in reachable:
             del graph.insns[k]
+    # A call on the removed path is not part of the function: its unproven
+    # callee must not hold the live code back. Mirrors the native decoder.
+    live_pcs = {k.pc & 0xFFFFFF for k in graph.insns}
+    graph.unknown_callee_exit_sites = [
+        site for site in graph.unknown_callee_exit_sites
+        if (site[0] & 0xFFFFFF) in live_pcs]

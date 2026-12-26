@@ -70,6 +70,22 @@ that session made. Check a build seeded this way against the interpreter before 
 
 After seeding: regenerate, then run the safety pass ([STACK_IDIOM_PASS.md](STACK_IDIOM_PASS.md)).
 
+## Banks
+
+On HiROM a routine is listed at the bank the game runs it from (usually `$C0-$FD`). A project seeded by an older version
+lists it under `$40-$7D`: that works too, since the runtime lookup tries both, but the routine is generated twice when
+other compiled code calls it. Neither seeder adds a second entry for a routine listed under its mirror. On LoROM
+everything is listed under `$00-$7D`.
+
+## A seeded routine still runs interpreted
+
+A capture from the new build shows it as `missing_exact_variant`. That reason also covers a routine that was listed at
+the right address and width but that the generator refused to compile. `src/gen/program_manifest.json` has the answer:
+look up `nodes["C34984:M1X0"]` and read `disposition` and `reasons`. One refused routine holds back every routine that
+calls it (`unproven_call_at_<site>_to_<callee>`), so follow those to the few at the bottom, typically an indirect call
+through a table of unknown size or a task switch, and fix those
+([NATIVE_EXIT_PROOF_TRIAGE.md](NATIVE_EXIT_PROOF_TRIAGE.md), [GAP_BRACKET.md](GAP_BRACKET.md)).
+
 ## Tests
 
 `tests/test_compile_list_seed.py` covers the mapping detection per cartridge type, the descent (calls, tables, a RAM

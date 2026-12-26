@@ -209,9 +209,52 @@ static void test_armed_shadow_still_verifies(void) {
   set_shadow_env(NULL);
 }
 
+/* A private instance (noAudioTrace, apu_setAudioTrace) produces the same PCM
+ * and state as a traced one but adds nothing to the global trace; a traced
+ * instance still records every sample, write and consume. */
+static void test_per_instance_trace_opt_out(void) {
+  uint8_t aram_a[0x10000] = {0}, aram_b[0x10000] = {0};
+  AudioTraceStats s0, s1, s2;
+  set_shadow_env(NULL);
+  Dsp *priv = dsp_init(aram_a), *ref = dsp_init(aram_b);
+  check(priv && ref, "allocated opt-out DSPs");
+  if (!priv || !ref) return;
+  check(!priv->noAudioTrace, "a new DSP is traced by default");
+  check(offsetof(Dsp, noAudioTrace) < offsetof(Dsp, ram),
+        "trace opt-out stays outside dsp_saveload region");
+  seed_dsp(priv); seed_dsp(ref);
+  priv->noAudioTrace = true;
+  int16_t heard[32];
+
+  audio_trace_get_stats(&s0);
+  for (unsigned i = 0; i < 8; ++i) dsp_cycle(priv);
+  dsp_write(priv, 0x0c, 0x40);
+  check(dsp_getSamples(priv, heard, 4) == 4, "private DSP still plays");
+  dsp_advance(priv, 2);
+  audio_trace_get_stats(&s1);
+  check(s1.produced == s0.produced && s1.reg_writes == s0.reg_writes &&
+        s1.consumed == s0.consumed && s1.consume_calls == s0.consume_calls,
+        "private DSP added to the global trace");
+
+  for (unsigned i = 0; i < 8; ++i) dsp_cycle(ref);
+  dsp_write(ref, 0x0c, 0x40);
+  check(dsp_getSamples(ref, heard, 4) == 4, "traced DSP plays");
+  dsp_advance(ref, 2);
+  audio_trace_get_stats(&s2);
+  check(s2.produced - s1.produced == 8 && s2.reg_writes - s1.reg_writes == 1 &&
+        s2.consumed - s1.consumed == 6,
+        "traced DSP no longer recorded in full");
+
+  size_t guest = offsetof(Dsp, ram);
+  check(!memcmp((uint8_t *)priv + guest, (uint8_t *)ref + guest, sizeof(Dsp) - guest),
+        "the opt-out changed what the DSP produced");
+  dsp_free(priv); dsp_free(ref);
+}
+
 int main(void) {
   check(offsetof(Dsp, shadow) < offsetof(Dsp, ram),
         "shadow pointer remains outside dsp_saveload region");
+  test_per_instance_trace_opt_out();
   test_disabled_shadow_allocation();
   test_direct_forensic_counters();
   test_disabled_shadow_preserves_pcm_and_state();

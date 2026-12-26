@@ -85,5 +85,16 @@ int main(void) {
     }
     assert(!rmdir_one("mixed.msu"));
     puts("MSU explicit file, mixed-pack audio/data, saved bookmark, legacy folder/prefix and disabled controls passed");
+    /* A pack only the host drives: hidden from the guest, alive for the host. */
+    init("anything");
+    assert(msu1_enabled() && msu1_guest_port());
+    msu1_set_guest_port(false);
+    assert(msu1_enabled() && !msu1_guest_port());
+    assert(msu1_read(0x2002) == 'S');
+    init("anything");
+    assert(!msu1_guest_port());          /* the title's choice outlives a new init */
+    msu1_set_guest_port(true);
+    init("off");
+    assert(!msu1_guest_port());
     return 0;
 }

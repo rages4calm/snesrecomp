@@ -94,6 +94,13 @@ other per-line policy (clamp band, layer mask, mirror/repeat/stretch, BG3
 widen) therefore wins over this one, so a status band is excluded simply by
 clamping it.
 
+**Which way the margins move.** A world band's margins move with the picture. The
+viewport mirror (`PpuSetWidescreenLayerMirror`) turns the picture round at the
+screen edge, so its margins move against it: use that one only for a layer that
+does not scroll. Correcting its direction in screen space instead tears a seam at
+the edge that grows with the scroll. A layer that really scrolls round its own
+map needs no band at all, since the map's wrap is already right.
+
 **Case:** GWED (`GundamWingEndlessDuelSNESRecomp`). BG1 is a 64x64 map authored
 only in map px [64,448); the camera X clamp is [64,192], so the native 256 view
 spans exactly [64,448) at the walls and the 43px margins are the only thing
@@ -244,6 +251,158 @@ frames remain capped at 800 pixels. The 684/800 tests use independent 256px
 renders as their oracle, including both extremes and physical HUD placement.
 Ordinary 9-bit OBJ coordinates still require title-owned positioning/hints;
 larger background buffers alone do not establish ultra-wide sprite coverage.
+
+### P2e. A finite still picture continues from its own tiles
+
+A battle ground or title picture can be exactly 32 tiles wide, with nothing
+past it in VRAM or the ROM. It does not repeat (P3 has no period to find) and a
+mirror folds every slanted wall into a V (P2b suits a flat floor only).
+
+`WsPictureExtendLayer` (`snes/ws_picture_extend.h`) makes tilemap entries for
+both sides. Every side cell copies the picture cell a constant step nearer the
+middle. Cells with one step join as the art itself does, so a wall that falls 2
+tiles every 4 keeps its slope; the solver chooses steps per region so the joins
+between regions show least. The entries go through the ordinary renderer, so
+palette cycling, fades and flashes reach the sides too.
+
+1. When the picture is up and its colours are loaded, compare
+   `WsPictureLayerKey` with the last one; extend again only when it changed.
+   The key leaves the palette out, but the solver compares colours: a game that
+   shows one picture in several palettes must add the palette (or its own
+   picture number) to the check, or it reuses sides made for other colours.
+2. Register a `WsShadowSetWorldProvider` that answers side columns from
+   `WsPictureExtensionEntry` with `kWsShadowOverride`, and pass
+   `nativeOverrides = true`. A screen shake moves the picture a few pixels, and
+   the tile across the native edge is then a side tile; with
+   `kWsShadowMarginOverride` it is read from VRAM and leaves an 8-pixel gap.
+3. Check `score[0]` (left) and `score[1]` (right). Keep the plain border on a
+   side that scores badly; `PpuSetExtraSideSpace` takes each side separately.
+4. Accept the picture on the main or the sub screen when testing whether it is
+   up: a spell can move it to the sub screen for colour maths.
+5. When an effect turns the picture off for a few frames (lightning, a flash),
+   keep the side space open with the layers clamped, so the backdrop colour
+   fills the sides instead of the border flickering in.
+6. Optional: `WsPictureExtensionSave` writes the sides as a text file of tile
+   numbers, and `WsPictureExtensionTouchUp` lays an edited one back over the
+   made sides. Fix the few bad pictures by hand and keep the rest automatic.
+7. Optional: `WsPictureExtendLayerWith(..., &kWsPictureWide, ...)` solves with a
+   second method, made for 32:9 (below). Look at both before choosing.
+8. A picture that moves (animation frames stacked in one tilemap, or a map that
+   scrolls) must keep one side through the fight: extend once, then match each
+   map row to a solved row with the same entries instead of extending again.
+9. To hide the solve, run it while the screen is still black before the fight,
+   then compare the background colours on the first lit frame and solve again
+   only if they changed. On Breath of Fire all 103 finished in the black.
+10. Something drawn into the picture itself (a boss on the ground layer) can be
+   copied into the sides. Blank the columns where the second copy would show.
+
+Measured on Breath of Fire's 103 battle grounds (32x20 tiles): 9 tiles a side
+(16:9) takes 5 ms on average and 9 ms at worst, once per battle; 22 tiles (32:9)
+takes 10 and 23 ms. At 16:9, 9 of the 206 sides score above 8, and those are the
+ones that look wrong: a pillar cut by the edge, a wall nothing in the picture
+continues. Repeats show towards the outer edge at 32:9. A side made this way is
+invented: it looks like the picture, but says nothing about what is there.
+Sprites, windows and other layers still follow their own rules (P7 to P9).
+
+**The wide method.** Three things differ. A slope that leaves the picture's
+height goes on along the edge row, so the area behind a wall fills with wall
+instead of stairs. A join may also rest on the touching pixels alone, and one
+hard cut costs more than many soft ones. Colours are compared lifted
+(value^0.6), because cuts in dark art show more than their numbers say. It
+solves along rows as well as down columns. All of it came from the Breath of
+Fire II port.
+
+Compared by eye on Breath of Fire's 103 grounds and 56 of Breath of Fire II, it
+looked better in most of those where the two methods differ most, at 16:9 and
+at 28 tiles a side. A few got worse: a rim or a wall that stops where the first
+method carried it on. It takes 11 ms on average and 30 at worst at 9 tiles a
+side (6 and 13 with the first method), and 39 and 89 ms at 28 tiles (19 and
+44), on a desktop PC, once per picture.
+
+Its scores are counted differently. A wall filled from one repeated row can
+score 20 and look right, so do not use the limit of 8 with it; look at the
+pictures.
+
+In real Breath of Fire battles (all 103 grounds at 16:9, 21:9 and 32:9, old
+against new) it was better on most, and no side needed the plain border any
+more. The port keeps the first method for 13 sides: at 28 tiles, ten right sides
+where a wall ends early or gets a hole about 12 tiles out and one left side with
+an extra dark band; at every width, two left sides where a wall or fence bends.
+So choose the method per side, and per width where it matters.
+
+### P2f. Check the margin source against what is on screen, every frame
+
+Inside the native 256 pixels VRAM holds the right answer, so a resolver can be
+tested on every frame it is used. Two ports wrote this proof by hand, on 40
+sampled cells; `WsGuard` (`snes/ws_guard.h`) is the shared one, on every whole
+visible cell. Wrap the port's `WsShadowWorldProvider` in `WsGuardCheck` and
+register `WsGuardProvide` in its place:
+
+- When the source reads the wrong room, base or scroll, the check returns false
+  on that same frame: keep that layer clamped instead of showing another room.
+- Tiles the game writes straight into VRAM (an opened door, a lowered bridge)
+  are remembered by world cell and served in the margins once they have been on
+  screen, until the map's own answer for the cell changes.
+- With `WsGuardConfig.offscreen_writes` on, so are tiles the game draws while
+  their place is still in the margins: a bridge that extends before the player
+  reaches it. On a map 512 pixels wide or more, a margin cell that held the
+  map's own tile and then changes in place was drawn over; a streamer writing
+  the next column there is told apart, because that tile is the map's own one
+  map width away. Off by default: proved by the unit test, not yet in a game.
+
+Measured on Breath of Fire at 16:9: 69 saves, a 510-frame walk each, 6.0 million
+side tiles compared with what the game itself drew in the same place. With the
+port's own patch reader removed, wrong tiles at places the player had already
+seen fell from 10,754 to 218 (656 with the port's reader and no guard; the rest
+is animation a step out of phase). Tiles at places not seen yet stayed at 6,201:
+the guard cannot know a bridge the player has never seen, so a port still needs
+the game's own patch data for those. Cost: about 0.1 ms a layer per drawn frame.
+
+### P2g. A margin shows a real source or nothing
+
+**Defect:** when a layer has no accepted source on some frame, or its source does
+not know a cell, the margin falls back to the tilemap in VRAM. Past the native edge
+that map holds the far side of itself: another room, or old tiles.
+
+**Fix:** name the layers that show a place, once per drawn frame, after
+`WsShadowFrame` and `PpuSetWidescreenLayerClamp`:
+
+    closed = WsShadowRequireSource(ppu, needs, 30);
+
+A named layer without a source stays inside the native 256 columns. A cell its
+source does not know is left empty. The return value is the closed layers; when the
+main layer is one of them a port may prefer to close the sides altogether.
+
+- Leave out a layer whose own map is right past the edge (a repeating backdrop).
+- The layer opens again after the source has lasted more than 30 frames in a row.
+  Make that number at least the gap between two failures. Measured on Breath of
+  Fire with the source taken away one frame in eight, over 304 frames: 75 changes
+  of the sides without the call, 75 with 2 frames (and three times as many closed
+  frames), one with 16.
+- BG3, BG4, BG1 in mode 3 and 8x8 tiles in mode 0 never ask `WsShadow` for a tile, so
+  naming one of those keeps it closed.
+
+No measurable cost. The debug server's `ws_shadow_stats` counts the cells left empty
+as `westHidden` and `eastHidden`.
+
+### P2h. Keep the other rooms on the map sheet out of the margins
+
+**Defect:** many games lay several rooms on one map with empty cells between them.
+The console never shows two at once; a wider view does. The source is right about
+every cell, so the check in P2f passes.
+
+**Fix:** `WsRegion` (`snes/ws_region.h`) keeps the filled cells connected to what the
+native picture shows. Call `WsRegionUpdate` once per drawn frame with the cells on
+screen and a number that changes with the map; in the provider, answer a cell for
+which `WsRegionHas` is false with the map's own empty cell. A cell can be a tile, a
+metatile or a larger chunk. Two rooms that touch count as one: a game that packs
+them wall to wall needs its own rule.
+
+Measured on Breath of Fire at 32:9, 110 saves with a short walk: without a rule 43
+of 880 pictures showed part of another room, in 12 saves. With `WsRegion` all 880
+were the same as with the port's own hand-written rule. Cost: about 1 microsecond a
+frame; working a full 512x512 map out again, about 2 ms, happens only when the room
+changes or a filled cell comes on or goes off screen. Use large cells on a large map.
 
 ### P3. Periodic layers fold; world-anchored layers use history
 
@@ -404,6 +563,25 @@ presentation plus spawn/cull bounds.
 **Check — this is the release gate:** capture frames with the enhancement OFF
 before and after the work and diff them. Use the PPU frame-diff tooling; disable
 widescreen and any sprite-limit removal for the comparison.
+
+**With widescreen ON, the middle must still be the 4:3 picture.** Two runs cannot be
+compared once a port widens its object windows, so the engine compares one machine
+state with itself: with `SNESRECOMP_WS_CENTER=1` every wide line is drawn again at
+4:3 and the 256 native columns are compared, also in a slid view (P2d). It names the
+layers that differ and keeps those a setting is meant to move (status bar bands,
+opened windows) apart from the wrong ones. Over many save states:
+
+    python tools/ws_center_check.py --exe port.exe --rom game.sfc \
+        --script walk.txt --env MYPORT_WS=1 states/*.sav
+
+It exits 1 when a layer is wrong. `--allow BG3` accepts a wanted difference. It
+checks the PPU's own lines: not what a port paints over the finished frame, and not
+lines drawn apart from it (smooth motion, a zoomed-out view). A frame takes about
+three times as long to draw while it is on.
+
+**The top row.** `snes_beam_frame_driver_draw_ppu_frame_observed` calls the port after
+each line is drawn. A port that decides to widen on line 1 has to draw that line once
+more (`ppu_renderRasterLine`), or the first row keeps black sides.
 
 ---
 

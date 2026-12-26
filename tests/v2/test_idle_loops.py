@@ -94,3 +94,92 @@ int main(void) {
                     "-I", str(REPO / "runner" / "src"), str(c), "-o", str(exe)],
                    check=True, capture_output=True)
     subprocess.run([str(exe)], check=True)
+
+
+# ── Scan loops (docs/IDLE_POLL.md, "Scan loops") ──────────────────────────
+from v2.idle_loops import scan_scan_loops, STEP_WRITE  # noqa: E402
+
+# Breath of Fire's task-slot scan at $80B2 (USA, M1X1): LDA #4 / STA $0081 /
+# LDY #0 / LDA $0098 / BNE out / LDA $0040,Y / BMI next / CMP #4 / BEQ out /
+# BCS out / next: TYA / CLC / ADC #$10 / TAY / DEC $0081 / BNE slot /
+# JMP head. The C test S30 runs the same loop.
+TASK_SCAN = ("A9 04 8D 81 00 A0 00 AD 98 00 D0 24 B9 40 00 30 06 C9 04 F0 1B"
+             " B0 19 98 18 69 10 A8 CE 81 00 D0 E6 4C 00 81")
+
+
+def _scans(code: str, at: int = 0x0100):
+    return {(off, mx): (length, steps) for off, mx, length, _h, steps
+            in scan_scan_loops(_rom(code, at))}
+
+
+def test_task_scan_is_a_scan_loop_with_its_writes():
+    scans = _scans(TASK_SCAN)
+    length, steps = scans[(0x100, 3)]
+    assert length == 0x24
+    assert steps == [(0x02, 0x8D, 3, 0, STEP_WRITE, 1, d.ABS, 0x0081),
+                     (0x1C, 0xCE, 3, 0, STEP_WRITE, 1, d.ABS, 0x0081)]
+    # 16-bit widths decode other bytes: LDA #imm takes 3, so no closing JMP
+    # lands back on the head.
+    assert (0x100, 0) not in scans and (0x100, 1) not in scans
+    assert scan_idle_loops(_rom(TASK_SCAN)) == [] or all(
+        e[0] != 0x100 for e in scan_idle_loops(_rom(TASK_SCAN)))
+
+
+def test_a_table_loop_is_not_also_a_scan_loop():
+    assert _scans("A5 10 F0 FC") == {}
+
+
+def test_branch_closed_scan_and_16bit_writes():
+    # STZ $20 / LDA $10 / BEQ head: a pass writes 1 or 2 bytes by width.
+    scans = _scans("64 20 A5 10 F0 FA")
+    assert scans[(0x100, 3)][1] == [(0, 0x64, 2, 0, STEP_WRITE, 1, d.DP, 0x20)]
+    assert scans[(0x100, 1)][1] == [(0, 0x64, 2, 0, STEP_WRITE, 2, d.DP, 0x20)]
+
+
+@pytest.mark.parametrize("code,why", [
+    ("8D 81 00 9D 00 02 AD 98 00 4C 00 81", "indexed store"),
+    ("8D 81 00 48 68 AD 98 00 4C 00 81", "push and pull"),
+    ("8D 81 00 20 00 90 4C 00 81", "call"),
+    ("8D 81 00 C2 20 AD 98 00 4C 00 81", "width change"),
+    ("8D 81 00 B2 10 4C 00 81", "pointer read"),
+    ("8D 81 00 A9 01 4C 00 81", "no memory read"),
+    ("8D 81 00 AD 98 00 4C 00 82", "jumps elsewhere"),
+    ("8D 81 00 AD 98 00 80 05 4C 00 81", "BRA out of the loop"),
+    ("8D 81 00 AD 98 00 D0 01 4C 00 81", "branch into an instruction"),
+])
+def test_scan_rejected(code, why):
+    assert (0x100, 3) not in _scans(code), why
+
+
+def test_scan_table_compiles_with_the_runtime_types(tmp_path):
+    compiler = shutil.which(os.environ.get("CC", "cc")) or shutil.which("gcc")
+    if not compiler:
+        pytest.skip("no C compiler")
+    rom = _rom(TASK_SCAN)
+    table = emit_idle_loop_table(rom)
+    source = ('#include "cpu_state.h"\n#include <assert.h>\n'
+              f'#define ABS_MODE {d.ABS}\n' + table + r'''
+int main(void) {
+    unsigned scans = 0;
+    for (unsigned i = 0; i < g_idle_loops.count; i++) {
+        const IdleLoopEntry *e = &g_idle_loops.entries[i];
+        if (e->rom_offset != 0x100 || e->mx != 3 || !e->n_steps ||
+            !(g_idle_loops.steps[e->first_step].flags & IDLE_STEP_WRITE))
+            continue;
+        const IdleLoopStep *s = &g_idle_loops.steps[e->first_step];
+        assert(e->len == 0x24 && e->n_steps == 2);
+        assert(s[0].flags == IDLE_STEP_WRITE && s[0].operand == 0x81 &&
+               s[0].mode == ABS_MODE && s[1].off == 0x1C);
+        scans++;
+    }
+    assert(scans == 1);
+    return 0;
+}
+''')
+    c = tmp_path / "scan.c"
+    c.write_text(source, encoding="utf-8")
+    exe = tmp_path / ("scan.exe" if os.name == "nt" else "scan")
+    subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(REPO / "runner" / "src"), str(c), "-o", str(exe)],
+                   check=True, capture_output=True)
+    subprocess.run([str(exe)], check=True)

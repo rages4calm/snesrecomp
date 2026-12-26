@@ -69,6 +69,16 @@ static void hashsli_init(HashSli *hs) {
     hs->h = FNV_OFF;
 }
 
+#ifndef SNES_COSIM_REF
+/* The live flags are the separate mirrors: generated code leaves the packed
+ * cpu->P behind after CMP, ADC and shifts. Pack them without touching g_cpu. */
+static uint8_t packed_flags(const CpuState *c) {
+    CpuState live = *c;
+    cpu_mirrors_to_p(&live);
+    return live.P;
+}
+#endif
+
 /* ── canonical CPU emit (fixed order/width, no PC) ──────────────────────── */
 static uint64_t hash_cpu(uint32_t *leader_pc_out) {
     uint16_t A, X, Y, S, D;
@@ -82,7 +92,7 @@ static uint64_t hash_cpu(uint32_t *leader_pc_out) {
 #else
     CpuState *c = &g_cpu;
     A = c->A; X = c->X; Y = c->Y; S = c->S; D = c->D; DB = c->DB; PB = c->PB;
-    P = c->P; E = c->emulation ? 1 : 0;
+    P = packed_flags(c); E = c->emulation ? 1 : 0;
     pc24 = 0;   /* recomp has no live PC (label only; regen cosim_block sets it) */
 #endif
     if (leader_pc_out) *leader_pc_out = pc24;
@@ -234,7 +244,7 @@ int cosim_state_inject_reg(const char *reg, uint32_t val) {
     else if (!strcmp(reg, "D"))  c->D = (uint16_t)val;
     else if (!strcmp(reg, "DB")) c->DB = (uint8_t)val;
     else if (!strcmp(reg, "PB")) c->PB = (uint8_t)val;
-    else if (!strcmp(reg, "P"))  c->P = (uint8_t)val;
+    else if (!strcmp(reg, "P")){ c->P = (uint8_t)val; cpu_p_to_mirrors(c); }
     else return 1;
 #endif
     return 0;
@@ -251,7 +261,7 @@ void cosim_state_dump_cpu(char *buf, size_t n) {
 #else
     CpuState *c=&g_cpu;
     A=c->A; X=c->X; Y=c->Y; S=c->S; D=c->D; DB=c->DB; PB=c->PB;
-    P=c->P; E=c->emulation?1:0; pc24=0;
+    P=packed_flags(c); E=c->emulation?1:0; pc24=0;
     uint64_t cyc=g_cpu.cycles, mcyc=g_cpu.master_cycles;
 #endif
     snprintf(buf, n,

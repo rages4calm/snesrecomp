@@ -67,6 +67,14 @@ set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/snes/interp_bridge.c"
     APPEND PROPERTY COMPILE_DEFINITIONS
     SNESRECOMP_INTERP_FUSED_ROM_READ=$<STREQUAL:${SNESRECOMP_INTERP_READ_IMPL},FUSED>)
 message(STATUS "SNES interpreter ROM read decoding: ${SNESRECOMP_INTERP_READ_IMPL}")
+# Frameless entry into compiled resume variants (docs/FRAME_MODEL_HOSTS.md):
+# a title whose region-paced host slices often turns it on.
+option(SNESRECOMP_AOT_FRAMELESS
+    "Enter compiled resume variants where no frame was recorded" OFF)
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/snes/interp_bridge.c"
+    APPEND PROPERTY COMPILE_DEFINITIONS
+    SNESRECOMP_AOT_FRAMELESS=$<BOOL:${SNESRECOMP_AOT_FRAMELESS}>)
+message(STATUS "SNES frameless compiled entry: ${SNESRECOMP_AOT_FRAMELESS}")
 set(SNESRECOMP_LEGACY_MODE7_IMPL "NATIVE" CACHE STRING
     "Legacy Mode 7 line image service (REFERENCE or NATIVE)")
 set_property(CACHE SNESRECOMP_LEGACY_MODE7_IMPL PROPERTY STRINGS REFERENCE NATIVE)
@@ -282,6 +290,14 @@ if(SNESRECOMP_PGO)
     unset(_snesrecomp_pgo_path)
 endif()
 include(${SNESRECOMP_RUNNER_ROOT}/dsp1_backend.cmake)
+# The existing named reference build retains the instruction-level Cx4 floor.
+# All other hosts use the shared semantic graphics provider by default.
+set_property(SOURCE "${SNESRECOMP_RUNNER_ROOT}/src/snes/cx4.c"
+    APPEND PROPERTY COMPILE_DEFINITIONS
+    SNESRECOMP_CX4_GRAPHICS_HLE=$<NOT:$<STREQUAL:${SNESRECOMP_ENGINE_PATH},lle>>)
+set_property(SOURCE "${SNESRECOMP_RUNNER_ROOT}/src/snes/superfx.c"
+    APPEND PROPERTY COMPILE_DEFINITIONS
+    SNESRECOMP_SUPERFX_TASK_HLE=$<NOT:$<STREQUAL:${SNESRECOMP_ENGINE_PATH},lle>>)
 # The framework checkout itself (runner/..). Derived, not taken from the
 # caller's SNESRECOMP_ROOT: that one is the includer's own spelling and a
 # project is free not to define it at all.
@@ -324,6 +340,15 @@ if(SNESRECOMP_SDL_GLES2_ONLY)
     set(SNESRECOMP_SDL_BACKEND "SDL2" CACHE STRING
         "Desktop SDL backend (SDL3 or SDL2)" FORCE)
 endif()
+# GLSL picture presets on Android, through an OpenGL ES 3 context made only once
+# a preset is chosen (docs/ANDROID_SHADERS.md). Elsewhere, ON builds the phone's
+# presenters in place of desktop OpenGL, to test them on a PC: that needs
+# SNESRECOMP_GLES3_INCLUDE_DIR (GLES3/gl3.h) and SNESRECOMP_GLES3_LIBRARY.
+if(ANDROID)
+    option(SNESRECOMP_GLES3_SHADERS "Run GLSL presets on OpenGL ES 3" ON)
+else()
+    option(SNESRECOMP_GLES3_SHADERS "Test build: the Android presenters on a PC" OFF)
+endif()
 set(SNESRECOMP_SDL_BACKEND "SDL3" CACHE STRING
     "Desktop SDL backend (SDL3 or SDL2)")
 set_property(CACHE SNESRECOMP_SDL_BACKEND PROPERTY STRINGS SDL3 SDL2)
@@ -349,6 +374,11 @@ set(SNESRECOMP_SDL3_FETCH_SHA256
     CACHE STRING "sha256 of the SDL3 release tarball")
 
 function(snesrecomp_target_sdl target)
+    set(_snesrecomp_phone_presenters 0)
+    if(SNESRECOMP_GLES3_SHADERS AND NOT ANDROID)
+        set(_snesrecomp_phone_presenters 1)
+    endif()
+    set(_snesrecomp_sdl_runtime_target "")
     if(_SNESRECOMP_SDL_BACKEND STREQUAL "SDL3")
         find_package(SDL3 CONFIG QUIET)
         if(NOT TARGET SDL3::SDL3 AND SNESRECOMP_SDL3_FETCH)
@@ -390,10 +420,11 @@ function(snesrecomp_target_sdl target)
         target_link_libraries(${target} PRIVATE SDL3::SDL3)
         target_compile_definitions(${target} PRIVATE
             SNESRECOMP_SDL3=1
-            SNESRECOMP_SDL_GLES2_ONLY=0
+            SNESRECOMP_SDL_GLES2_ONLY=${_snesrecomp_phone_presenters}
             LNG_SDL3=1
             SDL_MAIN_HANDLED)
         if(WIN32 AND TARGET SDL3::SDL3-shared)
+            set(_snesrecomp_sdl_runtime_target SDL3::SDL3-shared)
             add_custom_command(TARGET ${target} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     $<TARGET_FILE:SDL3::SDL3-shared>
@@ -406,13 +437,14 @@ function(snesrecomp_target_sdl target)
         endif()
         target_compile_definitions(${target} PRIVATE
             SNESRECOMP_SDL3=0
-            SNESRECOMP_SDL_GLES2_ONLY=$<BOOL:${SNESRECOMP_SDL_GLES2_ONLY}>
+            SNESRECOMP_SDL_GLES2_ONLY=$<BOOL:$<OR:$<BOOL:${SNESRECOMP_SDL_GLES2_ONLY}>,${_snesrecomp_phone_presenters}>>
             SDL_MAIN_HANDLED)
         if(TARGET SDL2::SDL2)
             target_link_libraries(${target} PRIVATE SDL2::SDL2)
             if(WIN32)
                 get_target_property(_snesrecomp_sdl2_type SDL2::SDL2 TYPE)
                 if(_snesrecomp_sdl2_type STREQUAL "SHARED_LIBRARY")
+                    set(_snesrecomp_sdl_runtime_target SDL2::SDL2)
                     add_custom_command(TARGET ${target} POST_BUILD
                         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                             $<TARGET_FILE:SDL2::SDL2>
@@ -442,6 +474,24 @@ function(snesrecomp_target_sdl target)
         target_link_options(${target} PRIVATE -static)
         message(STATUS "${target}: static MinGW runtime (-static)")
     endif()
+    get_target_property(_sdl_consumer_type ${target} TYPE)
+    if(WIN32 AND _snesrecomp_sdl_runtime_target AND
+       _sdl_consumer_type MATCHES "^(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY)$")
+        # Shared SDL can import additional DLLs (for example MSYS2 libiconv).
+        # Use the release dependency reader for the local executable too;
+        # unrelated compiler probes and dependency trees are not runtime roots.
+        find_program(_SNESRECOMP_POWERSHELL NAMES pwsh powershell REQUIRED)
+        get_filename_component(_runtime_compiler_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+        file(TO_CMAKE_PATH "${_runtime_compiler_dir}" _runtime_compiler_dir)
+        set(_runtime_search_json "[\"$<TARGET_FILE_DIR:${target}>\",\"$<TARGET_FILE_DIR:${_snesrecomp_sdl_runtime_target}>\",\"${_runtime_compiler_dir}\"]")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${_SNESRECOMP_POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File
+                "${SNESRECOMP_FRAMEWORK_ROOT}/tools/release/stage_runtime_dlls.ps1"
+                -StageDir "$<TARGET_FILE_DIR:${target}>"
+                -SearchDirsJson "${_runtime_search_json}"
+                -EntryPoint "$<TARGET_FILE:${target}>"
+            VERBATIM)
+    endif()
 endfunction()
 
 set(SNESRECOMP_RUNNER_SOURCES
@@ -457,6 +507,7 @@ set(SNESRECOMP_RUNNER_SOURCES
     ${SNESRECOMP_RUNNER_ROOT}/src/diagnostics/replay_session.c
     ${SNESRECOMP_RUNNER_ROOT}/src/host_args.c
     ${SNESRECOMP_RUNNER_ROOT}/src/desktop/headless_capture.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/desktop/headless_tas.c
     ${SNESRECOMP_RUNNER_ROOT}/src/launcher.c
     ${SNESRECOMP_RUNNER_ROOT}/src/launcher_cache.c
     ${SNESRECOMP_RUNNER_ROOT}/src/launcher_picker.c
@@ -471,6 +522,10 @@ set(SNESRECOMP_RUNNER_SOURCES
     ${SNESRECOMP_RUNNER_ROOT}/src/snes_runahead.c
     ${SNESRECOMP_RUNNER_ROOT}/src/snes_savestate_menu.c
     ${SNESRECOMP_RUNNER_ROOT}/src/snes_settings_menu.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/snes_overlay_panel.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/snes_report_panel.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/problem_report.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/snes_hud.c
     # The facade supplies offline stubs unless this target enables netplay.
     # Shared menus must link even without snesrecomp_enable_recomp_net().
     ${SNESRECOMP_RUNNER_ROOT}/src/netplay/snes_netplay.c
@@ -478,10 +533,13 @@ set(SNESRECOMP_RUNNER_SOURCES
     ${SNESRECOMP_RUNNER_ROOT}/src/snes_rewind.c
     ${SNESRECOMP_RUNNER_ROOT}/src/cpu_state.c
     ${SNESRECOMP_RUNNER_ROOT}/src/program_module.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/program_sources.c
     ${SNESRECOMP_RUNNER_ROOT}/src/rom_patch.c
     ${SNESRECOMP_RUNNER_ROOT}/src/generic_frame_driver.c
     ${SNESRECOMP_RUNNER_ROOT}/src/beam_frame_driver.c
     ${SNESRECOMP_RUNNER_ROOT}/src/snes/aot_oracle.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/snes/aot_funcdiff.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/snes/funcdiff_core.c
     ${SNESRECOMP_RUNNER_ROOT}/src/beam_frame_driver_state.c
     ${SNESRECOMP_RUNNER_ROOT}/src/content_variant.c
     ${SNESRECOMP_RUNNER_ROOT}/src/variant_selector.c
@@ -520,6 +578,9 @@ set(SNESRECOMP_RUNNER_SOURCES
     ${SNESRECOMP_RUNNER_ROOT}/src/snes/sa1.c
     ${SNESRECOMP_RUNNER_ROOT}/src/snes/sdd1.c
     ${SNESRECOMP_RUNNER_ROOT}/src/snes/ws_shadow.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/snes/ws_picture_extend.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/snes/ws_guard.c
+    ${SNESRECOMP_RUNNER_ROOT}/src/snes/ws_region.c
     ${SNESRECOMP_RUNNER_ROOT}/src/snes/snes.c
     ${SNESRECOMP_RUNNER_ROOT}/src/snes/snes_other.c
     ${SNESRECOMP_RUNNER_ROOT}/src/snes/spc.c
@@ -529,6 +590,34 @@ set(SNESRECOMP_RUNNER_SOURCES
     ${SNESRECOMP_RUNNER_ROOT}/src/snes/tier2_capture.c
     ${SNESRECOMP_RUNNER_ROOT}/src/snes/interp_bridge.c
 )
+
+# SPC700 sound-driver recompiler (docs/SPC_RECOMP.md). Opt-in: OFF leaves
+# spc.c the interpreter-only build. ON adds the runtime (capture with
+# SNESRECOMP_SPC_CAPTURE=<dir>); SNESRECOMP_SPC_RECOMP_SOURCE names a driver
+# file generated by tools/spcrecomp/spcrecomp.py. The interpreter stays linked
+# as the reference: SNESRECOMP_SPC_RECOMP=0 at run time selects it alone.
+option(SNESRECOMP_SPC_RECOMP "SPC700 sound-driver recompiler runtime (opt-in)" OFF)
+set(SNESRECOMP_SPC_RECOMP_SOURCE "" CACHE FILEPATH
+    "Generated SPC700 driver C file (tools/spcrecomp/spcrecomp.py); empty: capture only")
+if(SNESRECOMP_SPC_RECOMP)
+    set(_spcr_sources "${SNESRECOMP_RUNNER_ROOT}/src/snes/spc_recomp.c")
+    set(_spcr_have_gen 0)
+    if(SNESRECOMP_SPC_RECOMP_SOURCE)
+        if(NOT EXISTS "${SNESRECOMP_SPC_RECOMP_SOURCE}")
+            message(FATAL_ERROR "SNESRECOMP_SPC_RECOMP_SOURCE does not exist: ${SNESRECOMP_SPC_RECOMP_SOURCE}")
+        endif()
+        list(APPEND _spcr_sources "${SNESRECOMP_SPC_RECOMP_SOURCE}")
+        set(_spcr_have_gen 1)
+    endif()
+    list(APPEND SNESRECOMP_RUNNER_SOURCES ${_spcr_sources})
+    set_property(SOURCE "${SNESRECOMP_RUNNER_ROOT}/src/snes/spc.c" ${_spcr_sources}
+        APPEND PROPERTY COMPILE_DEFINITIONS SNESRECOMP_SPC_RECOMP=1)
+    set_property(SOURCE "${SNESRECOMP_RUNNER_ROOT}/src/snes/spc_recomp.c"
+        APPEND PROPERTY COMPILE_DEFINITIONS SNESRECOMP_SPC_RECOMP_GEN=${_spcr_have_gen})
+    message(STATUS "SPC700 recompiler: ON (driver: ${SNESRECOMP_SPC_RECOMP_SOURCE})")
+else()
+    message(STATUS "SPC700 recompiler: OFF")
+endif()
 
 # â”€â”€ Capcom Cx4 coprocessor (Mega Man X2 / X3 only) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # cx4.c is an instruction-level Hitachi HG51B S169 core ported from ares
@@ -634,6 +723,8 @@ set(SNESRECOMP_RUNNER_INCLUDE_DIRS
     ${RECOMP_SHARED_CORE_ROOT}/recomp-persistence-core/include
     ${RECOMP_SHARED_CORE_ROOT}/recomp-input-core/include
     ${RECOMP_SHARED_CORE_ROOT}/recomp-diagnostics-core/include
+    ${RECOMP_SHARED_CORE_ROOT}/recomp-presentation-core/include
+    ${RECOMP_SHARED_CORE_ROOT}/recomp-audio-core/include
 )
 
 # â”€â”€ Directories the game loads relative to its executable â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1061,6 +1152,50 @@ function(snesrecomp_target_glsl_shader target)
     endif()
 endfunction()
 
+function(snesrecomp_target_gles3_shaders target)
+    snesrecomp_target_glsl_shader(${target})
+    target_sources(${target} PRIVATE
+        ${SNESRECOMP_RUNNER_ROOT}/src/desktop/gles_present.c)
+    target_compile_definitions(${target} PRIVATE SNESRECOMP_GLES3_SHADERS=1)
+    if(ANDROID)
+        target_link_libraries(${target} PRIVATE GLESv3)
+    else()
+        target_include_directories(${target} PRIVATE ${SNESRECOMP_GLES3_INCLUDE_DIR})
+        target_link_libraries(${target} PRIVATE ${SNESRECOMP_GLES3_LIBRARY})
+    endif()
+endfunction()
+
+# RetroArch slang presets (.slangp) through librashader, loaded at run time
+# (docs/SLANG_SHADERS.md). OFF: a .slangp choice reports that this build has
+# no support and the plain picture is drawn. ON: needs only librashader's MIT
+# C headers in third_party/librashader/include (no import library, no link):
+# librashader.dll / .so / .dylib is found at run time or the host says so.
+option(SNESRECOMP_LIBRASHADER
+    "Run RetroArch .slangp presets through librashader, loaded at run time" OFF)
+function(snesrecomp_target_slang_shader target)
+    target_sources(${target} PRIVATE
+        ${SNESRECOMP_RUNNER_ROOT}/src/desktop/slang_preset.c
+        ${SNESRECOMP_RUNNER_ROOT}/src/desktop/slang_shader.c)
+    target_include_directories(${target} PRIVATE
+        ${SNESRECOMP_RUNNER_ROOT}/src/desktop
+        ${SNESRECOMP_FRAMEWORK_ROOT}/third_party/gl_core)
+    if(SNESRECOMP_LIBRASHADER)
+        set(_ra_include "${SNESRECOMP_FRAMEWORK_ROOT}/third_party/librashader/include")
+        if(NOT EXISTS "${_ra_include}/librashader_ld.h" OR
+           NOT EXISTS "${_ra_include}/librashader.h")
+            message(FATAL_ERROR
+                "SNESRECOMP_LIBRASHADER=ON needs librashader.h and librashader_ld.h "
+                "in ${_ra_include} (see docs/SLANG_SHADERS.md).")
+        endif()
+        set_property(SOURCE ${SNESRECOMP_RUNNER_ROOT}/src/desktop/slang_shader.c
+            APPEND PROPERTY COMPILE_DEFINITIONS SNESRECOMP_LIBRASHADER=1)
+        set_property(SOURCE ${SNESRECOMP_RUNNER_ROOT}/src/desktop/slang_shader.c
+            APPEND PROPERTY INCLUDE_DIRECTORIES "${_ra_include}")
+        target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+        message(STATUS "${target}: slang presets via librashader (loaded at run time)")
+    endif()
+endfunction()
+
 # Shared desktop OpenGL presenter: the GL 3.1 loader, the GLSL preset
 # renderer, and the presenter that ties them to the window.
 #
@@ -1075,6 +1210,7 @@ endfunction()
 # enabled together.
 function(snesrecomp_target_opengl target)
     snesrecomp_target_glsl_shader(${target})
+    snesrecomp_target_slang_shader(${target})
     include(${SNESRECOMP_RUNNER_ROOT}/hd_gpu.cmake)
     snesrecomp_target_hd_gpu(${target} EXTERNAL_GL_LOADER)
     target_sources(${target} PRIVATE
@@ -1310,7 +1446,10 @@ function(snesrecomp_target_retroachievements target)
     message(STATUS "${target}: RetroAchievements network backend: ${_backend}")
 endfunction()
 
+include("${CMAKE_CURRENT_LIST_DIR}/render_workers.cmake")
 function(snesrecomp_target_desktop_host target)
+    find_package(Threads REQUIRED)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
     # The shared desktop host owns portable shortcut bindings. A title with
     # its own host can retain its existing input model without an unused link.
     if(NOT TARGET recomp_input_core)
@@ -1323,13 +1462,19 @@ function(snesrecomp_target_desktop_host target)
     target_sources(${target} PRIVATE
         ${SNESRECOMP_RUNNER_ROOT}/src/desktop/host_main.c
         ${SNESRECOMP_RUNNER_ROOT}/src/desktop/content_prepare.c
+        ${SNESRECOMP_RUNNER_ROOT}/src/desktop/controls_panel.c
+        ${SNESRECOMP_RUNNER_ROOT}/src/desktop/sram_autosave.c
         ${SNESRECOMP_RUNNER_ROOT}/src/desktop/host_clock.c
         ${SNESRECOMP_RUNNER_ROOT}/src/desktop/startup.c
         ${SNESRECOMP_RUNNER_ROOT}/src/desktop/coverage_bundle.c
         ${SNESRECOMP_RUNNER_ROOT}/src/desktop/frame_views.c
         ${SNESRECOMP_RUNNER_ROOT}/src/desktop/secondary_views.c
         ${SNESRECOMP_RUNNER_ROOT}/src/desktop/presentation_history.c
-        ${SNESRECOMP_RUNNER_ROOT}/src/desktop/host_relaunch.c)
+        ${SNESRECOMP_RUNNER_ROOT}/src/desktop/host_relaunch.c
+        ${SNESRECOMP_RUNNER_ROOT}/src/snes_motion.c)
+    # Smooth motion's transformed render fans its phases out to the shared
+    # render workers (snes_motion.c); they sleep unless a title draws one.
+    snesrecomp_target_render_workers(${target})
     target_sources(${target} PRIVATE
         ${SNESRECOMP_RUNNER_ROOT}/src/desktop/widescreen_mod.c)
     target_sources(${target} PRIVATE ${SNESRECOMP_RUNNER_ROOT}/src/desktop/settings_mod.c)
@@ -1343,8 +1488,16 @@ function(snesrecomp_target_desktop_host target)
     endif()
     if(ANDROID)
         target_sources(${target} PRIVATE
+            ${SNESRECOMP_RUNNER_ROOT}/src/desktop/android_share.c
             ${SNESRECOMP_RUNNER_ROOT}/src/desktop/android_host.c
             ${SNESRECOMP_RUNNER_ROOT}/src/desktop/android_present.c)
+        if(SNESRECOMP_GLES3_SHADERS)
+            snesrecomp_target_gles3_shaders(${target})
+        endif()
+    elseif(SNESRECOMP_GLES3_SHADERS)
+        target_sources(${target} PRIVATE
+            ${SNESRECOMP_RUNNER_ROOT}/src/desktop/android_present.c)
+        snesrecomp_target_gles3_shaders(${target})
     elseif(NOT SNESRECOMP_SDL_GLES2_ONLY)
         snesrecomp_target_opengl(${target})
     endif()

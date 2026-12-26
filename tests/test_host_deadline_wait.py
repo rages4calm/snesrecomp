@@ -12,8 +12,14 @@ def waiter(request, tmp_path_factory):
     cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
     if not cc:
         pytest.skip("C compiler unavailable")
+    # SNESRECOMP_WAIT_SOURCE: C source to extract the deadline-wait code from (default: runner/src/desktop/host_main.c).
     source = Path(os.environ.get("SNESRECOMP_WAIT_SOURCE", str(ROOT / "runner/src/desktop/host_main.c"))).read_text()
     end = source.index("static double DisplayRefresh(")
+    # The variable-refresh waiter spins on the clock, which this fixture's
+    # stubs only advance in a sleep; it is not what is tested here.
+    precise = source.find("/* FramePacing = vrr: sleep to a millisecond")
+    if 0 <= precise < end:
+        end = precise
     begin = source.find("/* The main thread owns this timer")
     if begin < 0:
         begin = source.index("static void WaitUntil(double deadline)")

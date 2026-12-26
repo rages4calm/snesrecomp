@@ -55,6 +55,8 @@ int  host_report_has_fatal(void);
  * complete `"key": {...},` members (build, os, sdl, modules,
  * breadcrumbs) and expects the caller to be between members. */
 void host_report_dump_json(FILE *f);
+/* The same without the list of loaded modules (it is long, and all paths). */
+void host_report_dump_log(FILE *f);
 
 /* Write a minidump next to the exe (Windows SEH path; `seh_info` is
  * EXCEPTION_POINTERS*). Returns the filename written, or NULL

@@ -68,6 +68,10 @@ enum {
      *          (reusing the WRAM_WRITE field slots; non-WRAM events leave them
      *          zero today, so the field is free). */
     CPU_TR_STACK_OP    = 18,
+    CPU_TR_INTERP_INSN = 19, /* full state before an interpreted instruction */
+    CPU_TR_AOT_ENTER   = 20, /* bridge enters a compiled call or resume */
+    CPU_TR_AOT_EXIT    = 21, /* bridge's continuation after compiled return */
+    CPU_TR_DISPATCH_MISS = 22, /* actual popped continuation, before restoration */
 };
 
 /* Stack-op mnemonic IDs. Encoded in extra0 of CPU_TR_STACK_OP events. */
@@ -176,6 +180,8 @@ extern uint8_t       g_db_watch_set;       /* bitmask: bit N set => watch DB == 
 extern uint32_t      g_db_watch_bits[8];
 
 void cpu_trace_block(CpuState *cpu, uint32_t pc24);
+/* Open while the beam trace window runs (headless_tas.c), else NULL. */
+extern FILE *g_beam_trace;
 void cpu_trace_func_entry(CpuState *cpu, uint32_t pc24, const char *name);
 void cpu_trace_event(CpuState *cpu, uint32_t pc24, uint8_t event_type,
                      uint8_t extra0, uint16_t extra1);

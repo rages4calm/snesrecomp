@@ -20,4 +20,6 @@ bool snes_beam_frame_driver_state_preflight(const void *data, size_t size) {
   (void)data; (void)size; return false;
 }
 bool PpuPixelsRequested(void) { return false; }
+/* The bridge marks the PC hook calls of compiled code; a test may set it. */
+int g_interp_bridge_pc_hook_aot;
 #endif

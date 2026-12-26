@@ -20,10 +20,14 @@ use snesrecomp_analyzer::cfg::{load_bank_cfg, BankCfg, BankEntry};
 use snesrecomp_analyzer::decoder::{
     analyze_function_exit_mx, analyze_function_exit_mx_modes_with_sets,
     classify_dispatch_helper_with_barrier, decode_function, detect_inline_arg_bytes_with_barrier,
-    function_exit_mx_equation, function_return_stack_delta_states, DecodeCache, DecodeEnv,
-    FunctionDecodeGraph, IndirectDispatchSite, NONLOCAL_RETURN_DEPENDENCY,
+    function_exit_mx_equation, function_return_stack_delta_states, resolve_framed_tails,
+    DecodeCache, DecodeEnv, FunctionDecodeGraph, IndirectDispatchSite, NONLOCAL_RETURN_DEPENDENCY,
 };
 use snesrecomp_analyzer::insn::Mode;
+use snesrecomp_analyzer::source_reads;
+use source_certificate::FinalFacts;
+#[path = "analyze/source_certificate.rs"]
+mod source_certificate;
 use snesrecomp_analyzer::rom::{
     addr_to_rom_offset, detect_rom_mapping, execution_mirror_bank as mirror_bank, is_rom_address,
     load_rom, vector_table_offset, RelocRegion, RomMapping,
@@ -184,15 +188,17 @@ fn mirror_pc24(mapping: RomMapping, pc24: u32) -> Option<u32> {
 }
 
 fn rom_u16(rom: &[u8], offset: usize) -> Option<u32> {
-    Some(*rom.get(offset)? as u32 | ((*rom.get(offset + 1)? as u32) << 8))
+    Some(
+        *source_reads::get_byte(rom, offset)? as u32
+            | ((*source_reads::get_byte(rom, offset + 1)? as u32) << 8),
+    )
 }
 
 fn rom_byte(rom: &[u8], mapping: RomMapping, bank: u32, addr: u32) -> Option<u8> {
     if !is_rom_address(mapping, bank, addr) {
         return None;
     }
-    rom.get(addr_to_rom_offset(mapping, bank, addr, &[]))
-        .copied()
+    source_reads::get_byte(rom, addr_to_rom_offset(mapping, bank, addr, &[])).copied()
 }
 
 /// `brk_rti` is sound only where the byte is a BRK and the native BRK vector
@@ -281,8 +287,8 @@ fn load_inputs(cfg_dir: &Path, rom: &mut Vec<u8>, all_cfg_roots: bool) -> Result
         cfg.bank = bank as i32;
         cfgs.push(cfg);
     }
-    if mapping == RomMapping::HiRom {
-        cfgs = snesrecomp_analyzer::hirom_cfg::expand(cfgs);
+    if matches!(mapping, RomMapping::HiRom | RomMapping::ExHiRom(_)) {
+        cfgs = snesrecomp_analyzer::hirom_cfg::expand_for_mapping(cfgs, mapping);
     }
     expand_auto_vectors(&mut cfgs, rom.as_slice());
 
@@ -523,13 +529,9 @@ fn load_inputs(cfg_dir: &Path, rom: &mut Vec<u8>, all_cfg_roots: bool) -> Result
         }
     }
 
-    // Reloc regions: any cfg `reloc` directives, plus a synthetic region per
-    // `ram_routine` whose blob bytes are appended to the ROM image at a
-    // $8000-aligned offset. Redirecting the WRAM entry to a plain LoROM
-    // (synth_bank,$8000) target lets the standard offset-based decoder path
-    // decode the blob unchanged; the WRAM entry is seeded as a root so its
-    // body is materialized even though target_is_code keeps RAM non-code (so
-    // callers route through the runtime-guarded dispatch, never a direct call).
+    // Captured WRAM routines follow the headerless image, in the same order
+    // and with the same guard bytes as the Python emitter. A capture has a
+    // buffer offset, never a cartridge bank.
     let mut reloc_regions: Vec<RelocRegion> = Vec::new();
     for cfg in &cfgs {
         reloc_regions.extend(cfg.reloc_regions.iter().copied());
@@ -540,28 +542,12 @@ fn load_inputs(cfg_dir: &Path, rom: &mut Vec<u8>, all_cfg_roots: bool) -> Result
         .collect();
     for cfg in &cfgs {
         for rr in &cfg.ram_routines {
-            let ram_bank = (rr.pc24 >> 16) & 0xFF;
-            let ram_addr = rr.pc24 & 0xFFFF;
-            let aligned = (rom.len() + 0x7FFF) & !0x7FFFusize;
-            rom.resize(aligned, 0);
-            let synth_bank = (aligned / 0x8000) as u32;
-            if synth_bank >= 0x80 {
-                return Err(format!(
-                    "ram_routine {:06X}: synthetic ROM bank ${synth_bank:02X} exceeds LoROM range",
-                    rr.pc24
-                ));
-            }
+            let offset = rom.len();
             rom.extend_from_slice(&rr.bytes);
             // Guard pad (outside the reloc region) so a decoder tail over-read
             // near the terminator can't index past the ROM vec.
             rom.extend_from_slice(&[0u8; 8]);
-            reloc_regions.push(RelocRegion::new(
-                ram_bank,
-                ram_addr,
-                synth_bank,
-                0x8000,
-                rr.bytes.len() as u32,
-            ));
+            reloc_regions.push(RelocRegion::capture(rr.pc24, offset, rr.bytes.len()));
             roots.insert(VariantKey::new(rr.pc24, rr.entry_m, rr.entry_x));
         }
     }
@@ -609,7 +595,9 @@ fn target_is_code(key: VariantKey, inputs: &Inputs, rom: &[u8], mapping: RomMapp
         return false;
     }
     let offset = addr_to_rom_offset(mapping, bank, pc, &[]);
-    if offset >= rom.len() || offset >= inputs.rom_image_size {
+    if !source_reads::available(rom, offset + 1)
+        || !source_reads::original_available(inputs.rom_image_size, offset + 1)
+    {
         return false;
     }
     if inputs
@@ -951,8 +939,14 @@ fn discover_helpers(
     result
 }
 
+/// Inline-argument counts for every routine the node consumes one for: the
+/// targets of its calls, and its own entry, whose dispatch row and host
+/// return carry the count. Probing the entry keeps the answer a property of
+/// the routine's own bytes; otherwise it would depend on whether some other
+/// node happens to call it.
 fn discover_inline_args(
     graph: &FunctionDecodeGraph,
+    entry_pc24: u32,
     rom: &[u8],
     mapping: RomMapping,
     known: &HashMap<u32, i32>,
@@ -960,16 +954,18 @@ fn discover_inline_args(
     barrier: &BTreeSet<u32>,
 ) -> HashMap<u32, i32> {
     let mut result = HashMap::new();
-    for decoded in graph.insns() {
+    let calls = graph.insns().iter().filter_map(|decoded| {
         let insn = &decoded.insn;
         let bank = (insn.addr >> 16) & 0xFF;
-        let target = if insn.mnem == "JSL" {
-            insn.operand & 0xFFFFFF
+        if insn.mnem == "JSL" {
+            Some(insn.operand & 0xFFFFFF)
         } else if insn.mnem == "JSR" && insn.length == 3 {
-            (bank << 16) | (insn.operand & 0xFFFF)
+            Some((bank << 16) | (insn.operand & 0xFFFF))
         } else {
-            continue;
-        };
+            None
+        }
+    });
+    for target in std::iter::once(entry_pc24 & 0xFFFFFF).chain(calls) {
         if known.contains_key(&target) || result.contains_key(&target) || !probed.insert(target) {
             continue;
         }
@@ -1001,7 +997,7 @@ fn discover_inline_args(
 type ExitDependency = (u32, u8, u8);
 type ExitAssumption = (ExitDependency, u8, u8);
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ExitEquation {
     local_modes: BTreeSet<(u8, u8)>,
     dependencies: BTreeSet<ExitDependency>,
@@ -1089,6 +1085,120 @@ fn solve_exit_equation_sccs(
     sets: &HashMap<ExitDependency, Vec<(u8, u8)>>,
 ) -> BTreeMap<VariantKey, BTreeSet<(u8, u8)>> {
     solve_exit_equation_sccs_with_candidates(mapping, equations, exact, sets).0
+}
+
+/// The declared end of the entry at `pc24`, if it has one.
+fn entry_end(inputs: &Inputs, mapping: RomMapping, pc24: u32) -> Option<u32> {
+    inputs
+        .entries
+        .get(&pc24)
+        .or_else(|| mirror_pc24(mapping, pc24).and_then(|p| inputs.entries.get(&p)))
+        .and_then(|entry| entry.end)
+}
+
+/// The other named entries of the bank `pc24` is in.
+fn sibling_entries(inputs: &Inputs, mapping: RomMapping, pc24: u32) -> BTreeSet<u32> {
+    let bank = pc24 >> 16;
+    let mut siblings = inputs
+        .sibling_entries
+        .get(&bank)
+        .or_else(|| mirror_bank(mapping, bank).and_then(|m| inputs.sibling_entries.get(&m)))
+        .cloned()
+        .unwrap_or_default();
+    siblings.remove(&(pc24 & 0xFFFF));
+    siblings
+}
+
+/// The environment the function at `pc24` is decoded in, from these facts.
+fn node_env<'a>(
+    inputs: &'a Inputs,
+    mapping: RomMapping,
+    max_insns: usize,
+    facts: FinalFacts<'a>,
+    pc24: u32,
+    siblings: &'a BTreeSet<u32>,
+) -> DecodeEnv<'a> {
+    let bank = pc24 >> 16;
+    let mirror = mirror_bank(mapping, bank);
+    let cfg = inputs
+        .cfg_index
+        .get(&bank)
+        .or_else(|| mirror.and_then(|m| inputs.cfg_index.get(&m)))
+        .map(|&i| &inputs.cfgs[i]);
+    DecodeEnv {
+        rom_mapping: mapping,
+        rom_image_size: Some(inputs.rom_image_size),
+        max_insns: Some(max_insns),
+        dispatch_helpers: Some(facts.helpers),
+        indirect_dispatch: Some(&inputs.indirect_dispatch),
+        hle_dispatch: Some(&inputs.hle_dispatch),
+        authority_bytes: Some(&inputs.authority_bytes),
+        authority_data: Some(&inputs.authority_data),
+        longjmp_slots: Some(&inputs.longjmp_slots),
+        data_regions: Some(&inputs.data_regions),
+        callee_exit_mx: Some(facts.exact),
+        callee_exit_mx_modes: Some(facts.sets),
+        sibling_entry_pcs: Some(siblings),
+        hle_entry_pcs: inputs
+            .hle_entries
+            .get(&bank)
+            .or_else(|| mirror.and_then(|m| inputs.hle_entries.get(&m))),
+        callee_inline_skip: Some(facts.inline_args),
+        callee_stack_args: Some(&inputs.stack_args),
+        inline_dispatch_loop_pcs: cfg.map(|cfg| &cfg.inline_dispatch_loops),
+        terminal_jsr_sites: Some(&inputs.terminal_jsr_sites),
+        live_operand_sites: Some(&inputs.live_operand_sites),
+        mod_hook_sites: Some(&inputs.mod_hook_sites),
+        mod_hook_target_sites: Some(&inputs.mod_hook_target_sites),
+        brk_rti_sites: Some(&inputs.brk_rti_sites),
+        global_inline_skip: Some(facts.inline_args),
+        stop_on_unknown_callee_exit: true,
+        reloc_regions: Some(&inputs.reloc_regions),
+        ..Default::default()
+    }
+}
+
+fn executes_brk(graph: &FunctionDecodeGraph) -> bool {
+    graph.insns().iter().any(|decoded| {
+        decoded.insn.mnem == "BRK"
+            && !graph
+                .data_region_exec_pcs
+                .contains(&(decoded.insn.addr & 0xFFFFFF))
+    })
+}
+
+/// `graph` with the tail jumps it takes over its own pushed bytes followed to
+/// their returns, for the exit analysis only; None when it has none that can
+/// be followed. The certificate replays exactly this from the final facts.
+fn framed_exit_graph(
+    graph: &FunctionDecodeGraph,
+    inputs: &Inputs,
+    rom: &[u8],
+    mapping: RomMapping,
+    max_insns: usize,
+    facts: FinalFacts<'_>,
+) -> Option<FunctionDecodeGraph> {
+    resolve_framed_tails(graph, &mut |(pc24, m, x)| {
+        let key = VariantKey::new(pc24, m, x);
+        if !target_is_code(key, inputs, rom, mapping) {
+            return None;
+        }
+        let siblings = sibling_entries(inputs, mapping, pc24);
+        let env = node_env(inputs, mapping, max_insns, facts, pc24, &siblings);
+        let end = entry_end(inputs, mapping, pc24);
+        let fragment = catch_unwind(AssertUnwindSafe(|| {
+            decode_function(rom, pc24 >> 16, pc24 & 0xFFFF, m, x, end, &env)
+        }))
+        .ok()?;
+        let complete = fragment.unknown_callee_exit_sites.is_empty()
+            && fragment.unresolved_indirects.is_empty()
+            && fragment.suppressed_indirect_calls.is_empty()
+            && !fragment.authority_conflict
+            && !fragment.mod_hook_barrier
+            && !has_truncated_call_continuation(&fragment)
+            && !executes_brk(&fragment);
+        complete.then_some(fragment)
+    })
 }
 
 type ExitSolutions = BTreeMap<VariantKey, BTreeSet<(u8, u8)>>;
@@ -1346,22 +1456,25 @@ fn solve_exit_equation_sccs_with_candidates(
                     })
             });
             let partial_calls_hold = component.iter().all(|key| {
-                equations[key].partial_calls.iter().all(|(&dependency, used)| {
-                    equation_target(mapping, dependency, &tuple_to_key)
-                        .filter(|target| component.contains(target))
-                        .and_then(|target| values.get(&target).cloned())
-                        .or_else(|| {
-                            known_equation_modes(
-                                mapping,
-                                dependency,
-                                exact,
-                                sets,
-                                &tuple_to_key,
-                                &solved,
-                            )
-                        })
-                        .is_some_and(|modes| &modes == used)
-                })
+                equations[key]
+                    .partial_calls
+                    .iter()
+                    .all(|(&dependency, used)| {
+                        equation_target(mapping, dependency, &tuple_to_key)
+                            .filter(|target| component.contains(target))
+                            .and_then(|target| values.get(&target).cloned())
+                            .or_else(|| {
+                                known_equation_modes(
+                                    mapping,
+                                    dependency,
+                                    exact,
+                                    sets,
+                                    &tuple_to_key,
+                                    &solved,
+                                )
+                            })
+                            .is_some_and(|modes| &modes == used)
+                    })
             });
             if !assumptions_hold || !noreturn_requirements_hold || !partial_calls_hold {
                 candidates.extend(values);
@@ -1424,7 +1537,10 @@ fn solve_exit_equation_sccs_with_candidates(
         loop {
             let mut changed = false;
             for &key in &component {
-                let targets: Vec<_> = mode_adjacency[&key].intersection(&component).copied().collect();
+                let targets: Vec<_> = mode_adjacency[&key]
+                    .intersection(&component)
+                    .copied()
+                    .collect();
                 for target in targets {
                     let target_modes = values[&target].clone();
                     let before = values[&key].len();
@@ -1445,6 +1561,7 @@ fn solve_exit_equation_sccs_with_candidates(
     (solved, candidates)
 }
 
+#[cfg(test)]
 fn analyze(
     inputs: &Inputs,
     rom: &[u8],
@@ -1460,7 +1577,26 @@ fn analyze(
     ),
     String,
 > {
-    let mapping = detect_rom_mapping(rom);
+    analyze_certified(inputs, rom, max_insns, max_nodes, None)
+}
+
+fn analyze_certified(
+    inputs: &Inputs,
+    rom: &[u8],
+    max_insns: usize,
+    max_nodes: usize,
+    certificate_path: Option<&Path>,
+) -> Result<
+    (
+        BTreeMap<VariantKey, NodeSummary>,
+        HashMap<(u32, u8, u8), (u8, u8)>,
+        HashMap<(u32, u8, u8), Vec<(u8, u8)>>,
+        HashMap<u32, String>,
+        HashMap<u32, i32>,
+    ),
+    String,
+> {
+    let mapping = detect_rom_mapping(&rom[..inputs.rom_image_size]);
     let mut active_exact = inputs.declared_exit_modes.clone();
     let mut active_sets: HashMap<(u32, u8, u8), Vec<(u8, u8)>> = inputs.declared_exit_sets.clone();
     let mut unstable_exact = HashSet::new();
@@ -1479,6 +1615,7 @@ fn analyze(
             NodeSummary,
         ),
     > = HashMap::new();
+    // SNESRECOMP_NATIVE_ROUND_LOG: file path; when set, one JSON line of per-round analysis counts (nodes, poisoned, helpers, changes) is written there.
     let mut round_log = std::env::var("SNESRECOMP_NATIVE_ROUND_LOG")
         .ok()
         .map(|path| fs::File::create(path).expect("create analysis round log"));
@@ -1506,57 +1643,21 @@ fn analyze(
             }
             let bank = (key.pc24 >> 16) & 0xFF;
             let pc = key.pc24 & 0xFFFF;
-            let mirror = mirror_bank(mapping, bank);
-            let cfg = inputs
-                .cfg_index
-                .get(&bank)
-                .or_else(|| mirror.and_then(|m| inputs.cfg_index.get(&m)))
-                .map(|&i| &inputs.cfgs[i]);
-            let entry = inputs
-                .entries
-                .get(&key.pc24)
-                .or_else(|| mirror_pc24(mapping, key.pc24).and_then(|p| inputs.entries.get(&p)));
-            let end = entry.and_then(|entry| entry.end);
-            let mut siblings = inputs
-                .sibling_entries
-                .get(&bank)
-                .or_else(|| mirror.and_then(|m| inputs.sibling_entries.get(&m)))
-                .cloned()
-                .unwrap_or_default();
-            siblings.remove(&pc);
-            let hle_pcs = inputs
-                .hle_entries
-                .get(&bank)
-                .or_else(|| mirror.and_then(|m| inputs.hle_entries.get(&m)));
-            let inline_loops = cfg.map(|cfg| &cfg.inline_dispatch_loops);
-            let env = DecodeEnv {
-                rom_mapping: mapping,
-                rom_image_size: Some(inputs.rom_image_size),
-                max_insns: Some(max_insns),
-                dispatch_helpers: Some(&helpers),
-                indirect_dispatch: Some(&inputs.indirect_dispatch),
-                hle_dispatch: Some(&inputs.hle_dispatch),
-                authority_bytes: Some(&inputs.authority_bytes),
-                authority_data: Some(&inputs.authority_data),
-                longjmp_slots: Some(&inputs.longjmp_slots),
-                data_regions: Some(&inputs.data_regions),
-                callee_exit_mx: Some(&active_exact),
-                callee_exit_mx_modes: Some(&active_sets),
-                sibling_entry_pcs: Some(&siblings),
-                hle_entry_pcs: hle_pcs,
-                callee_inline_skip: Some(&inline_args),
-                callee_stack_args: Some(&inputs.stack_args),
-                inline_dispatch_loop_pcs: inline_loops,
-                terminal_jsr_sites: Some(&inputs.terminal_jsr_sites),
-                live_operand_sites: Some(&inputs.live_operand_sites),
-                mod_hook_sites: Some(&inputs.mod_hook_sites),
-                mod_hook_target_sites: Some(&inputs.mod_hook_target_sites),
-                brk_rti_sites: Some(&inputs.brk_rti_sites),
-                global_inline_skip: Some(&inline_args),
-                stop_on_unknown_callee_exit: true,
-                reloc_regions: Some(&inputs.reloc_regions),
-                ..Default::default()
-            };
+            let end = entry_end(inputs, mapping, key.pc24);
+            let siblings = sibling_entries(inputs, mapping, key.pc24);
+            let env = node_env(
+                inputs,
+                mapping,
+                max_insns,
+                FinalFacts {
+                    exact: &active_exact,
+                    sets: &active_sets,
+                    helpers: &helpers,
+                    inline_args: &inline_args,
+                },
+                key.pc24,
+                &siblings,
+            );
             let decoded = catch_unwind(AssertUnwindSafe(|| {
                 cache.get_or_decode_local(rom, bank, pc, key.m, key.x, end, &env)
             }));
@@ -1651,6 +1752,7 @@ fn analyze(
             }
             let inline_additions = discover_inline_args(
                 &graph,
+                key.pc24,
                 rom,
                 mapping,
                 &inline_args,
@@ -1706,18 +1808,21 @@ fn analyze(
                 poisoned.insert((key.pc24, key.m, key.x));
             }
 
+            let facts = FinalFacts {
+                exact: &active_exact,
+                sets: &active_sets,
+                helpers: &helpers,
+                inline_args: &inline_args,
+            };
+            let framed = framed_exit_graph(&graph, inputs, rom, mapping, max_insns, facts);
+            let exit_graph: &FunctionDecodeGraph = framed.as_ref().unwrap_or(&graph);
             let analysis_unknown = !graph.unknown_callee_exit_sites.is_empty();
             let structural_poison = summary
                 .reasons
                 .iter()
                 .any(|reason| reason == "structural_poison");
             let fact_key = (key.pc24, key.m, key.x);
-            let graph_has_poison = graph.insns().iter().any(|decoded| {
-                decoded.insn.mnem == "BRK"
-                    && !graph
-                        .data_region_exec_pcs
-                        .contains(&(decoded.insn.addr & 0xFFFFFF))
-            });
+            let graph_has_poison = executes_brk(&graph);
             let graph_has_dynamic_unknown = !graph.unresolved_indirects.is_empty()
                 || !graph.suppressed_indirect_calls.is_empty();
             // Callees the probe reached past an unproven return. The main
@@ -1726,7 +1831,7 @@ fn analyze(
             let mut probe_callees: Vec<VariantKey> = Vec::new();
             if !structural_poison && !graph_has_poison && !graph_has_dynamic_unknown {
                 if !analysis_unknown {
-                    let (local_modes, dependencies) = function_exit_mx_equation(&graph);
+                    let (local_modes, dependencies) = function_exit_mx_equation(exit_graph);
                     round_equations.insert(
                         key,
                         ExitEquation {
@@ -1754,14 +1859,12 @@ fn analyze(
                         probe_callees.extend(probe.unknown_callee_exit_sites.iter().map(
                             |&(_, target, m, x)| VariantKey::new(target & 0xFFFFFF, m & 1, x & 1),
                         ));
-                        let probe_has_poison = probe.insns().iter().any(|decoded| {
-                            decoded.insn.mnem == "BRK"
-                                && !probe
-                                    .data_region_exec_pcs
-                                    .contains(&(decoded.insn.addr & 0xFFFFFF))
-                        });
+                        let probe_has_poison = executes_brk(&probe);
                         if !probe_has_poison && !probe.authority_conflict {
-                            let (local_modes, dependencies) = function_exit_mx_equation(&probe);
+                            let framed =
+                                framed_exit_graph(&probe, inputs, rom, mapping, max_insns, facts);
+                            let (local_modes, dependencies) =
+                                function_exit_mx_equation(framed.as_ref().unwrap_or(&probe));
                             // Every unproven call the probe decoded through,
                             // with the exits it continued with.
                             let partial_calls: BTreeMap<_, BTreeSet<_>> = probe
@@ -1795,12 +1898,12 @@ fn analyze(
                 && !unstable_exact.contains(&fact_key)
                 && !inputs.declared_exit_modes.contains_key(&fact_key)
             {
-                let (m, x) = analyze_function_exit_mx(&graph, Some(&active_exact));
+                let (m, x) = analyze_function_exit_mx(exit_graph, Some(&active_exact));
                 if let (Some(m), Some(x)) = (m, x) {
                     round_exact.insert(fact_key, (m & 1, x & 1));
                 } else if !unstable_sets.contains(&fact_key) {
                     if let Some(mut modes) = analyze_function_exit_mx_modes_with_sets(
-                        &graph,
+                        exit_graph,
                         Some(&active_exact),
                         Some(&active_sets),
                     ) {
@@ -1838,7 +1941,10 @@ fn analyze(
             &active_sets,
         );
         let mut discovered_changed = false;
-        for (key, modes) in recursive_candidates.iter().chain(recursive_solutions.iter()) {
+        for (key, modes) in recursive_candidates
+            .iter()
+            .chain(recursive_solutions.iter())
+        {
             let fact_key = (key.pc24, key.m, key.x);
             let entry = exit_discovered.entry(fact_key).or_default();
             for &mode in modes {
@@ -2009,7 +2115,9 @@ fn analyze(
         active_sets = next_sets;
         if stable {
             if let (Ok(path), Ok(target_text)) = (
+                // SNESRECOMP_NATIVE_ANALYSIS_SNAPSHOT: output JSON path for a debug snapshot of the target variant's exit equation once analysis is stable.
                 std::env::var("SNESRECOMP_NATIVE_ANALYSIS_SNAPSHOT"),
+                // SNESRECOMP_NATIVE_ANALYSIS_SNAPSHOT_TARGET: variant to snapshot, as PC24:M:X; both snapshot variables must be set.
                 std::env::var("SNESRECOMP_NATIVE_ANALYSIS_SNAPSHOT_TARGET"),
             ) {
                 if let Ok(target) = parse_root(&target_text) {
@@ -2068,6 +2176,30 @@ fn analyze(
                         serde_json::to_string_pretty(&snapshot).unwrap() + "\n",
                     );
                 }
+            }
+            if let Some(path) = certificate_path {
+                let graphs = summary_cache
+                    .iter()
+                    .map(|(&key, row)| (key, row.0.clone()))
+                    .collect();
+                let certificate = source_certificate::certify(
+                    inputs,
+                    rom,
+                    max_insns,
+                    &nodes,
+                    &graphs,
+                    source_certificate::FinalFacts {
+                        exact: &active_exact,
+                        sets: &active_sets,
+                        helpers: &helpers,
+                        inline_args: &inline_args,
+                    },
+                )?;
+                fs::write(
+                    path,
+                    serde_json::to_string_pretty(&certificate).map_err(|e| e.to_string())? + "\n",
+                )
+                .map_err(|e| format!("write source certificate: {e}"))?;
             }
             return Ok((nodes, active_exact, active_sets, helpers, inline_args));
         }
@@ -2274,8 +2406,15 @@ fn main() {
     inputs
         .roots
         .retain(|key| !inputs.force_lle.contains(&key.pc24));
-    let (nodes, exact, sets, helpers, inline_args) =
-        analyze(&inputs, &rom, max_insns, max_nodes).expect("native analysis");
+    let certificate_path = arg_value(&args, "--source-reads-out").map(PathBuf::from);
+    let (nodes, exact, sets, helpers, inline_args) = analyze_certified(
+        &inputs,
+        &rom,
+        max_insns,
+        max_nodes,
+        certificate_path.as_deref(),
+    )
+    .expect("native analysis");
     let manifest = manifest_json(&inputs, &nodes, &exact, &sets, &helpers, &inline_args);
     let text = serde_json::to_string_pretty(&manifest).expect("serialize manifest") + "\n";
     fs::write(&manifest_path, text).expect("write manifest");
@@ -2311,7 +2450,10 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn issue323_solve(head_bytes: &[u8], tail_bytes: &[u8]) -> (BTreeMap<VariantKey, BTreeSet<(u8, u8)>>, bool) {
+    fn issue323_solve(
+        head_bytes: &[u8],
+        tail_bytes: &[u8],
+    ) -> (BTreeMap<VariantKey, BTreeSet<(u8, u8)>>, bool) {
         let mut rom = vec![0u8; 0x8000];
         rom[..4].copy_from_slice(&[0x20, 0x08, 0x80, 0x60]);
         rom[8..8 + head_bytes.len()].copy_from_slice(head_bytes);
@@ -2321,30 +2463,54 @@ mod tests {
         for pc in [0x8008u32, 0x8010] {
             let mut siblings = BTreeSet::from([0x8000u32, 0x8008, 0x8010]);
             siblings.remove(&pc);
-            let env = DecodeEnv { sibling_entry_pcs: Some(&siblings), ..DecodeEnv::default() };
+            let env = DecodeEnv {
+                sibling_entry_pcs: Some(&siblings),
+                ..DecodeEnv::default()
+            };
             let g = decode_function(&rom, 0, pc, 1, 1, None, &env);
-            if pc == 0x8008 { head_has_boundary = !g.boundary_exits.is_empty(); }
+            if pc == 0x8008 {
+                head_has_boundary = !g.boundary_exits.is_empty();
+            }
             let (local, deps) = function_exit_mx_equation(&g);
-            equations.insert(VariantKey::new(pc, 1, 1), ExitEquation {
-                local_modes: local.into_iter().collect(),
-                dependencies: deps.into_iter().collect(),
-                assumptions: BTreeSet::new(),
-                noreturn_requirements: BTreeSet::new(),
-                partial_calls: BTreeMap::new(),
-            });
+            equations.insert(
+                VariantKey::new(pc, 1, 1),
+                ExitEquation {
+                    local_modes: local.into_iter().collect(),
+                    dependencies: deps.into_iter().collect(),
+                    assumptions: BTreeSet::new(),
+                    noreturn_requirements: BTreeSet::new(),
+                    partial_calls: BTreeMap::new(),
+                },
+            );
         }
-        (solve_exit_equation_sccs(RomMapping::default(), &equations, &HashMap::new(), &HashMap::new()), head_has_boundary)
+        (
+            solve_exit_equation_sccs(
+                RomMapping::default(),
+                &equations,
+                &HashMap::new(),
+                &HashMap::new(),
+            ),
+            head_has_boundary,
+        )
     }
 
     #[test]
     fn issue323_tail_fragment_pull_of_head_push_returns_to_caller() {
         for (name, head, tail) in [
-            ("PHB/PLB", vec![0x8Bu8, 0x4C, 0x10, 0x80], vec![0xABu8, 0x60]),
+            (
+                "PHB/PLB",
+                vec![0x8Bu8, 0x4C, 0x10, 0x80],
+                vec![0xABu8, 0x60],
+            ),
             ("PHX/PLX", vec![0xDA, 0x4C, 0x10, 0x80], vec![0xFA, 0x60]),
             ("PHA/PLA", vec![0x48, 0x4C, 0x10, 0x80], vec![0x68, 0x60]),
         ] {
             let (solved, _) = issue323_solve(&head, &tail);
-            assert_eq!(solved.get(&VariantKey::new(0x8008, 1, 1)), Some(&BTreeSet::from([(1, 1)])), "{name}");
+            assert_eq!(
+                solved.get(&VariantKey::new(0x8008, 1, 1)),
+                Some(&BTreeSet::from([(1, 1)])),
+                "{name}"
+            );
         }
     }
 
@@ -2360,22 +2526,39 @@ mod tests {
         for pc in [0x8008u32, 0x8009] {
             let mut siblings = BTreeSet::from([0x8000u32, 0x8008, 0x8009]);
             siblings.remove(&pc);
-            let env = DecodeEnv { sibling_entry_pcs: Some(&siblings), ..DecodeEnv::default() };
+            let env = DecodeEnv {
+                sibling_entry_pcs: Some(&siblings),
+                ..DecodeEnv::default()
+            };
             let g = decode_function(&rom, 0, pc, 1, 1, None, &env);
             if pc == 0x8008 {
-                assert!(g.boundary_exits.is_empty(), "head must decode through the pull");
+                assert!(
+                    g.boundary_exits.is_empty(),
+                    "head must decode through the pull"
+                );
             }
             let (local, deps) = function_exit_mx_equation(&g);
-            equations.insert(VariantKey::new(pc, 1, 1), ExitEquation {
-                local_modes: local.into_iter().collect(),
-                dependencies: deps.into_iter().collect(),
-                assumptions: BTreeSet::new(),
-                noreturn_requirements: BTreeSet::new(),
-                partial_calls: BTreeMap::new(),
-            });
+            equations.insert(
+                VariantKey::new(pc, 1, 1),
+                ExitEquation {
+                    local_modes: local.into_iter().collect(),
+                    dependencies: deps.into_iter().collect(),
+                    assumptions: BTreeSet::new(),
+                    noreturn_requirements: BTreeSet::new(),
+                    partial_calls: BTreeMap::new(),
+                },
+            );
         }
-        let solved = solve_exit_equation_sccs(RomMapping::default(), &equations, &HashMap::new(), &HashMap::new());
-        assert_eq!(solved.get(&VariantKey::new(0x8008, 1, 1)), Some(&BTreeSet::from([(1, 1)])));
+        let solved = solve_exit_equation_sccs(
+            RomMapping::default(),
+            &equations,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            solved.get(&VariantKey::new(0x8008, 1, 1)),
+            Some(&BTreeSet::from([(1, 1)]))
+        );
     }
 
     #[test]
@@ -2383,7 +2566,64 @@ mod tests {
         // $8008: NOP; JMP $8010 / $8010: RTS — no outstanding push, keep the tail edge.
         let (solved, boundary) = issue323_solve(&[0xEA, 0x4C, 0x10, 0x80], &[0x60]);
         assert!(boundary);
-        assert_eq!(solved.get(&VariantKey::new(0x8008, 1, 1)), Some(&BTreeSet::from([(1, 1)])));
+        assert_eq!(
+            solved.get(&VariantKey::new(0x8008, 1, 1)),
+            Some(&BTreeSet::from([(1, 1)]))
+        );
+    }
+
+    /// Exits of $00:8000 in a LoROM image with a second bank of `patch` bytes.
+    fn patched_exits(head: &[u8], tail: &[u8], patch: &[u8]) -> Option<Vec<(u8, u8)>> {
+        let mut rom = vec![0u8; 0x10000];
+        rom[..head.len()].copy_from_slice(head);
+        rom[0x20..0x20 + tail.len()].copy_from_slice(tail);
+        rom[0x8000..0x8000 + patch.len()].copy_from_slice(patch);
+        let decode = |pc: u32, m: u8, x: u8| {
+            decode_function(
+                &rom,
+                pc >> 16,
+                pc & 0xFFFF,
+                m,
+                x,
+                None,
+                &DecodeEnv::default(),
+            )
+        };
+        let graph = decode(0x008000, 0, 0);
+        let exits = |graph: &FunctionDecodeGraph| {
+            analyze_function_exit_mx_modes_with_sets(graph, None, None)
+        };
+        let framed = resolve_framed_tails(&graph, &mut |(pc, m, x)| Some(decode(pc, m, x)))?;
+        assert_eq!(exits(&framed).map(|m| m.len()), {
+            let (exact_m, exact_x) = analyze_function_exit_mx(&framed, None);
+            exact_m.zip(exact_x).map(|_| 1)
+        });
+        assert_eq!(
+            function_exit_mx_equation(&framed).0,
+            exits(&framed).unwrap().into_iter().collect::<HashSet<_>>()
+        );
+        exits(&framed)
+    }
+
+    #[test]
+    fn jump_out_of_a_routine_and_back_returns_to_its_caller() {
+        // $00:8000: PHD; JML $01:8000 / $01:8000: SEP #$20; JML $00:8020 /
+        // $00:8020: PLD; RTS. The frame is pushed before the jump and pulled
+        // after it, in a fragment that never pushed it.
+        let head = [0x0B, 0x5C, 0x00, 0x80, 0x01];
+        let patch = [0xE2, 0x20, 0x5C, 0x20, 0x80, 0x00];
+        assert_eq!(
+            patched_exits(&head, &[0x2B, 0x60], &patch),
+            Some(vec![(1, 0)])
+        );
+        // Nothing of its own on the stack: an ordinary tail jump, not ours.
+        let bare = [0xEA, 0x5C, 0x00, 0x80, 0x01];
+        assert_eq!(patched_exits(&bare, &[0x60], &patch), None);
+        // The RTS pops the pushed word itself: a jump, not a return.
+        assert_eq!(patched_exits(&head, &[0x60], &patch), None);
+        // PHP before the jump, PLP after it: the fragment cannot know P.
+        let status = [0x08, 0x5C, 0x00, 0x80, 0x01];
+        assert_eq!(patched_exits(&status, &[0x28, 0x60], &patch), None);
     }
 
     #[test]

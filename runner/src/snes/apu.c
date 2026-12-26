@@ -89,6 +89,7 @@ static int apu_accessCycles(void) {
     s_access_cycles = !(e && e[0] == '0');
     e = getenv("SNESRECOMP_SPC_READ_BIAS");
     s_read_bias = e ? atoi(e) : 0;
+    /* SNESRECOMP_SPC_WRITE_BIAS=<n>: SPC-cycle bias for port writes (default 0); the larger of the read/write bias delays the opcode-hold check. */
     e = getenv("SNESRECOMP_SPC_WRITE_BIAS");
     s_write_bias = e ? atoi(e) : 0;
   }
@@ -135,21 +136,6 @@ bool apu_reference_mesen(void) {
   return mesen;
 }
 
-/* The bsnes power-on (the SPC's first instruction at cycle 0) is part of the
- * master-clock timeline, like the port edges: other builds keep the 3-cycle
- * reset their timing was measured with. SNESRECOMP_APU_REFERENCE=bsnes|mesen
- * picks either outright. RtlApuUseMasterClock reports the timeline here; the
- * environment switch covers hosts that select it before the first reset. */
-static bool s_apu_master_timeline;
-void apu_set_master_timeline(bool on) { s_apu_master_timeline = on; }
-static bool apu_reset_bsnes(void) {
-  const char *e = getenv("SNESRECOMP_APU_REFERENCE");
-  if (e && !strcmp(e, "mesen")) return false;
-  if (e && !strcmp(e, "bsnes")) return true;
-  const char *m = getenv("SNESRECOMP_APU_MASTER_CLOCK");
-  return s_apu_master_timeline || (m && m[0] == '1');
-}
-
 void apu_reset(Apu* apu) {
   apu->romReadable = true; // before resetting spc, because it reads reset vector from it
   spc_reset(apu->spc);
@@ -174,7 +160,7 @@ void apu_reset(Apu* apu) {
   /* Access-exact timing: bsnes runs the IPL's first instruction from cycle 0
    * (its $F4 poll then starts on cycle 2404); MesenCE has it land on cycle
    * 2407, which a 3-cycle reset gives this core. */
-  apu->cpuCyclesLeft = apu_accessCycles() ? (apu_reset_bsnes() ? 0 : 3) : 7;
+  apu->cpuCyclesLeft = apu_accessCycles() ? (apu_reference_mesen() ? 3 : 0) : 7;
   apu->portClock = 0;
   apu->holdActive = false;
   apu->held = false;
@@ -196,7 +182,7 @@ void apu_clearPortQueue(Apu* apu) {
 void apu_writePortNow(Apu* apu, uint8_t port, uint8_t val) {
   port &= 3;
   apu->inPorts[port] = val;
-  audio_trace_on_cpu_port_apply(port, val);
+  if (!apu->noAudioTrace) audio_trace_on_cpu_port_apply(port, val);
 }
 
 static void apu_applyPortWrite(Apu* apu, const ApuPortWrite *w) {
@@ -412,6 +398,14 @@ void apu_port_sched_restore(Apu *apu, const ApuPortSched *in) {
   apu->portTimeValid = in->timeValid;
 }
 
+void apu_setAudioTrace(Apu *apu, bool enabled) {
+  if (!apu) return;
+  apu->noAudioTrace = !enabled;
+  if (apu->dsp) apu->dsp->noAudioTrace = !enabled;
+}
+
+bool apu_audioTraceEnabled(const Apu *apu) { return apu && !apu->noAudioTrace; }
+
 void apu_saveload(Apu *apu, SaveLoadInfo *sli) {
   sli->func(sli, apu->ram, offsetof(Apu, pad) + 6 - offsetof(Apu, ram));
   sli->func(sli, apu->timerAhead, sizeof(apu->timerAhead));
@@ -432,6 +426,7 @@ void apu_cycle(Apu* apu) {
   if(apu->cpuCyclesLeft == 0) {
     if (apu_holdOpcode(apu)) { apu->held = true; return; }
     { static long long lo = -2, hi = 0;
+      /* SNESRECOMP_SPC_EXEC_LOG=<lo>-<hi>: log each SPC700 opcode ([sx] pc, clock, bytes, A, Y) to stderr while the APU port clock is in lo..hi. */
       if (lo == -2) { const char *e = getenv("SNESRECOMP_SPC_EXEC_LOG"); lo = -1; if (e) sscanf(e, "%lld-%lld", &lo, &hi); }
       if (lo >= 0 && (long long)apu->portClock >= lo && (long long)apu->portClock <= hi)
         fprintf(stderr, "[sx] %04X %llu %02X %02X %02X a=%02X y=%02X\n", apu->spc->pc, (unsigned long long)apu->portClock,
@@ -498,6 +493,9 @@ const char *apu_time_implementation(void) {
 }
 
 uint8_t apu_cpuRead(Apu* apu, uint16_t adr) {
+  /* The S-DSP shares $F3 and this RAM (its echo writes): a read on cycle k of
+   * the opcode sees what the S-DSP did up to there. A probe has no effects. */
+  if (!apu->spc->dry) apu_dspTo(apu, apu->spc->accessCycle);
   switch(adr) {
     case 0xf0:
     case 0xf1:
@@ -510,7 +508,6 @@ uint8_t apu_cpuRead(Apu* apu, uint16_t adr) {
       return apu->dspAdr;
     }
     case 0xf3: {
-      if (!apu->spc->dry) apu_dspTo(apu, apu->spc->accessCycle);
       uint8_t v = dsp_read(apu->dsp, apu->dspAdr & 0x7f);
       if (apu_dspLog() && !apu->spc->dry)
         fprintf(stderr, "[pl] SD %02X %llu %02X\n", v,
@@ -527,9 +524,10 @@ uint8_t apu_cpuRead(Apu* apu, uint16_t adr) {
       }
       uint8_t v = apu->inPorts[adr - 0xf4];
       apu_portLog(apu, 'R', v, adr - 0xf4u);
-      audio_trace_on_spc_port_read((uint8_t)(adr - 0xf4), v);
+      if (!apu->noAudioTrace) audio_trace_on_spc_port_read((uint8_t)(adr - 0xf4), v);
 #if defined(SNESRECOMP_TRACE) && SNESRECOMP_TRACE
       static int s_port_trace = -1;   /* read once: every SPC port read passes here */
+      /* SNESRECOMP_SPC_PORT_TRACE (set, trace builds): log SPC reads of ports $F4-$F7 ([spcport] pc, port, value, clock, queue depth), up to 2M lines. */
       if (s_port_trace < 0) s_port_trace = getenv("SNESRECOMP_SPC_PORT_TRACE") != NULL;
       if (s_port_trace) {
         static unsigned long n;
@@ -587,6 +585,10 @@ int g_spc_recent_outport_idx = 0;
 #endif
 
 void apu_cpuWrite(Apu* apu, uint16_t adr, uint8_t val) {
+  /* The S-DSP reads $F3's registers and this RAM on its own clocks (BRR
+   * samples, the directory, the echo buffer): a write on cycle k of the opcode
+   * lands after the S-DSP's clocks before it, not at the opcode's first clock. */
+  apu_dspTo(apu, apu->spc->accessCycle);
 #if SNESRECOMP_SPC_DIAGNOSTICS
   if (adr < 0x100) g_spc_write_counts[adr]++;
   if (adr >= 0xF4 && adr <= 0xF7) {
@@ -629,7 +631,6 @@ void apu_cpuWrite(Apu* apu, uint16_t adr, uint8_t val) {
       if (apu_dspLog())
         fprintf(stderr, "[pl] SE %02X %llu %02X\n", val,
                 (unsigned long long)(apu->portClock + apu->spc->accessCycle), apu->dspAdr);
-      apu_dspTo(apu, apu->spc->accessCycle);
       if(apu->dspAdr < 0x80) dsp_write(apu->dsp, apu->dspAdr, val);
       break;
     }
@@ -638,7 +639,7 @@ void apu_cpuWrite(Apu* apu, uint16_t adr, uint8_t val) {
     case 0xf6:
     case 0xf7: {
       apu_portLog(apu, 'W', val, adr - 0xf4u);
-      audio_trace_on_spc_port_write((uint8_t)(adr - 0xf4), val);
+      if (!apu->noAudioTrace) audio_trace_on_spc_port_write((uint8_t)(adr - 0xf4), val);
       apu->outPorts[adr - 0xf4] = val;
       break;
     }
@@ -658,6 +659,7 @@ void apu_cpuWrite(Apu* apu, uint16_t adr, uint8_t val) {
 #if defined(SNESRECOMP_TRACE) && SNESRECOMP_TRACE
   if ((adr >= 0x0200 && adr < 0x02c0) || (adr >= 0x3900 && adr < 0x3c00)) {
     static int s_ramwrite_trace = -1;   /* read once: SPC RAM writes in range pass here */
+    /* SNESRECOMP_RAMWRITE_TRACE (set, trace builds): log SPC RAM writes to $0200-$02BF and $3900-$3BFF ([ramw] pc, addr, value), up to 4M lines. */
     if (s_ramwrite_trace < 0) s_ramwrite_trace = getenv("SNESRECOMP_RAMWRITE_TRACE") != NULL;
     if (s_ramwrite_trace) {
       static unsigned long n;

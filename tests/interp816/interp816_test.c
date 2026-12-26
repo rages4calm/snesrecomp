@@ -229,6 +229,87 @@ int main(void) {
     }
   }
 
+  /* COP and RTI follow the mode, as BRK does: in emulation mode COP stacks no program bank, takes 7 cycles and the
+   * $FFF4 vector, and RTI does not pull a program bank. In native mode both keep the program bank and one more cycle. */
+  for(unsigned native=0;native<2;++native) {
+    uint8_t code[]={0x02,0x55};
+    Interp816 *p=prep(code,sizeof code);
+    p->e=native?false:true;p->sp=0x01ff;
+    MEM[0xfff4]=0x34;MEM[0xfff5]=0x12;MEM[0xffe4]=0x78;MEM[0xffe5]=0x56;
+    int cycles=interp816_runOpcode(p);
+    printf("COP %s mode\n",native?"native":"emulation");
+    CHECK(p->pc==(native?0x5678:0x1234),"pc=%04X exp %04X",p->pc,native?0x5678:0x1234);
+    CHECK(p->sp==(native?0x01fb:0x01fc),"sp=%04X exp %04X",p->sp,native?0x01fb:0x01fc);
+    CHECK(cycles==(native?8:7),"cycles=%d exp %d",cycles,native?8:7);
+  }
+  for(unsigned native=0;native<2;++native) {
+    uint8_t code[]={0x00,0x55};
+    Interp816 *p=prep(code,sizeof code);
+    p->e=native?false:true;p->sp=0x01ff;
+    MEM[0xfffe]=0x00;MEM[0xffff]=0x90;MEM[0xffe6]=0x00;MEM[0xffe7]=0x90;MEM[0x9000]=0x40;
+    interp816_runOpcode(p);
+    int cycles=interp816_runOpcode(p);
+    printf("BRK then RTI, %s mode\n",native?"native":"emulation");
+    CHECK(p->pc==0x8002 && p->k==0,"pc=%04X k=%02X exp 8002 00",p->pc,p->k);
+    CHECK(p->sp==0x01ff,"sp=%04X exp 01FF (what BRK stacked is pulled back)",p->sp);
+    CHECK(cycles==(native?7:6),"RTI cycles=%d exp %d",cycles,native?7:6);
+  }
+
+  /* A hardware NMI or IRQ (the SA-1 takes both here) follows the mode as well, and in emulation mode stacks P with B
+   * clear. RTI then returns to the interrupted instruction with S where it was. */
+  for(unsigned kind=0;kind<4;++kind) {
+    const bool native=kind&1,irq=kind&2;
+    uint8_t code[]={0xEA};
+    Interp816 *p=prep(code,sizeof code);
+    p->e=!native;p->sp=0x01ff;p->i=false;
+    MEM[0xfffa]=0x00;MEM[0xfffb]=0x91;MEM[0xfffe]=0x00;MEM[0xffff]=0x92;
+    MEM[0xffea]=0x00;MEM[0xffeb]=0x93;MEM[0xffee]=0x00;MEM[0xffef]=0x94;
+    MEM[0x9100]=MEM[0x9200]=MEM[0x9300]=MEM[0x9400]=0x40;
+    if(irq) p->irqWanted=true; else p->nmiWanted=true;
+    int cycles=interp816_runOpcode(p);
+    const uint16_t want=(uint16_t)((native?0x9300:0x9100)+(irq?0x100:0));
+    printf("%s, %s mode\n",irq?"IRQ":"NMI",native?"native":"emulation");
+    CHECK(p->pc==want,"pc=%04X exp %04X",p->pc,want);
+    CHECK(p->sp==(native?0x01fb:0x01fc),"sp=%04X exp %04X",p->sp,native?0x01fb:0x01fc);
+    CHECK(cycles==(native?8:7),"cycles=%d exp %d",cycles,native?8:7);
+    if(!native) CHECK(!(MEM[0x01fd]&0x10),"stacked P=%02X exp B clear",MEM[0x01fd]);
+    interp816_runOpcode(p);
+    CHECK(p->pc==0x8000 && p->k==0 && p->sp==0x01ff,"RTI: pc=%04X k=%02X sp=%04X exp 8000 00 01FF",p->pc,p->k,p->sp);
+  }
+
+  /* The stack in emulation mode. Expected values are the hardware rules, not
+   * another engine's output: S stays in page 1; PEA, PHD, PLD, JSL and RTL use
+   * all 16 bits while they run. */
+  printf("Emulation-mode stack\n");
+  { uint8_t c[]={0x9A,0x48}; Interp816 *p=prep(c,sizeof c); p->x=0xff; p->a=0x5a; run(p,1);
+    CHECK(p->sp==0x01ff,"TXS: sp=%04X exp 01FF",p->sp); run(p,1);
+    CHECK(MEM[0x01ff]==0x5a && p->sp==0x01fe,"TXS, PHA: [01FF]=%02X sp=%04X",MEM[0x01ff],p->sp); }
+  { uint8_t c[]={0x1B}; Interp816 *p=prep(c,sizeof c); p->a=0x1234; run(p,1);
+    CHECK(p->sp==0x0134,"TCS: sp=%04X exp 0134",p->sp); }
+  { uint8_t c[]={0xF4,0x34,0x12}; Interp816 *p=prep(c,sizeof c); p->sp=0x0100; run(p,1);
+    CHECK(MEM[0x0100]==0x12 && MEM[0x00ff]==0x34 && p->sp==0x01fe,
+          "PEA at 0100: %02X %02X sp=%04X exp 12 34 01FE",MEM[0x0100],MEM[0x00ff],p->sp); }
+  { uint8_t c[]={0x0B,0x2B}; Interp816 *p=prep(c,sizeof c); p->sp=0x0100; p->dp=0x1234; run(p,1);
+    CHECK(MEM[0x0100]==0x12 && MEM[0x00ff]==0x34 && p->sp==0x01fe,"PHD at 0100: sp=%04X",p->sp);
+    p->sp=0x01ff; p->dp=0; MEM[0x0200]=0x78; MEM[0x0201]=0x56; run(p,1);
+    CHECK(p->dp==0x5678 && p->sp==0x0101,"PLD at 01FF: dp=%04X sp=%04X exp 5678 0101",p->dp,p->sp); }
+  { uint8_t c[]={0x22,0x00,0x90,0x01}; Interp816 *p=prep(c,sizeof c); p->sp=0x0101; MEM[0x019000]=0x6B; run(p,1);
+    CHECK(p->k==1 && p->pc==0x9000 && MEM[0x0101]==0 && MEM[0x0100]==0x80 && MEM[0x00ff]==0x03 && p->sp==0x01fe,
+          "JSL at 0101: %02X:%04X sp=%04X",p->k,p->pc,p->sp);
+    p->sp=0x01fe; MEM[0x01ff]=0x33; MEM[0x0200]=0x82; MEM[0x0201]=0x02; run(p,1);
+    CHECK(p->k==2 && p->pc==0x8234 && p->sp==0x0101,"RTL at 01FE: %02X:%04X sp=%04X",p->k,p->pc,p->sp); }
+  /* Older instructions wrap each byte inside page 1. */
+  { uint8_t c[]={0x20,0x00,0x90}; Interp816 *p=prep(c,sizeof c); p->sp=0x0100; run(p,1);
+    CHECK(MEM[0x0100]==0x80 && MEM[0x01ff]==0x02 && p->sp==0x01fe,"JSR at 0100: sp=%04X",p->sp); }
+  /* Native mode copies all 16 bits. */
+  { uint8_t c[]={0x18,0xFB,0xC2,0x30,0x9A,0x1B}; Interp816 *p=prep(c,sizeof c); run(p,3);
+    p->x=0x1fff; p->a=0x02ff; run(p,1); CHECK(p->sp==0x1fff,"native TXS: sp=%04X",p->sp);
+    run(p,1); CHECK(p->sp==0x02ff,"native TCS: sp=%04X",p->sp); }
+  /* PEA pushes its operand and changes no register, whatever the operand. */
+  { uint8_t c[]={0x18,0xFB,0xF4,0xAE,0xC2}; Interp816 *p=prep(c,sizeof c); run(p,2);
+    p->sp=0x01ff; p->y=0x77; run(p,1);
+    CHECK(p->y==0x77 && MEM[0x01ff]==0xc2 && MEM[0x01fe]==0xae,"PEA $C2AE: y=%04X exp 0077",p->y); }
+
   printf("\n==== interp816 Phase-0: %d/%d checks passed ====\n", g_check - g_fail, g_check);
   if (g_fail) { printf("RESULT: FAIL (%d)\n", g_fail); return 1; }
   printf("RESULT: PASS\n");

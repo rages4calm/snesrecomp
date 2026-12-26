@@ -76,9 +76,12 @@ does both before the poll:
 
 - it calls `snes_refresh_charge()`, paying for any refresh point crossed since
   the last settlement;
-- when the clock has passed the next HDMA run point
-  (`snes_next_hdma_master`), it syncs the beam once, which runs that HDMA and
-  charges its stall.
+- when the clock has passed the next beam point (`snes_next_beam_point`: a
+  line's HDMA run at H=1104, line 0's HDMA set-up, the end of the line), it
+  syncs the beam once, which runs that HDMA and charges its stall.
+
+A compiled call to an interpreted routine has no boundary of its own after the
+call, so the interpreter does the same before its first instruction.
 
 Without these, a refresh or HDMA crossed inside compiled code was paid only at
 the next sync, often the interrupt dispatch itself. The poll in between ran
@@ -95,12 +98,23 @@ over 21 frames, offset 0. The game's state matched bsnes v115 at 30 of 31
 checkpoints, against 22 before. The remaining one diverges identically with
 everything interpreted, so it is not compiled-code timing.
 
+### A DMA that crosses the end of the field
+
+A `$420B` write's DMA runs in the first cycle of the next instruction. The
+frame driver needs those clocks apart from the instruction's own, to decide
+whether one more instruction runs before the NMI. A compiled instruction
+reports itself after its first fetch, so `cpu_aot_fetch` keeps the clocks of a
+DMA that ran there and the driver counts them with that instruction. A routine
+resumed while a DMA waits looks at its return frame with the request put
+aside: that look is the host's, not a CPU cycle, and must not start the DMA.
+
 ### Comparing clocks across tiers
 
 To check results rather than clocks, see [ORACLE.md](ORACLE.md).
 
-`SNESRECOMP_AOTBLK=lo-hi` (a trace build, `-DSNESRECOMP_ENABLE_TRACE=ON`)
-writes one line per instruction in that frame window:
+`SNESRECOMP_AOTBLK=lo-hi` (a trace build: `-DCMAKE_BUILD_TYPE=Debug
+-DSNESRECOMP_BUILD_PURPOSE=developer`; other builds log the interpreted
+instructions only) writes one line per instruction in that frame window:
 `[aotblk] f=FRAME pc=$PC24 master=CLOCK`. The clock is the one at the
 instruction's start; interpreted instructions end with ` I`. Two runs from one
 state, for example with `SNESRECOMP_LLE_BOUNCE=0` (everything interpreted)
@@ -118,8 +132,19 @@ It falls back before charging the current instruction for:
 - Emulation-mode entry and `XCE`, which can change emulation mode mid-body.
 - Indirect dispatches, `PEI`, software interrupts/`RTI`, block moves,
   waits/stops, live operands, or an unrecognized bus recipe.
-- Effective addresses in system-bank MMIO windows, unusual stack windows,
-  and word accesses crossing a bank boundary.
+- Word accesses whose high byte would cross a bank boundary (`$xx:FFFF`):
+  absolute, indexed and long modes carry into the next bank there, which the
+  compiled accessors do not.
+- Stack operations while the stack may reach `$2000-$5FFF`, and a 16-bit
+  read-modify-write that may reach that window (the interpreter writes the
+  high byte of a modified word first).
+- Any of these when no interpreter bridge owns the code (see I/O window).
+
+In every compile mode, a `PLP` also leaves the body, after it has run, when it restores other M/X
+widths than the code after it was compiled for. A task switcher does this: it
+moves S to another task's stack and pulls that task's P. Execution continues at
+the next instruction in the live widths
+([test](../tests/v2/test_plp_width_check.py)).
 
 The optional cached-pointer recipe supports load/store and accumulator ALU
 operations through `(dp)`, `(dp,X)`, `(dp),Y`, `[dp]`, `[dp],Y` and `(sr,S),Y`.
@@ -146,6 +171,44 @@ During a pending LLE yield/deadline unwind it preserves the live resume bank
 through every ancestor. `interp_bridge_lle_unwind_pending()` identifies that
 ownership state directly; the emitter does not guess from a sentinel value
 that decreases as host frames unwind.
+
+## I/O window
+
+Other data accesses that may reach `$2000-$5FFF` of a system bank stay
+compiled. The guard is still a pure address predicate. When it holds, the
+generated code asks the owning bridge to open an I/O window
+(`interp_bridge_aot_io_begin`) before the instruction's charge, and closes it
+after the body (`interp_bridge_aot_io_end`). Inside the window the paced
+helpers access the bus through `g_cpu_aot_io`, which is the interpreter's own
+bus: each byte is noted with the clocks the interpreter would have spent on
+the instruction before it (its fetch bytes, then the earlier data bytes), so a
+PPU, APU or `$4212` read samples the same clock in either tier. A word is
+claimed and split as `interp816_readWord`/`_writeWord` do it. Credits made in
+the window are deferred and charged at its end, and the bridge drives the APU
+inside it as it does for an interpreted opcode. Internal cycles count after
+the data accesses in both tiers (on a 65816 an indexed page cross, a nonzero
+`DL` or a read-modify-write's modify cycle comes before the data access or the
+write-back), so the window reproduces the interpreter's timing, not finer
+hardware timing.
+
+A compiled I/O read counts in the bridge's poll heuristics (volatile,
+continuous and idle-live read epochs, the dynamic-value cache, the write
+epoch) exactly as the interpreted read does, so a poll loop looks the same to
+stable-poll and idle detection in either tier.
+
+`_begin` returns 0 when no bridge runs the code (a host that calls
+region-paced bodies directly). The bridge's APU and clock bookkeeping is not
+live there, so the instruction falls back as described above.
+
+Resolved `JMP (abs,X)`/`JSR (abs,X)` jump tables (`dispatch_entries`) are
+paced: their two table bytes are charged at `abs+X` unless the main path
+already reads them, and `JSR (abs,X)` keeps the stack guard for its pushed
+frame. Terminal or live-operand dispatches stay unpaced.
+
+The prologue falls back before any charge only when the paired host-return
+frame it samples (`_hrv` 2 or 3 bytes above the entry S) may reach the I/O
+window. A dispatch-ABI entry (`_hrv` 0) samples nothing; its stack
+instructions keep their own guards.
 
 ## Evidence and limits
 

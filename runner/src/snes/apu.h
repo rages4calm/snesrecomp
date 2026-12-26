@@ -70,8 +70,13 @@ struct Apu {
   /* Cycles each timer has already been advanced past portClock, by a timer
    * access on its own cycle inside the running opcode (apu.c). */
   uint8_t timerAhead[3];
-  /* The same for the per-clock S-DSP (dsp_clock.c), stepped to a $F3 access's cycle. */
+  /* The same for the per-clock S-DSP (dsp_clock.c), stepped to the cycle of
+   * an S-SMP access to $F3 or audio RAM. */
   uint8_t dspAhead;
+  /* Host policy, not simulation or snapshot state: true keeps this instance
+   * (its S-SMP ports and its Dsp) out of the global audio_trace. Default
+   * false. apu_setAudioTrace sets it on both. */
+  bool noAudioTrace;
 };
 
 /*
@@ -103,11 +108,16 @@ void apu_port_sched_save(const Apu *apu, ApuPortSched *out);
 void apu_port_sched_restore(Apu *apu, const ApuPortSched *in);
 
 Apu* apu_init();
+/* Per-instance audio_trace opt-out (default: traced). A title's private
+ * second Apu (a jukebox, a preview player) calls apu_setAudioTrace(apu,
+ * false) so its port traffic, register writes, samples and consumption stay
+ * out of the trace the console's own APU feeds. Host policy: never
+ * serialized, never affects what the instance produces. */
+void apu_setAudioTrace(Apu *apu, bool enabled);
+bool apu_audioTraceEnabled(const Apu *apu);
 void apu_free(Apu* apu);
 void apu_reset(Apu* apu);
 bool apu_reference_mesen(void);
-/* The master-clock timeline is on (RtlApuUseMasterClock): power on as bsnes. */
-void apu_set_master_timeline(bool on);
 void apu_cycle(Apu* apu);
 /* Advance one bounded job. The build selects scalar clocks or native event
  * spans; both preserve port order, SPC/timer state and DSP sample edges. */

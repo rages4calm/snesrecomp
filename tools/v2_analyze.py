@@ -22,6 +22,7 @@ import tempfile
 
 
 REPO = pathlib.Path(
+    # SNESRECOMP_ROOT=path: repository root holding recompiler/ and recompiler-rs/ (default: the parent of tools/).
     os.environ.get("SNESRECOMP_ROOT", pathlib.Path(__file__).resolve().parent.parent)
 ).resolve()
 sys.path.insert(0, str(REPO / "recompiler"))
@@ -30,7 +31,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from snes65816 import vector_table_offset  # noqa: E402
 from v2.cfg_loader import load_bank_cfg  # noqa: E402
 from v2.program_analysis import NodeDisposition, ProgramManifest  # noqa: E402
-from native_analyzer_identity import read_stamp, source_digest  # noqa: E402
+from native_analyzer_identity import read_stamp, source_digest, target_dir  # noqa: E402
 
 
 _BANK_CFG_RE = re.compile(r"bank([0-9a-fA-F]+)\.cfg$")
@@ -38,12 +39,13 @@ _BANK_CFG_RE = re.compile(r"bank([0-9a-fA-F]+)\.cfg$")
 
 def native_analyzer_path() -> pathlib.Path:
     """Return the configured/default release native-analyzer executable."""
+    # SNESRECOMP_NATIVE_ANALYZER: path to the native analyzer executable (default: the release build under Cargo's target dir).
     configured = os.environ.get("SNESRECOMP_NATIVE_ANALYZER")
     if configured:
         return pathlib.Path(configured).expanduser().resolve()
     executable = ("snesrecomp-analyze.exe" if os.name == "nt"
                   else "snesrecomp-analyze")
-    return REPO / "recompiler-rs" / "target" / "release" / executable
+    return target_dir(REPO / "recompiler-rs") / "release" / executable
 
 
 def ensure_native_analyzer(executable=None) -> pathlib.Path:
@@ -102,7 +104,8 @@ def ensure_native_analyzer(executable=None) -> pathlib.Path:
 def build_manifest_native(*, rom_path, cfg_dir, all_cfg_roots=False,
                           additional_roots=(), executable=None,
                           max_insns=4096, max_nodes=100_000,
-                          force_lle=(), rom_data=None, coverage_out=None):
+                          force_lle=(), rom_data=None, collect_source_reads=False,
+                          coverage_out=None):
     """Run the compiled analyzer and load its stable manifest contract.
 
     coverage_out, when set, also writes the analyzer's per-variant decoded
@@ -130,6 +133,13 @@ def build_manifest_native(*, rom_path, cfg_dir, all_cfg_roots=False,
         "--max-insns", str(int(max_insns)),
         "--max-nodes", str(int(max_nodes)),
     ]
+    certificate = None
+    certificate_path = None
+    if collect_source_reads:
+        fd, certificate_path = tempfile.mkstemp(prefix="snesrecomp-source-reads-", suffix=".json")
+        os.close(fd)
+        temporary_paths.append(certificate_path)
+        command.extend(("--source-reads-out", certificate_path))
     if all_cfg_roots:
         command.append("--all-cfg-roots")
     if coverage_out is not None:
@@ -164,6 +174,10 @@ def build_manifest_native(*, rom_path, cfg_dir, all_cfg_roots=False,
                 f"native analyzer exited {completed.returncode}: {detail}")
         value = json.loads(pathlib.Path(temporary).read_text(
             encoding="utf-8"))
+        if certificate_path is not None:
+            certificate = json.loads(pathlib.Path(certificate_path).read_text(encoding="utf-8"))
+            if certificate.get("format_version") != 1:
+                raise ValueError("unsupported native source-read certificate")
     finally:
         for path in temporary_paths:
             try:
@@ -171,6 +185,9 @@ def build_manifest_native(*, rom_path, cfg_dir, all_cfg_roots=False,
             except OSError:
                 pass
     manifest = ProgramManifest.from_dict(value)
+    if certificate is not None:
+        from dataclasses import replace
+        manifest = replace(manifest, source_reads=certificate)
     metadata = value.get("native_analysis", {})
     helpers = {
         int(pc24, 16): str(kind)

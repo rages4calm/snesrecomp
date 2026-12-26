@@ -8,13 +8,14 @@
  *
  * - A general DMA started by the instruction's write ($420B) runs after the write cycle, which was the last
  *   cycle: the DMA clocks come after the last cycle's start, are in g_snes_dma_charged and are subtracted.
+ * - The DMA that runs in an instruction's first fetch counts the same, whether the instruction is interpreted
+ *   (reported before the fetch) or compiled (cpu_aot_fetch runs it, then the instruction is reported).
  */
 #define main hdma_harness_main
 #include "../dma/hdma_timing_test.c"
 #undef main
 #include "../../runner/src/beam_frame_driver.c"
-#include "driver_link_stubs.h"
-#include "../dma/irq_hw_rules.h"
+#include "beam_driver_unlinked_stubs.h"
 /* The compiled-code oracle (snes/aot_oracle.c) is not linked here: off. */
 bool aot_oracle_frame(const AotOracleFrameOps *ops) { (void)ops; return false; }
 /* The bridge's event deadline (interp_bridge.c): this scripted CPU has none. */
@@ -60,9 +61,17 @@ int interp_bridge_run_until_quiescent(CpuState *cpu, uint32_t entry_pc24) {
   s_pc = entry_pc24;
   if (s_empty_slices > 0 && g_snes->inIrq) { s_empty_slices--; return 1; }   /* the approach slices */
   while (!s_bridge_deadline || cpu->master_cycles < s_bridge_deadline) {
+    const bool compiled_dma = s_halt_dma == 2 && s_n == s_halt_instr;
+    if (compiled_dma) {
+      cpu->master_cycles += 40;
+      g_snes_dma_charged += 40;
+      g_cpu_aot_fetch_dma = 40;
+    }
+    g_interp_bridge_pc_hook_aot = compiled_dma;
     if (g_interp_bridge_pc_hook) g_interp_bridge_pc_hook(s_pc, 1, 1);
+    g_interp_bridge_pc_hook_aot = 0;
     cpu->master_cycles += 8;
-    if (s_n++ == s_halt_instr) {
+    if (s_n++ == s_halt_instr && !compiled_dma) {
       cpu->master_cycles += 40;
       if (s_halt_dma) g_snes_dma_charged += 40;
     }
@@ -109,7 +118,6 @@ static uint64_t irq_clock(int halt_instr, int halt_is_dma) {
 }
 
 int main(void) {
-  test_enable_irq_hw_rules(1);   /* the IRQ approach is part of the opt-in rules */
   setenv("SNESRECOMP_BEAM_EXACT", "1", 1);
   setenv("SNESRECOMP_REFRESH_AT_BEAM", "0", 1);
   setenv("SNESRECOMP_SHORT_LINE", "0", 1);
@@ -120,6 +128,8 @@ int main(void) {
   /* The halt belongs to the instruction ending at L+18 (index 171: ends L+2, +10, +18 are 169..171). Its last cycle
    * started at L+10: not seen; the next instruction (last cycle at L+58) takes it, ending at L+66. */
   assert(irq_clock(171, 1) == 66);
+  assert(irq_clock(171, 2) == 66);
+  assert(irq_clock(-1, 0) == 26);   /* and it is counted once */
 
   puts("irq halt subtraction: a $420B DMA after the last cycle is subtracted PASS");
   return 0;

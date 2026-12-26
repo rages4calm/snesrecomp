@@ -20,6 +20,12 @@ struct RendererFuncs {
    * -- another window's GL context (the in-game launcher's) may have been
    * current since the last frame. NULL for presenters that need neither. */
   void (*Reconfigure)(void);
+  /* Optional. A layer drawn over the picture AFTER the shader chain by the
+   * next EndDraw only: ARGB8888 with PREMULTIPLIED alpha, w pixels a row,
+   * stretched over the picture rectangle with nearest sampling. The pixels
+   * must stay valid until that EndDraw. NULL for presenters that composite
+   * everything into the frame buffer instead (the SDL_Renderer one). */
+  void (*SetOverlay)(const uint32_t *argb, int w, int h);
 };
 
 

@@ -221,6 +221,12 @@ and fresh-page work in the C runtime and `ntdll` fell from 643 to 260 samples
 snapshot itself. Rewind alone, at one snapshot in six frames, gained under 0.5%,
 inside run-to-run noise.
 
+The rewind ring keeps only a snapshot's 256-byte blocks that are not all zero
+(since 2026-12-23), so the unused journal no longer fills it: on FFMQ the full
+ring of 60 fell from 71.4 MB to 16-18 MB. Loads get the same bytes back. CPU
+was unchanged within noise with a snapshot every frame, six times the default
+rate (medians 7.41 and 7.43 s over 3,000 frames, 6 interleaved pairs).
+
 `SNESRECOMP_TIMING_HORIZON` (CMake, default `ON` since 2026-12-07; `OFF`
 compiles it out) compiles in a timing horizon: per-instruction timing work
 that provably does nothing is skipped or reduced to the stores it would make.

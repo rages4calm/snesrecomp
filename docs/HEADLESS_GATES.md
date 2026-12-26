@@ -39,6 +39,19 @@ interleaved pairs): 19-29% less wall time, with WRAM byte-identical every
 frame across the 17 boss fights. `SNESRECOMP_HEADLESS_PRESENT=1` keeps
 presenting, for debugging the presenter itself.
 
+### Keep the controller out
+
+The host opens a connected controller in a scripted run too, and its input is
+added to the script. Someone touching it, or a drifting stick, makes two runs
+of the same build differ. If a difference does not repeat, look for
+`Found controller` in the log first. With these set, an Xbox 360 pad on
+Windows was no longer opened (SDL3 host):
+
+```
+SDL_XINPUT_ENABLED=0 SDL_JOYSTICK_HIDAPI=0 SDL_JOYSTICK_RAWINPUT=0
+SDL_JOYSTICK_DIRECTINPUT=0 SDL_JOYSTICK_WGI=0 SDL_JOYSTICK_GAMEINPUT=0
+```
+
 ## 2. Use the cores
 
 A paced run mostly sleeps, so a job count chosen for paced runs is far too

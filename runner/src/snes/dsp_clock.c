@@ -63,6 +63,10 @@ void dsp_clockReset(Dsp *dsp) {
   c->regs[R_FLG] = 0xe0;
   c->everyOther = 1;
   c->noise = 0x4000;
+  /* A voice's BRR offset counts the odd bytes 1, 3, 5, 7 of a block and key-on sets it to 1. Its power-on value
+   * is neither documented nor observable from the S-SMP, so a voice that has not been keyed on yet holds the value
+   * key-on sets (the common S-DSP reference convention) instead of an offset no key-on can produce. */
+  for (int v = 0; v < 8; v++) c->v[v].brrOff = 1;
 }
 
 /* The global rate counter: does an event of `rate` (0-31) happen on this sample? */
@@ -466,7 +470,7 @@ static void emit_sample(Dsp *dsp, Dsp *filtered) {
     dsp->sampleBuffer[w * 2 + 1] = r;
     dsp->sampleWrite++;
   }
-  audio_trace_on_sample(l, r, dropped, dropped ? fill : fill + 1);
+  if (!dsp->noAudioTrace) audio_trace_on_sample(l, r, dropped, dropped ? fill : fill + 1);
 }
 
 /* Which voice steps run on each of the 32 clocks: {voice, step} pairs, step 31/32/33 = 3a/3b/3c. */

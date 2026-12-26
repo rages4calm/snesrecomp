@@ -54,6 +54,7 @@ def generation_key(title, rom, metadata):
     for module in declarations(title, metadata):
         title_paths.append(module.get('cfg_dir', cfg_dir))
         title_paths.extend(p['file'] for p in module.get('image_overlays', []))
+        title_paths.extend(module.get('profiles', []))
     recipe = load_recipe(title / cfg_dir)
     if recipe:
         title_paths.extend(recipe.data.get("inputs", []))
@@ -89,7 +90,7 @@ def build_python(title, cache, cmake, env):
     return python
 
 
-def build(title, rom, build_dir, cache, *, profile="quick", engine_path="hle",
+def build(title, rom, build_dir, cache, *, profile="quick", purpose="player", engine_path="hle",
           jobs=2, cmake="cmake", definitions=(), metadata_file=None, generate_only=False, content_inputs=(), content_variant=None):
     title, rom, build_dir, cache = (Path(p).expanduser().resolve()
                                    for p in (title, rom, build_dir, cache))
@@ -168,6 +169,8 @@ def build(title, rom, build_dir, cache, *, profile="quick", engine_path="hle",
         for name in ('cfg_roots', 'no_host_root_scan'):
             if module.get(name, False):
                 argv.append('--' + name.replace('_', '-'))
+        for profile_manifest in module.get('profiles', []):
+            argv += ['--profile-manifest', title / profile_manifest]
         overlays = module.get('image_overlays', [])
         if overlays:
             argv += ['--image-original-sha256', original_identity['expected_sha256']]
@@ -183,6 +186,7 @@ def build(title, rom, build_dir, cache, *, profile="quick", engine_path="hle",
                  f"-DCMAKE_BUILD_TYPE={configuration}", "-DBUILD_TESTING=OFF",
                  f"-DSNESRECOMP_ROOT={ENGINE.as_posix()}",
                  f"-DSNESRECOMP_BUILD_PROFILE={profile}",
+                 f"-DSNESRECOMP_BUILD_PURPOSE={purpose}",
                  f"-DSNESRECOMP_ENGINE_PATH={engine_path}",
                  f"-DSNESRECOMP_GENERATED_DIR={generated.as_posix()}",
                  f"-DSNESRECOMP_SELECTED_EXECUTABLE={metadata['executable']}",
@@ -204,7 +208,7 @@ def build(title, rom, build_dir, cache, *, profile="quick", engine_path="hle",
     for definition in definitions:
         if not definition.startswith("-D") or any(
                 definition.startswith(f"-D{key}=") for key in
-                ("SNESRECOMP_BUILD_PROFILE", "SNESRECOMP_ENGINE_PATH", "CMAKE_BUILD_TYPE")):
+                ("SNESRECOMP_BUILD_PROFILE", "SNESRECOMP_BUILD_PURPOSE", "SNESRECOMP_ENGINE_PATH", "CMAKE_BUILD_TYPE")):
             raise ValueError(f"Use the named profile/path arguments: {definition}")
         configure.append(definition)
     from build_identity import sources,save
@@ -244,6 +248,7 @@ def main():
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--profile", choices=("quick", "release"), default="quick")
+    parser.add_argument("--purpose", choices=("player", "developer"), default="player")
     parser.add_argument("--engine-path", choices=("hle", "lle", "qa-stop"), default="hle")
     parser.add_argument("--content-input",action="append",default=[],help="Declared original content input ID=PATH")
     parser.add_argument("--content-variant",help="Declared content edition")
@@ -254,7 +259,7 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    build(args.title, args.rom, args.build_dir, args.cache, profile=args.profile,
+    build(args.title, args.rom, args.build_dir, args.cache, profile=args.profile, purpose=args.purpose,
           engine_path=args.engine_path, jobs=args.jobs, cmake=args.cmake, definitions=args.define,
           metadata_file=args.metadata, generate_only=args.generate_only,
           content_inputs=args.content_input, content_variant=args.content_variant)

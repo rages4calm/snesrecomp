@@ -11,6 +11,8 @@
 
 #include <stdlib.h>
 
+FILE *g_beam_trace;
+
 CpuTraceEvent *g_cpu_trace_ring = (CpuTraceEvent *)0;
 uint64_t      g_cpu_trace_capacity = 0;   /* set by cpu_trace_init; pow2 */
 uint64_t      g_cpu_trace_idx = 0;
@@ -33,6 +35,7 @@ static uint64_t round_pow2_down(uint64_t v) {
 
 uint64_t cpu_trace_init(void) {
     uint64_t cap = CPU_TRACE_RING_DEFAULT_ENTRIES;
+    /* SNESRECOMP_CPU_TRACE_RING_ENTRIES=<n>: CPU trace ring size, 2^16..2^28, rounded down to a power of two; default 16M entries. */
     const char *env = getenv("SNESRECOMP_CPU_TRACE_RING_ENTRIES");
     if (env && *env) {
         unsigned long long v = strtoull(env, NULL, 0);
@@ -156,6 +159,7 @@ void cpu_trace_mark_nlr_exit(uint8_t kind) {
 
 uint64_t boundary_audit_init(void) {
     uint64_t cap = BOUNDARY_RING_DEFAULT_ENTRIES;
+    /* SNESRECOMP_BOUNDARY_RING_ENTRIES=<n>: boundary-audit ring size, 2^14..2^24, rounded down to a power of two; default 2^20 entries. */
     const char *env = getenv("SNESRECOMP_BOUNDARY_RING_ENTRIES");
     if (env && *env) {
         unsigned long long v = strtoull(env, NULL, 0);
@@ -292,6 +296,7 @@ static const char *g_gm14_cached_ptr = NULL;
 
 uint64_t cpu_trace_gm14_init(void) {
     uint64_t cap = GM14_TRACE_DEFAULT_ENTRIES;
+    /* SNESRECOMP_GM14_TRACE_ENTRIES=<n>: GameMode14 tick trace ring size, 2^14..2^22, rounded down to a power of two; default 2^17 entries. */
     const char *env = getenv("SNESRECOMP_GM14_TRACE_ENTRIES");
     if (env && *env) {
         unsigned long long v = strtoull(env, NULL, 0);
@@ -1114,7 +1119,16 @@ static void capture(CpuState *cpu, uint32_t pc24, uint8_t event_type,
     e->D = cpu->D;
     e->DB = cpu->DB;
     e->PB = cpu->PB;
-    e->P = cpu->P;
+    /* Native code keeps flags in mirrors between explicit PHP/PLP/syncs.
+     * Publish the architectural byte without mutating execution state. */
+    e->P = (uint8_t)((cpu->m_flag ? CPU_P_M : 0) |
+                    (cpu->x_flag ? CPU_P_X : 0) |
+                    (cpu->_flag_C ? CPU_P_C : 0) |
+                    (cpu->_flag_Z ? CPU_P_Z : 0) |
+                    (cpu->_flag_I ? CPU_P_I : 0) |
+                    (cpu->_flag_D ? CPU_P_D : 0) |
+                    (cpu->_flag_V ? CPU_P_V : 0) |
+                    (cpu->_flag_N ? CPU_P_N : 0));
     e->M = cpu->m_flag;
     e->XF = cpu->x_flag;
     e->event_type = event_type;
@@ -1260,6 +1274,7 @@ void cpu_trace_block(CpuState *cpu, uint32_t pc24) {
         static uint32_t dbs_prev_pc = 0;
         if (!dbs_init) {
             dbs_init = 1;
+            /* SNESRECOMP_DBTRACE=lo-hi: within frames lo..hi, log data-bank (DB) changes and DB/PB at function entries to stderr. */
             const char *_e = getenv("SNESRECOMP_DBTRACE");
             if (_e) sscanf(_e, "%d-%d", &dbs_lo, &dbs_hi);
         }
@@ -1290,6 +1305,19 @@ void cpu_trace_block(CpuState *cpu, uint32_t pc24) {
             fprintf(stderr, "[sbound] f=%d pc=$%06X S=$%04X DB=$%02X\n",
                     snes_frame_counter, (unsigned)pc24,
                     (unsigned)cpu->S, (unsigned)cpu->DB);
+    }
+    /* Beam trace (SNESRECOMP_BEAM_TRACE, opened and closed by headless_tas.c for a window of game frames):
+     * every block start -- every instruction with instruction_blocks -- with the beam at its first cycle, in the
+     * shape of a bsnes trace line, for diffing against BizHawk's trace logger. */
+    if (g_beam_trace) {
+        extern void snes_beam_now(int *v_out, int *h_out);
+        extern uint64_t rtl_cpu_master_now(void);
+        int bv, bh;
+        snes_beam_now(&bv, &bh);
+        fprintf(g_beam_trace, "%02X/%04X A:%04X X:%04X Y:%04X S:%04X D:%04X B:%02X P:%02X M:%llu V:%3d H:%4d\n",
+                (unsigned)(pc24 >> 16), (unsigned)(pc24 & 0xFFFF), (unsigned)cpu->A, (unsigned)cpu->X,
+                (unsigned)cpu->Y, (unsigned)cpu->S, (unsigned)cpu->D, (unsigned)cpu->DB, (unsigned)cpu->P,
+                (unsigned long long)rtl_cpu_master_now(), bv, bh);
     }
     /* Inspection-freeze trigger (reusable). Armed once from the
      * environment so it covers the very first frames with no
@@ -2380,6 +2408,7 @@ void cpu_trace_arm_default_watches(void) {
      * FIRST sane→$C0 transition with full boundary-event history. */
     {
         uint8_t trip_target = 0xC0;
+        /* SNESRECOMP_DB_TRIP_TARGET=<hex>: DB value whose first transition arms the DB tripwire; default C0. */
         const char *v = getenv("SNESRECOMP_DB_TRIP_TARGET");
         if (v && v[0]) {
             char *endp = NULL;
@@ -2544,6 +2573,10 @@ static const char *event_name(uint8_t et) {
         case CPU_TR_PB_WRITE: return "PB-WR";
         case CPU_TR_FUNC_ENTRY: return "FUNC";
         case CPU_TR_WRAM_WRITE: return "WRAM";
+        case CPU_TR_INTERP_INSN: return "INTERP";
+        case CPU_TR_AOT_ENTER: return "AOT-IN";
+        case CPU_TR_AOT_EXIT: return "AOT-OUT";
+        case CPU_TR_DISPATCH_MISS: return "MISS";
         default:              return "?";
     }
 }

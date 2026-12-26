@@ -10,18 +10,88 @@ if(DEFINED BUILD_TESTING)
     set(_snes_shared_saved_testing "${BUILD_TESTING}")
 endif()
 set(BUILD_TESTING OFF)
+set(RECOMP_DIAGNOSTICS_REVIEW ${SNESRECOMP_STANDARD_REVIEW} CACHE BOOL "Developer review facade" FORCE)
+set(RECOMP_DIAGNOSTICS_BUILD_PURPOSE ${SNESRECOMP_BUILD_PURPOSE} CACHE STRING "Build purpose" FORCE)
 set(RECOMP_INPUT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-foreach(_provider mod persistence diagnostics)
+set(RECOMP_AUDIO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+foreach(_provider mod persistence diagnostics audio)
     if(NOT TARGET recomp_${_provider}_core)
         add_subdirectory("${RECOMP_SHARED_CORE_ROOT}/recomp-${_provider}-core"
             "${CMAKE_BINARY_DIR}/shared-cores/recomp-${_provider}-core" EXCLUDE_FROM_ALL)
     endif()
 endforeach()
+if(NOT TARGET retro_presentation)
+    add_subdirectory("${RECOMP_SHARED_CORE_ROOT}/recomp-presentation-core"
+        "${CMAKE_BINARY_DIR}/shared-cores/recomp-presentation-core" EXCLUDE_FROM_ALL)
+endif()
 if(_snes_shared_had_testing)
     set(BUILD_TESTING "${_snes_shared_saved_testing}")
 else()
     unset(BUILD_TESTING)
 endif()
+# Host presentation (output geometry, frame pacing, capture fit, PNG) and host
+# audio delivery come from recomp-presentation-core and recomp-audio-core; PPU
+# rendering and S-DSP synthesis stay in the engine.
+function(_snesrecomp_link_host_cores dir runner_dir)
+    # Title tools and unit tests compile engine headers and sources
+    # (display_aspect.h, host_clock.c, common_rtl.c) without the runner
+    # library list. Give every executable of the title and of the engine's
+    # runner test directories the adapter and the cores' include paths.
+    # Dependency subprojects (FetchContent, shared cores, recomp-ui) are
+    # left alone: their exported targets must not name this library.
+    get_property(_targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_target IN LISTS _targets)
+        get_target_property(_type ${_target} TYPE)
+        if(_type STREQUAL "EXECUTABLE")
+            set_property(TARGET ${_target} APPEND PROPERTY LINK_LIBRARIES snesrecomp_host_cores)
+        endif()
+    endforeach()
+    get_property(_subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+    foreach(_sub IN LISTS _subdirs)
+        cmake_path(IS_PREFIX runner_dir "${_sub}" NORMALIZE _engine)
+        cmake_path(IS_PREFIX CMAKE_SOURCE_DIR "${_sub}" NORMALIZE _title)
+        set(_dependency FALSE)
+        if(_title AND NOT _engine)
+            file(RELATIVE_PATH _rel "${CMAKE_SOURCE_DIR}" "${_sub}")
+            if(_rel MATCHES "(^|/)(external|recomp-ui|_deps|third_party)(/|$)")
+                set(_dependency TRUE)
+            endif()
+        endif()
+        if((_engine OR _title) AND NOT _dependency)
+            _snesrecomp_link_host_cores("${_sub}" "${runner_dir}")
+        endif()
+    endforeach()
+endfunction()
+if(NOT TARGET snesrecomp_host_cores)
+    add_library(snesrecomp_host_cores STATIC
+        "${CMAKE_CURRENT_LIST_DIR}/src/desktop/display_layout.cpp")
+    target_compile_features(snesrecomp_host_cores PUBLIC cxx_std_17)
+    target_link_libraries(snesrecomp_host_cores PUBLIC
+        retro-runtime::presentation recomp-audio::core)
+    cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _snesrecomp_link_host_cores
+        "${CMAKE_SOURCE_DIR}" "${CMAKE_CURRENT_LIST_DIR}")
+endif()
 list(APPEND SNESRECOMP_RUNNER_LIBRARIES
     recomp-mod-core::core recomp-persistence-core::core
-    recomp-diagnostics-core::core)
+    recomp-diagnostics-core::core snesrecomp_host_cores)
+if(SNESRECOMP_STANDARD_REVIEW)
+    list(APPEND SNESRECOMP_RUNNER_LIBRARIES recomp-diagnostics-core::review)
+    find_package(Git REQUIRED)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/.." OUTPUT_VARIABLE _review_source
+        OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" symbolic-ref -q HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/.." OUTPUT_VARIABLE _review_branch
+        OUTPUT_STRIP_TRAILING_WHITESPACE)
+    foreach(_ref HEAD "${_review_branch}")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --git-path "${_ref}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/.." OUTPUT_VARIABLE _review_ref
+            OUTPUT_STRIP_TRAILING_WHITESPACE)
+        get_filename_component(_review_ref "${_review_ref}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_LIST_DIR}/..")
+        if(EXISTS "${_review_ref}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_review_ref}")
+        endif()
+    endforeach()
+    set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/desktop/host_main.c"
+        APPEND PROPERTY COMPILE_DEFINITIONS SNESRECOMP_REVIEW_SOURCE="${_review_source}")
+endif()

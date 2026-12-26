@@ -6,6 +6,7 @@ extern unsigned char g_snesrecomp_last_hdmaen;
 static bool s_guest_scope;
 void ppu_setGuestScope(bool active) {s_guest_scope=active;}
 #include "ppu_legacy.h"
+#include "ppu_hires_dot.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,7 @@ void ppu_setGuestScope(bool active) {s_guest_scope=active;}
 
 #include "snes.h"
 #include "../debug_server.h"
+#include "../execution_mode.h"
 #if SNESRECOMP_ENABLE_MODS
 #include "../snes_text_xlate.h"
 #endif
@@ -31,7 +33,7 @@ static __declspec(thread) bool s_pixels_requested = true;
 static _Thread_local bool s_pixels_requested = true;
 #endif
 static uint64_t s_span_lines, s_reference_lines, s_state_lines;
-static uint32_t s_reported_reference_modes;
+static uint32_t s_reported_reference_modes, s_reported_service_modes;
 bool PpuSetPixelsRequested(bool requested) {
   bool previous = s_pixels_requested;
   s_pixels_requested = requested;
@@ -75,8 +77,23 @@ static _Thread_local unsigned s_detached_line_depth;
 #endif
 /* Detached lines normally skip the global WS shadow; a title that draws extra
  * rows of its own field from a detached copy (FFMQ's zoomed-out view) turns
- * it on around those lines (PpuSetDetachedWsShadow). Host thread only. */
-static bool s_detached_ws_shadow;
+ * it on around those lines (PpuSetDetachedWsShadow). Per thread: smooth
+ * motion turns it on for its render workers inside a WS shadow session. */
+#ifdef _MSC_VER
+static __declspec(thread) bool s_detached_ws_shadow;
+#else
+static _Thread_local bool s_detached_ws_shadow;
+#endif
+/* Host-only live-picture observer (PpuSetPictureLineObserver). */
+static PpuPictureLineObserver *s_picture_observer;
+static void *s_picture_observer_context;
+/* Host-only display palette (PpuSetPictureLinePalette): while a line is
+ * drawn with the substitute, the game's CGRAM waits in s_line_palette_saved
+ * and s_line_palette_ppu names the Ppu to put it back into. */
+static PpuPictureLinePalette *s_line_palette;
+static void *s_line_palette_context;
+static Ppu *s_line_palette_ppu;
+static uint16_t s_line_palette_saved[256];
 
 #ifdef SNESRECOMP_INTERP_PROFILE
 static double g_ppu_sec_eval_ms = 0;
@@ -125,7 +142,10 @@ static void SnesHdCaptureLine(SnesHdCapture *capture, Ppu *ppu, unsigned line);
 static void SnesHdCaptureDetach(SnesHdCapture *capture, Ppu *ppu);
 static uint16_t ppu_getVramRemap(Ppu* ppu);
 static void PpuUpdateWidescreenOamHistory(Ppu *ppu, int line);
-static void raster_note_read(Ppu *ppu, uint8_t adr);
+static void raster_note_read(Ppu *ppu, uint8_t adr, bool vram_busy);
+/* Set while the raster journal replays an access the PPU was drawing during
+ * when it was made: the beam is not there to ask any more. */
+static bool s_replay_vram_busy;
 static void raster_note_line0(Ppu *ppu);
 
 
@@ -208,6 +228,7 @@ void PpuResetWidescreenOamHistory(Ppu *ppu) {
   F(vramPointer) F(vramReadBuffer) F(vramIncrementOnHigh) F(vramRemapMode) \
   F(vramIncrement) F(cgramPointer) F(cgramSecondWrite) F(cgramBuffer) \
   F(scrollPrev) F(scrollPrev2) F(m7prev) F(mosaicStartLine) \
+  F(mosaicVcounter) F(mosaicVoffset) \
   F(m7startX) F(m7startY) F(hCount) F(vCount) F(hCountSecond) \
   F(vCountSecond) F(countersLatched) F(timeOver) F(rangeOver) F(evenFrame) \
   F(frameOverscan) F(frameInterlace) F(ppu1Mdr) F(ppu2Mdr)
@@ -253,10 +274,13 @@ void ppu_rb_residue_set(Ppu *ppu, const PpuRollbackResidue *in) {
 // never affects guest state. Unset/0xff = all layers (normal).
 uint8_t g_snes_ppu_dbg_layer_mask = 0xff;
 
+#include "ppu_center_check.inc"
+
 void PpuBeginDrawing(Ppu *ppu, uint8_t *pixels, size_t pitch, uint32_t render_flags) {
   static bool mask_init;
   if (!mask_init) {
     mask_init = true;
+    CenterInitFromEnv();
     const char *m = getenv("SNESRECOMP_LAYER_MASK");
     if (m && *m)
       g_snes_ppu_dbg_layer_mask = (uint8_t)strtoul(m, NULL, 0);
@@ -401,6 +425,7 @@ static inline void PpuResetLayerPolicies(Ppu *ppu) {
 int PpuWsExtraOverride(void) {
   static int s_ov = -2;
   if (s_ov == -2) {
+    /* SNESRECOMP_WS_EXTRA=<px>: pin the widescreen margin per side for games that consult it (0 = 4:3; clamped to 272); unset = follow the window. */
     const char *e = getenv("SNESRECOMP_WS_EXTRA");
     s_ov = (e && e[0]) ? atoi(e) : -1;
     if (s_ov > kPpuMaxFrameExtra)
@@ -974,9 +999,9 @@ int ppu_wlog_collect(uint32_t frame, PpuWlogEntry *out, int cap, int *lost) {
  * (8bpp with offset-per-tile, and the two 512-pixel hi-res modes) came out
  * as mode-7 garbage (a mode 5 menu with hi-res text over a 4bpp background
  * showed up as vertical colour stripes). Those modes take the
- * compatibility renderer's scanline until the optimized one grows them;
- * it samples the main screen from the odd hi-res column, as it always did
- * with NewRenderer=0. Regression: tests/ppu/ppu_hires_mode_test.c. */
+ * compatibility renderer's scanline until the optimized one grows them. No
+ * dot is lost: the odd hi-res column goes to renderBuffer, the even one to
+ * the bound hi-res surface. Regression: tests/ppu/ppu_hires_mode_test.c. */
 static bool PpuOptimizedRendererHandlesMode(uint mode) {
   return mode <= 3 || mode == 7;
 }
@@ -994,15 +1019,89 @@ static void PpuUpdateMosaicTable(Ppu *ppu) {
 
 static void PpuPrepareMosaic(Ppu *ppu) {
   PpuUpdateMosaicTable(ppu);
+  ppu->mosaicVcounter = 0;
+  ppu->mosaicVoffset = 0;
   ppu->mosaicStartLine = 1;
 }
 
+/* Smooth motion E5, detached draws only: brightness a fraction of a step
+ * above INIDISP's. Each entry is the linear blend of the hardware levels at
+ * the integer brightness and the next one, so the composition (which only
+ * indexes these tables) needs no change. The next integer line rebuilds. */
+static void PpuFineBrightnessTable(Ppu *ppu) {
+  const unsigned level = PPU_brightness(ppu), f = ppu->fineBrightness;
+  for (int i = 0; i < 32; i++) {
+    const unsigned a = ppu_brightness_level((unsigned)i, level);
+    const unsigned b = level < 15 ? ppu_brightness_level((unsigned)i, level + 1) : a;
+    ppu->brightnessMultHalf[i * 2] = ppu->brightnessMultHalf[i * 2 + 1] = ppu->brightnessMult[i] =
+        (uint8_t)((a * (256u - f) + b * f + 128u) >> 8);
+  }
+  memset(&ppu->brightnessMult[32], ppu->brightnessMult[31], 31);
+  ppu->lastBrightnessMult = 0xff;
+}
+
+static inline void PpuDrawLinePixels(Ppu *ppu, int line, bool live);
+static void PpuDrawFineFixedLine(Ppu *ppu, int line, bool live);
+
+/* Display palette: swap the hook's colours in for this line's draw. */
+static void PpuLinePaletteApply(Ppu *ppu, int line) {
+  uint16_t pal[256];
+  memcpy(pal, ppu->cgram, sizeof(pal));
+  if (!s_line_palette(ppu, line, pal, s_line_palette_context)) return;
+  if (!memcmp(pal, ppu->cgram, sizeof(pal))) return;
+  memcpy(s_line_palette_saved, ppu->cgram, sizeof(s_line_palette_saved));
+  memcpy(ppu->cgram, pal, sizeof(pal));
+  s_line_palette_ppu = ppu;
+}
+
+/* ... and put the game's colours back once everything that reads the
+ * line's draw has run. */
+static inline void PpuLinePaletteRestore(void) {
+  if (!s_line_palette_ppu) return;
+  memcpy(s_line_palette_ppu->cgram, s_line_palette_saved, sizeof(s_line_palette_saved));
+  s_line_palette_ppu = NULL;
+}
+
+void PpuSetPictureLinePalette(PpuPictureLinePalette *hook, void *context) {
+  PpuLinePaletteRestore();
+  s_line_palette = hook;
+  s_line_palette_context = hook ? context : NULL;
+}
+
+/* Vertical mosaic follows the hardware counter (ares sfc/ppu/mosaic.cpp):
+ * it starts on line 1 and reloads with the CURRENT $2106 size when it runs
+ * out, instead of re-deriving the source row from the scanline number.
+ * Re-deriving from y (the old mosaicModulo[y] for rows) made a mid-field
+ * size change by HDMA shift rows that were already inside a block, which
+ * tore the picture during Star Ocean's battle transition. The horizontal
+ * table keeps its per-line rebuild when the size changes.
+ * Called once per visible line from PpuDrawVisibleLine, which every line
+ * producer (live, beam replay, captured and detached) funnels through. */
+static void PpuAdvanceMosaic(Ppu *ppu, int line) {
+  const int size = PPU_mosaicSize(ppu);
+  if (!(ppu->mosaic & 0x0f)) {
+    /* Enabling reloads the counter, so its value while off is never seen.
+     * Clearing it makes a copied register file (raster image, a title's own
+     * Ppu) that turns mosaic on without ppu_write start a fresh block too. */
+    ppu->mosaicVcounter = 0;
+    ppu->mosaicVoffset = 0;
+    return;
+  }
+  if (line == 1 || !ppu->mosaicVcounter)
+    ppu->mosaicVcounter = size + 1;
+  if (!--ppu->mosaicVcounter)
+    ppu->mosaicVcounter = size;
+  ppu->mosaicVoffset = size - ppu->mosaicVcounter;
+}
+
 static void PpuDrawVisibleLine(Ppu *ppu, int line, bool pixels, bool live) {
-  PPU_T0_DECL
   /* Frame-model and detached callers can start directly on a visible line. */
   PpuUpdateMosaicTable(ppu);
+  PpuAdvanceMosaic(ppu, line);
   // Cache the brightness computation.
-  if (PPU_brightness(ppu) != ppu->lastBrightnessMult) {
+  if (s_detached_line_depth && ppu->fineBrightness) {
+    PpuFineBrightnessTable(ppu);
+  } else if (PPU_brightness(ppu) != ppu->lastBrightnessMult) {
     uint8_t ppu_brightness = PPU_brightness(ppu);
     ppu->lastBrightnessMult = ppu_brightness;
     for (int i = 0; i < 32; i++)
@@ -1021,13 +1120,38 @@ static void PpuDrawVisibleLine(Ppu *ppu, int line, bool pixels, bool live) {
     if (!s_detached_line_depth) s_state_lines++;
     return;
   }
+  if (s_line_palette && !s_detached_line_depth && !s_guest_scope &&
+      g_snes && ppu == g_snes->ppu)
+    PpuLinePaletteApply(ppu, line);
+  if (s_picture_observer && !s_detached_line_depth && !s_guest_scope &&
+      g_snes && ppu == g_snes->ppu)
+    s_picture_observer(ppu, line, s_picture_observer_context);
 
-  /* With a hi-res surface bound, pseudo hi-res lines take the compatibility
-   * renderer too: it computes both dots of each column. */
+  if (s_detached_line_depth &&
+      (ppu->fineFixed[0] | ppu->fineFixed[1] | ppu->fineFixed[2]))
+    PpuDrawFineFixedLine(ppu, line, live);
+  else
+    PpuDrawLinePixels(ppu, line, live);
+  if (s_center.on && !s_detached_line_depth && !s_guest_scope &&
+      (ppu->extraLeftCur | ppu->extraRightCur))
+    CenterCheckLine(ppu, line);
+  if (ppu->hdFrame && !s_detached_line_depth)
+    SnesHdFrameCaptureLine(ppu->hdFrame, (unsigned)line - 1, ppu,
+                            (unsigned)line, 0, false);
+  if (ppu->hdCapture && live && !s_guest_scope && !s_detached_line_depth)
+    SnesHdCaptureLine(ppu->hdCapture, ppu, (unsigned)line);
+}
+
+/* The line's pixels, by whichever renderer handles its mode. */
+static inline void PpuDrawLinePixels(Ppu *ppu, int line, bool live) {
+  PPU_T0_DECL
+  /* The span renderer draws both dots of a pseudo hi-res line, except in
+   * mode 3 with direct colour, which only the compatibility renderer knows. */
   if (SNESRECOMP_PPU_SPAN_RENDERER &&
       !(PPU_mode(ppu) == 7 && (PPU_m7extBg(ppu) || PPU_directColor(ppu))) &&
       PpuOptimizedRendererHandlesMode(PPU_mode(ppu)) &&
-      !(ppu->hiresBuffer && PPU_pseudoHires(ppu))) {
+      !(ppu->hiresBuffer && PPU_pseudoHires(ppu) &&
+        PPU_mode(ppu) == 3 && PPU_directColor(ppu))) {
     if (!s_detached_line_depth) s_span_lines++;
     if (live)
       debug_server_on_ppu_line_drawn(line, 1, ppu->bgmode);
@@ -1042,6 +1166,11 @@ static void PpuDrawVisibleLine(Ppu *ppu, int line, bool pixels, bool live) {
           (PPU_mode(ppu) == 7 && (PPU_m7extBg(ppu) || PPU_directColor(ppu)) ? 8 : 0) +
           (ppu->hiresBuffer && PPU_pseudoHires(ppu) ? 16 : 0);
       uint32_t mask = UINT32_C(1) << reason;
+      if (SNESRECOMP_PPU_SPAN_RENDERER && live && !s_guest_scope &&
+          !(s_reported_service_modes & mask)) {
+        s_reported_service_modes |= mask;
+        snesrecomp_execution_note_fallback("ppu.span-unsupported");
+      }
       if (SNESRECOMP_PPU_SPAN_RENDERER && !(s_reported_reference_modes & mask)) {
         s_reported_reference_modes |= mask;
         fprintf(stderr, "[frame] counted reference fallback: mode=%u extbg=%u pseudo_hires=%u\n",
@@ -1052,14 +1181,58 @@ static void PpuDrawVisibleLine(Ppu *ppu, int line, bool pixels, bool live) {
       debug_server_on_ppu_line_drawn(line, 0, ppu->bgmode);
     ppu_draw_whole_line_legacy(ppu, line);
   }
-  if (ppu->hdFrame && !s_detached_line_depth)
-    SnesHdFrameCaptureLine(ppu->hdFrame, (unsigned)line - 1, ppu,
-                            (unsigned)line, 0, false);
-  if (ppu->hdCapture && live && !s_guest_scope && !s_detached_line_depth)
-    SnesHdCaptureLine(ppu->hdCapture, ppu, (unsigned)line);
+}
+
+/* Smooth motion E5, detached draws only: COLDATA with sub-unit components.
+ * Colour math is per channel, so drawing the line with each fractional
+ * component at its integer value and again one above, then blending each
+ * channel by its own fraction, is the line at the fractional fixed colour:
+ * exact at both ends and between the two integer pictures in between. */
+static void PpuDrawFineFixedLine(Ppu *ppu, int line, bool live) {
+  const size_t width = (size_t)kPpuXPixels + ppu->extraFrameLeft + ppu->extraFrameRight;
+  const size_t blank = (size_t)kPpuXPixels + ppu->extraLeftRight * 2u;
+  size_t n = width > blank ? width : blank;
+  if (n > ppu->renderPitch / 4u) n = ppu->renderPitch / 4u;
+  const uint16_t fixed = ppu->fixedColor;
+  uint16_t above = fixed;
+  unsigned frac[3];
+  for (int c = 0; c < 3; ++c) {
+    const unsigned value = (fixed >> (5 * c)) & 0x1f;
+    frac[c] = value < 31 ? ppu->fineFixed[c] : 0;
+    if (frac[c]) above = (uint16_t)(above + (1u << (5 * c)));
+  }
+  if (above == fixed || n > kPpuMaxFrameWidth) {
+    PpuDrawLinePixels(ppu, line, live);
+    return;
+  }
+  uint32_t low[kPpuMaxFrameWidth];
+  uint32_t *row = (uint32_t *)&ppu->renderBuffer[(size_t)(line - 1) * ppu->renderPitch];
+  PpuDrawLinePixels(ppu, line, live);
+  memcpy(low, row, n * sizeof(uint32_t));
+  ppu->fixedColor = above;
+  PpuDrawLinePixels(ppu, line, live);
+  ppu->fixedColor = fixed;
+  /* Pixels are 0x00RRGGBB: COLDATA red is bits 16-23, blue bits 0-7. */
+  const unsigned shift[3] = {16, 8, 0};
+  for (size_t x = 0; x < n; ++x) {
+    const uint32_t a = low[x], b = row[x];
+    if (a == b) continue;
+    uint32_t out = a & 0xff000000u;
+    for (int c = 0; c < 3; ++c) {
+      const unsigned ca = (a >> shift[c]) & 0xff, cb = (b >> shift[c]) & 0xff;
+      out |= ((ca * (256u - frac[c]) + cb * frac[c] + 128u) >> 8) << shift[c];
+    }
+    row[x] = out;
+  }
 }
 
 void PpuSetDetachedWsShadow(bool on) { s_detached_ws_shadow = on; }
+bool PpuDetachedWsShadow(void) { return s_detached_ws_shadow; }
+
+void PpuSetPictureLineObserver(PpuPictureLineObserver *observer, void *context) {
+  s_picture_observer = observer;
+  s_picture_observer_context = observer ? context : NULL;
+}
 
 void PpuDrawDetachedLine(Ppu *ppu, int line) {
   if (!s_pixels_requested) return;
@@ -1139,6 +1312,7 @@ static void PpuRunLineJob(Ppu* ppu, int line, bool pixels, bool live) {
       ppu->hiresAny = false;
     }
     PpuDrawVisibleLine(ppu, line, pixels, live);
+    PpuLinePaletteRestore();
   }
 }
 
@@ -1157,6 +1331,7 @@ void ppu_renderRasterLine(Ppu *ppu, int line) {
   PpuDrawVisibleLine(ppu, line, true, false);
   if (ppu->hdCapture && !s_guest_scope)
     SnesHdCaptureLine(ppu->hdCapture, ppu, (unsigned)line);
+  PpuLinePaletteRestore();
 }
 
 void ppu_drawCapturedLine(Ppu* ppu, int line, bool pixels) {
@@ -1704,7 +1879,7 @@ static void PpuDrawBackgroundBig(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y,
   IS_SCREEN_WINDOWED(ppu, sub, layer) ? PpuWindows_Calc(&win, ppu, layer, y)
                                       : PpuWindows_Clear(&win, ppu, layer, y);
   PpuWindows_ClipWorld(&win, ppu, layer, (int)y);
-  const int sy = (int)(mosaic ? ppu->mosaicModulo[y] : y) + ppu->vScroll[layer];
+  const int sy = (int)(mosaic ? (int)y - ppu->mosaicVoffset : y) + ppu->vScroll[layer];
   const int tileadr = PPU_bgTileAdr(ppu, layer);
   const int words = (bpp == 4) ? 16 : 8;          /* vram words per 8x8 char */
   const unsigned pal_shift = (bpp == 4) ? 6 : 8;
@@ -1884,7 +2059,7 @@ static void PpuDrawBackground_4bpp_opt(Ppu *ppu, uint y, bool sub, uint layer,
   const unsigned hscroll = ppu->hScroll[layer];
   const unsigned vscroll = ppu->vScroll[layer];
   const unsigned opt_hscroll = ppu->hScroll[2];
-  const unsigned opt_vscroll = ppu->vScroll[2] - 1u;
+  const unsigned opt_vscroll = ppu->vScroll[2];
   const int opt_hrow = (opt_vscroll & opt_coord_mask) >> opt_shift;
   const int opt_vrow = ((opt_vscroll + 8) & opt_coord_mask) >> opt_shift;
   const uint16 enable = (uint16)(0x2000u << layer);
@@ -1909,8 +2084,10 @@ static void PpuDrawBackground_4bpp_opt(Ppu *ppu, uint y, bool sub, uint layer,
       if (source_screen_x < 8 - (int)(hscroll & 7)) {
         /* The SNES cannot apply OPT to the leftmost source-tile column. */
       } else {
+        const unsigned opt_sx =
+            (source_screen_x >= 256) ? 255u : (unsigned)source_screen_x;
         const unsigned opt_pos =
-            (opt_hscroll + (unsigned)source_screen_x - 1) & opt_coord_mask;
+            (opt_hscroll + opt_sx - 1u) & opt_coord_mask;
         const int opt_x = opt_pos >> opt_shift;
         const uint16 hcell = PpuReadTilemapEntry(ppu, 2, opt_x, opt_hrow);
         const uint16 vcell = PpuReadTilemapEntry(ppu, 2, opt_x, opt_vrow);
@@ -2039,7 +2216,7 @@ static void PpuDrawBackground_2bpp(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y, b
     ws_bias[0] = (int16)ppu->extraFrameLeft;
     ws_bias[2] = (int16)-center_shift;
     ws_bias[4] = -(int16)ppu->extraFrameRight;
-  } else {
+  } else if (!PpuApplyLayerAnchorBand(ppu, layer, y, &win, ws_bias)) {
     PpuApplyMarginGap(ppu, layer, &win, ws_bias);
   }
   y += ppu->vScroll[layer];
@@ -2146,7 +2323,7 @@ static void PpuDrawBackground_4bpp_mosaic(Ppu *ppu,
     return;  // layer is completely hidden
   PpuWindows win;
   IS_SCREEN_WINDOWED(ppu, sub, layer) ? PpuWindows_Calc(&win, ppu, layer, y) : PpuWindows_Clear(&win, ppu, layer, y);
-  y = ppu->mosaicModulo[y] + ppu->vScroll[layer];
+  y = (uint)((int)y - ppu->mosaicVoffset) + ppu->vScroll[layer];
   int sc_offs = PPU_bgTilemapAdr(ppu, layer) + (((y >> 3) & 0x1f) << 5);
   if ((y & 0x100) && PPU_bgTilemapHigher(ppu, layer))
     sc_offs += PPU_bgTilemapWider(ppu, layer) ? 0x800 : 0x400;
@@ -2468,7 +2645,7 @@ static void PpuDrawBackground_2bpp_mosaic(Ppu *ppu, PpuPixelPrioBufs *dstbuf, in
     return;  // layer is completely hidden
   PpuWindows win;
   IS_SCREEN_WINDOWED(ppu, sub, layer) ? PpuWindows_Calc(&win, ppu, layer, y) : PpuWindows_Clear(&win, ppu, layer, y);
-  y = ppu->mosaicModulo[y] + ppu->vScroll[layer];
+  y = (uint)((int)y - ppu->mosaicVoffset) + ppu->vScroll[layer];
   int sc_offs = PPU_bgTilemapAdr(ppu, layer) + (((y >> 3) & 0x1f) << 5);
   if ((y & 0x100) && PPU_bgTilemapHigher(ppu, layer))
     sc_offs += PPU_bgTilemapWider(ppu, layer) ? 0x800 : 0x400;
@@ -2544,7 +2721,7 @@ static void PpuDrawBackground_mode7(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y, 
   clippedV = (clippedV & 0x2000) ? (clippedV | ~1023) : (clippedV & 1023);
   uint8 mosaic_enabled = PPU_mosaicEnabled(ppu, 0);
   if (mosaic_enabled)
-    y = ppu->mosaicModulo[y];
+    y = (uint)((int)y - ppu->mosaicVoffset);
   uint32 ry = PPU_m7yFlip(ppu) ? 255 - y : y;
   uint32 m7startX = (ppu->m7matrix[0] * clippedH & ~63) + (ppu->m7matrix[1] * ry & ~63) +
     (ppu->m7matrix[1] * clippedV & ~63) + (xCenter << 8);
@@ -2853,7 +3030,54 @@ static void PpuDrawBackgrounds(Ppu *ppu, int y, bool sub) {
   }
 }
 
+/* The even dot of every column of a pseudo hi-res line, from the two screens
+ * PpuDrawWholeLine just drew (ppu_hires_dot.h has the rule). keep_layers: the
+ * HUD layers that may show outside the world span; the rest is black there. */
+static NOINLINE void PpuDrawHiresSubDots(Ppu *ppu, uint y,
+                                         const PpuWindows *cwin,
+                                         uint32 clip_math, uint keep_layers) {
+  uint32 *row = (uint32 *)&ppu->hiresBuffer[(y - 1) * ppu->hiresPitch];
+  memset(row, 0, sizeof(uint32) * (256 + ppu->extraLeftRight * 2));
+  const int world_left = -(int)ppu->extraLeftCur;
+  const int world_right = 256 + (int)ppu->extraRightCur;
+  PpuHiresDot prev = {0};
+  bool have_prev = false;
+  for (uint windex = 0; windex < cwin->nr; windex++) {
+    const bool clip = !(clip_math >> windex & 1);
+    const uint math = (clip_math >> (8 + windex) & 1) ? PPU_mathEnabled(ppu) : 0;
+    for (int x = cwin->edges[windex]; x < cwin->edges[windex + 1]; x++) {
+      const size_t i = (size_t)(x + kPpuLineBorder);
+      const uint16 main = ppu->bgBuffers[0].data[i];
+      const uint16 sub = ppu->bgBuffers[1].data[i];
+      const uint main_layer = (main >> 8) & 0xf, sub_layer = (sub >> 8) & 0xf;
+      const bool outside = x < world_left || x >= world_right;
+      if (outside && !(keep_layers >> main_layer & 1)) {
+        have_prev = false;
+        continue;
+      }
+      const PpuHiresDot dot = PpuHiresMainDot(
+          ppu, PpuPixelColor(ppu, main, i), clip, math >> main_layer & 1,
+          (sub & 0xff) == 0);
+      const uint16 color = PpuHiresSubDot(
+          ppu, have_prev ? &prev : &dot,
+          outside && !(keep_layers >> sub_layer & 1)
+              ? 0 : PpuPixelColor(ppu, sub, i));
+      row[x + (int)ppu->extraFrameLeft] =
+          ppu->brightnessMult[color & 0x1f] << 16 |
+          ppu->brightnessMult[(color >> 5) & 0x1f] << 8 |
+          ppu->brightnessMult[(color >> 10) & 0x1f];
+      prev = dot;
+      have_prev = true;
+    }
+  }
+}
+
 static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
+  const bool hires = ppu->hiresBuffer && PPU_pseudoHires(ppu) && y <= 240;
+  if (hires) {
+    ppu->hiresLines[y == 240 ? 0 : y] = 1;
+    ppu->hiresAny = true;
+  }
   PpuClearOverlayRenderLine(ppu, y);
   if (PPU_forcedBlank(ppu)) {
     uint8 *dst = &ppu->renderBuffer[(y - 1) * ppu->renderPitch];
@@ -2861,6 +3085,7 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
     // 256 + 2*extraLeftRight wide however view anchoring places native x=0.
     size_t n = sizeof(uint32) * (256 + ppu->extraLeftRight * 2);
     memset(dst, 0, n);
+    if (hires) memset(&ppu->hiresBuffer[(y - 1) * ppu->hiresPitch], 0, n);
     return;
   }
 
@@ -2876,7 +3101,7 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
 
   // Render also the subscreen?
   bool rendered_subscreen = false;
-  if (PPU_preventMathMode(ppu) != 3 && PPU_addSubscreen(ppu) && PPU_mathEnabled(ppu)) {
+  if (hires || (PPU_preventMathMode(ppu) != 3 && PPU_addSubscreen(ppu) && PPU_mathEnabled(ppu))) {
     ClearBackdrop(ppu, &ppu->bgBuffers[1]);
     if (ppu->screenEnabled[1] != 0) {
       PpuDrawBackgrounds(ppu, y, true);
@@ -2932,6 +3157,14 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
   };
   uint32 cw_clip_math = ((cwin.bits & kCwBitsMod[PPU_clipMode(ppu)]) ^ kCwBitsMod[PPU_clipMode(ppu) + 4]) |
     ((cwin.bits & kCwBitsMod[PPU_preventMathMode(ppu)]) ^ kCwBitsMod[PPU_preventMathMode(ppu) + 4]) << 8;
+
+  if (hires) {
+    uint keep_layers = 0;
+    if (hud_full_width) keep_layers |= 1u << 2;
+    if (anchor_full_width) keep_layers |= 1u << anchor_full_layer;
+    if (oam_hud_full_width) keep_layers |= 1u << 4 | 1u << 6;
+    PpuDrawHiresSubDots(ppu, y, &cwin, cw_clip_math, keep_layers);
+  }
 
   uint32 *dst = (uint32*)&ppu->renderBuffer[(y - 1) * ppu->renderPitch], *dst_org = dst;
 
@@ -3537,6 +3770,7 @@ static bool ppu_evaluateSprites(Ppu* ppu, int line) {
              * one is hinted and keeps its margin pixels. */
             static int ws_edge_clip_on = -1;
             if (ws_edge_clip_on < 0) {
+              /* SNESRECOMP_WS_OBJ_EDGE_CLIP=0: stop clipping unhinted, non-moving sprites per pixel at the screen's left edge in widescreen (default on). */
               const char *e = getenv("SNESRECOMP_WS_OBJ_EDGE_CLIP");
               ws_edge_clip_on = (e && *e) ? (*e != '0') : 1;
             }
@@ -3675,6 +3909,18 @@ static uint8_t ppu_objTimeIndex(const Ppu *ppu, int line, int last, uint8_t held
   return t;
 }
 
+/* An accuracy switch, read once: on unless its variable starts with '0'. */
+static bool ppu_switchOn(const char *name, int *cache) {
+  if (*cache < 0) { const char *e = getenv(name); *cache = !(e && e[0] == '0'); }
+  return *cache != 0;
+}
+
+static bool ppu_cgram15On(void) {
+  static int on = -1;
+  /* SNESRECOMP_CGRAM_15BIT (default on; "0..." disables): drop bit 7 of CGRAM high-byte writes so $213B read-back sees open bus there. */
+  return ppu_switchOn("SNESRECOMP_CGRAM_15BIT", &on);
+}
+
 static int ppu_renderReadsOn(void) {
   static int on = -1;
   if (on < 0) { const char *e = getenv("SNESRECOMP_PPU_RENDER_READS"); on = !(e && e[0] == '0'); }
@@ -3695,18 +3941,67 @@ static int ppu_renderOamAddress(const Ppu *ppu) {
   return held << 2;
 }
 
-/* The CGRAM word index the PPU reads for a $213B read now, or -1 when the CPU's. */
-static int ppu_renderCgramAddress(const Ppu *ppu) {
+/* The CGRAM word index the PPU itself uses during an access to `adr` now, or
+ * -1 when the CPU's address. A partial model: on hardware the PPU fetches
+ * whatever colour the pixel at the beam needs; this knows only the backdrop
+ * (colour 0) while no sub screen layer is on, and the H window 88..1096 is
+ * the span measured against MesenCE.
+ * TODO: the colour the PPU fetches with sub screen layers on (now the CPU's
+ * address). */
+static int ppu_renderCgramIndex(const Ppu *ppu, uint16_t adr) {
   uint16_t hc, v;
-  if (!ppu_renderReadsOn() || !g_ppu_beam_hook || PPU_forcedBlank(ppu)) return -1;
-  if (!g_ppu_beam_hook(0x213b, &hc, &v) || v == 0 || v >= (PPU_overscan(ppu) ? 240 : 225)) return -1;
+  if (!g_ppu_beam_hook || PPU_forcedBlank(ppu)) return -1;
+  if (!g_ppu_beam_hook(adr, &hc, &v) || v == 0 || v >= (PPU_overscan(ppu) ? 240 : 225)) return -1;
   if (hc < 88 || hc >= 1096) return -1;
   if ((ppu->screenEnabled[1] & 0x1f) == 0) return 0;
   return -1;
 }
 
+/* The CGRAM word index the PPU reads for a $213B read now, or -1 when the CPU's. */
+static int ppu_renderCgramAddress(const Ppu *ppu) {
+  return ppu_renderReadsOn() ? ppu_renderCgramIndex(ppu, 0x213b) : -1;
+}
+
+/* ---- Writes to VRAM while the PPU renders ----
+ * Outside vblank and forced blank a $2118/$2119 write is dropped; the address
+ * still advances (fullsnes: VRAM is accessible only in V-Blank or Forced
+ * Blank; MesenCE does the same). H-blank does not help. A compiled 16-bit
+ * store to $2118 asks once for both bytes (WriteVramWord).
+ * SNESRECOMP_PPU_RENDER_VRAM_WRITES=0 stores it. Replayed raster writes and
+ * hosts without the beam hook store it as before. */
+bool ppu_vramWritable(const Ppu *ppu, uint16_t adr) {
+  return !ppu_vramBusy(ppu, (uint8_t)adr);
+}
+
+/* Whether VRAM is out of the CPU's reach for the access to B-bus register
+ * `adr` ($16-$19, $39, $3A) being made now: the display is on and the beam is
+ * on a visible line (V < 225, or < 240 with overscan; every H clock of it,
+ * and line 0 which draws nothing). The PPU owns the VRAM bus then. Write
+ * ports drop the data and still advance the address; the read prefetch loads
+ * 0 (ares sfc/ppu/io.cpp readVRAM, writeVRAM; bsnes ppu/io.cpp the same).
+ * The beam is the exact one at the access: it is asked from the host, which
+ * answers with the master-clock timeline. Only a beam-owned PPU makes that
+ * position authoritative for VRAM: render-owned hosts can deliver NMI at
+ * their own frame boundary. They retain ungated access. HDMA, scratch PPUs
+ * and isolated loaders are not gated, and
+ * a journal replay repeats what the live access found. */
+bool ppu_vramBusy(const Ppu *ppu, uint8_t adr) {
+  static int writes_on = -1;
+  if ((adr == 0x18 || adr == 0x19) &&
+      !ppu_switchOn("SNESRECOMP_PPU_RENDER_VRAM_WRITES", &writes_on)) return false;
+  if (g_ppu_wlog_src == kPpuWlogReplay) return s_replay_vram_busy;
+  uint16_t hc, v;
+  if (PPU_forcedBlank(ppu) || !g_ppu_beam_hook || s_guest_scope ||
+      g_ppu_wlog_src == kPpuWlogHdma || !g_snes || !g_snes->ppuBeamState ||
+      ppu != g_snes->ppu)
+    return false;
+  if (!g_ppu_beam_hook((uint16_t)(0x2100u | adr), &hc, &v)) return false;
+  return v < (PPU_overscan(ppu) ? 240 : 225);
+}
+
 uint8_t ppu_read(Ppu* ppu, uint8_t adr) {
-  raster_note_read(ppu, adr);
+  const bool vram_busy = (adr == 0x39 || adr == 0x3a) && ppu_vramBusy(ppu, adr);
+  raster_note_read(ppu, adr, vram_busy);
   switch(adr) {
   case 0x34:
   case 0x35:
@@ -3758,7 +4053,7 @@ uint8_t ppu_read(Ppu* ppu, uint8_t adr) {
     case 0x39: {
       uint16_t val = ppu->vramReadBuffer;
       if(!ppu->vramIncrementOnHigh) {
-        ppu->vramReadBuffer = ppu->vram[ppu_getVramRemap(ppu) & 0x7fff];
+        ppu->vramReadBuffer = vram_busy ? 0 : ppu->vram[ppu_getVramRemap(ppu) & 0x7fff];
         ppu->vramPointer += ppu->vramIncrement;
       }
       return ppu->ppu1Mdr = val & 0xff;
@@ -3766,7 +4061,7 @@ uint8_t ppu_read(Ppu* ppu, uint8_t adr) {
     case 0x3a: {
       uint16_t val = ppu->vramReadBuffer;
       if(ppu->vramIncrementOnHigh) {
-        ppu->vramReadBuffer = ppu->vram[ppu_getVramRemap(ppu) & 0x7fff];
+        ppu->vramReadBuffer = vram_busy ? 0 : ppu->vram[ppu_getVramRemap(ppu) & 0x7fff];
         ppu->vramPointer += ppu->vramIncrement;
       }
       return ppu->ppu1Mdr = val >> 8;
@@ -3928,7 +4223,12 @@ static uint16_t raster_key(uint16_t line) {
   return (uint16_t)(line >= 225 ? line - 225 : line + (262 - 225));
 }
 
+/* Set in the journaled register of a VRAM port access the PPU was drawing
+ * during (ppu_vramBusy). No journaled register has bit 12 set. */
+#define RASTER_VRAM_BUSY 0x1000u
+
 static int raster_reg_journaled(uint16_t reg, bool memory) {
+  reg &= (uint16_t)~RASTER_VRAM_BUSY;
   if (reg == 0x2000u) return memory; /* physical pre-render field event */
   if (reg & 0x8000u)
     return memory && reg >= 0xa138u && reg <= 0xa13bu;
@@ -4024,27 +4324,60 @@ void ppu_rasterReset(void) {
   s_raster_memory = 0;
 }
 
+static bool raster_recording(uint16_t reg) {
+  return !s_guest_scope && s_raster_armed && !s_raster_rendering && g_ppu_wlog_src != kPpuWlogReplay &&
+         raster_reg_journaled(reg, s_raster_memory);
+}
+
 void ppu_rasterRecord(uint16_t reg, uint16_t line, uint8_t val) {
-  if(s_guest_scope)return;
   PpuRasterField *f;
-  if (!s_raster_armed || s_raster_rendering || !raster_reg_journaled(reg, s_raster_memory))
-    return;
-  if (g_ppu_wlog_src == kPpuWlogReplay)
+  if (!raster_recording(reg))
     return;
   f = &s_field[s_raster_cur];
   if (f->count >= PPU_RASTER_MAX) {
     f->dropped++;
     return;
   }
-  f->e[f->count].key = raster_key(line);
-  f->e[f->count].reg = reg;
-  f->e[f->count].val = val;
-  f->count++;
+  /* Beam order: the CPU may write at line 90 before the walk has run the HDMA
+   * of lines 80 to 89, and the replay stops at the first entry not yet due. */
+  uint16_t key = raster_key(line);
+  int at = f->count++;
+  /* Vblank after this field's lines: behind them, not ahead of line 1. */
+  if (!key && at > 0) key = f->e[at - 1].key;
+  for (; at > 0 && f->e[at - 1].key > key; at--) f->e[at] = f->e[at - 1];
+  f->e[at].key = key;
+  f->e[at].reg = reg;
+  f->e[at].val = val;
 }
 
-static void raster_note_read(Ppu *ppu, uint8_t adr) {
-  if (s_raster_memory && ppu == raster_machine_ppu() && adr >= 0x38 && adr <= 0x3b)
-    ppu_rasterRecord((uint16_t)(0xa100u | adr), g_snes->vPos, 0);
+/* First master clock of a line's picture (dot 22). */
+#define PPU_PICTURE_START_CLOCK 88
+
+/* The line an access to journal register `reg` is filed under; it shows from the
+ * next line on. The exact beam at the access decides, not Snes::vPos: that is
+ * the last synchronization, behind by up to an instruction or a DMA's wait.
+ * An access before the picture of its line starts still reaches that line
+ * (an HBlank DMA that ends by turning the screen back on), so it counts to
+ * the line before. Past the last line while the walk has not cut the field
+ * yet, it is behind this field's picture and in the next one's baseline.
+ * Through vblank nothing is drawn and any line will do. HDMA runs inside the
+ * walk, which holds its line; the CPU's clock may already be past it. */
+static uint16_t raster_access_line(uint16_t reg) {
+  const uint16_t held = g_snes->vPos;
+  uint16_t h, v;
+  if (!raster_recording(reg) || g_ppu_wlog_src == kPpuWlogHdma || (held > 225 && held < 260) || !g_snes->ppuBeamState || !g_ppu_beam_hook ||
+      !g_ppu_beam_hook((uint16_t)(0x2100u | (reg & 0xffu)), &h, &v))
+    return held;
+  if (v >= 225 && held < 225) return 224;
+  if (v >= 1 && v <= 224 && h < PPU_PICTURE_START_CLOCK) return (uint16_t)(v - 1);
+  return v;
+}
+
+static void raster_note_read(Ppu *ppu, uint8_t adr, bool vram_busy) {
+  if (s_raster_memory && ppu == raster_machine_ppu() && adr >= 0x38 && adr <= 0x3b) {
+    const uint16_t reg = (uint16_t)(0xa100u | adr | (vram_busy ? RASTER_VRAM_BUSY : 0u));
+    ppu_rasterRecord(reg, raster_access_line(reg), 0);
+  }
 }
 
 static void raster_note_line0(Ppu *ppu) {
@@ -4089,12 +4422,15 @@ void ppu_rasterRenderBegin(Ppu *ppu) {
 static void raster_replay(Ppu *ppu, uint16_t reg, uint8_t val) {
   const uint8_t saved_src = g_ppu_wlog_src;
   g_ppu_wlog_src = kPpuWlogReplay;
+  s_replay_vram_busy = (reg & RASTER_VRAM_BUSY) != 0;
+  reg &= (uint16_t)~RASTER_VRAM_BUSY;
   if (reg == 0x2000u) {
     PpuPrepareMosaic(ppu);
     ppu->rangeOver = ppu->timeOver = false;
     ppu->evenFrame = !ppu->evenFrame;
   } else if (reg & 0x8000u) (void)ppu_read(ppu, (uint8_t)reg);
   else ppu_write(ppu, (uint8_t)(reg & 0xFF), val);
+  s_replay_vram_busy = false;
   g_ppu_wlog_src = saved_src;
 }
 
@@ -4304,8 +4640,11 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
   /* Every path into the PPU -- CPU stores, DMA, beam HDMA -- is history the
    * raster journal must see; recording here rather than in one caller is
    * what makes that true. */
-  if (ppu == raster_machine_ppu())
-    ppu_rasterRecord((uint16_t)(0x2100u | adr), g_snes->vPos, val);
+  const bool vram_busy = adr >= 0x16 && adr <= 0x19 && ppu_vramBusy(ppu, adr);
+  if (ppu == raster_machine_ppu()) {
+    const uint16_t reg = (uint16_t)(0x2100u | adr | (vram_busy ? RASTER_VRAM_BUSY : 0u));
+    ppu_rasterRecord(reg, raster_access_line(reg), val);
+  }
 //  if (adr != 24 && adr != 25)
 //    printf("ppu_write(%d, %d)\n", adr, val);
   switch(adr) {
@@ -4361,10 +4700,16 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
     case BGMODE & 0xff:
       ppu->bgmode = val;
       break;
-    case MOSAIC & 0xff:
+    case MOSAIC & 0xff: {
+      const bool was_enabled = (ppu->mosaic & 0x0f) != 0;
       ppu->mosaic = val;
       ppu->mosaicStartLine = 0;// ppu->snes->vPos;
+      /* ares io.cpp: the vertical counter reloads when mosaic becomes
+       * enabled, so the next drawn line starts a fresh block. */
+      if (!was_enabled && (val & 0x0f) != 0)
+        ppu->mosaicVcounter = PPU_mosaicSize(ppu) + 1;
       break;
+    }
     case BG1SC & 0xff:
     case BG2SC & 0xff:
     case BG3SC & 0xff:
@@ -4416,16 +4761,20 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
     }
     case 0x16: {
       ppu->vramPointer = (ppu->vramPointer & 0xff00) | val;
-      ppu->vramReadBuffer = ppu->vram[ppu_getVramRemap(ppu) & 0x7fff];
+      ppu->vramReadBuffer = vram_busy ? 0 : ppu->vram[ppu_getVramRemap(ppu) & 0x7fff];
       break;
     }
     case 0x17: {
       ppu->vramPointer = (ppu->vramPointer & 0x00ff) | (val << 8);
-      ppu->vramReadBuffer = ppu->vram[ppu_getVramRemap(ppu) & 0x7fff];
+      ppu->vramReadBuffer = vram_busy ? 0 : ppu->vram[ppu_getVramRemap(ppu) & 0x7fff];
       break;
     }
     case 0x18: {
-      // TODO: vram access during rendering (also cgram and oam)
+      // TODO: oam access during rendering
+      if (vram_busy) {  /* the data is lost, the address still advances */
+        if(!ppu->vramIncrementOnHigh) ppu->vramPointer += ppu->vramIncrement;
+        break;
+      }
       uint16_t vramAdr = ppu_getVramRemap(ppu);
       ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0xff00) | val;
       ppu->vramWriteCount++;
@@ -4444,6 +4793,10 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
       break;
     }
     case 0x19: {
+      if (vram_busy) {
+        if(ppu->vramIncrementOnHigh) ppu->vramPointer += ppu->vramIncrement;
+        break;
+      }
       uint16_t vramAdr = ppu_getVramRemap(ppu);
       ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0x00ff) | (val << 8);
       ppu->vramWriteCount++;
@@ -4484,7 +4837,15 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
       if(!ppu->cgramSecondWrite) {
         ppu->cgramBuffer = val;
       } else {
-        ppu->cgram[ppu->cgramPointer++] = (val << 8) | ppu->cgramBuffer;
+        /* CGRAM is 15 bits wide (BGR555): the high byte's bit 7 is not
+         * stored (fullsnes; MesenCE does the same), so a $213B read-back
+         * gets PPU2 open bus there. SNESRECOMP_CGRAM_15BIT=0 keeps it. */
+        if (ppu_cgram15On()) val &= 0x7f;
+        /* The read-side backdrop approximation does not identify the PPU's
+         * write-time palette address. Keep the CPU target until that bus
+         * address is actually modeled; redirecting it corrupts live palettes. */
+        ppu->cgram[ppu->cgramPointer] = (val << 8) | ppu->cgramBuffer;
+        ppu->cgramPointer++;
       }
       ppu->cgramSecondWrite = !ppu->cgramSecondWrite;
       break;

@@ -136,3 +136,23 @@ relative to the working directory will not find them under `--data-dir`.
 - In-tree `runner/src/launcher/launcher_gui.*` and legacy markup/assets
 - `tools/build_launcher_deps.ps1`
 - `lib/recomp-ui` submodule and `runner/recomp_ui.cmake` (games own the UI pin)
+
+## When the battery save is written
+
+The desktop host writes `save.srm` about one second after the game last changed
+its battery memory, and again on a clean exit. A crash, a killed process or a
+power cut costs at most that second. A cartridge that also works in this memory
+(Super FX, many SA-1 games) never leaves it alone; there the save is written
+every 30 seconds or so. Titles need no code for this.
+
+- The file is written on a worker thread, so a slow disk costs no frame. It is
+  replaced in one step, after the previous save became `save.srm.bak`; a
+  process that dies in between leaves a complete save.
+- `sram_write_allowed` is asked before each write. Netplay keeps its own rules.
+- Loading a save state or rewinding writes nothing by itself: the older save
+  inside the state reaches the disk only when the game saves again, or at exit.
+- A failed write (file locked, disk full) shows a message and is tried again
+  about every five seconds until it works, and at exit.
+
+The rules are in `runner/src/desktop/sram_watch.h`, the file handling in
+`sram_autosave.c` beside it.

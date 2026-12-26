@@ -10,6 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='Windows PE staging entry point')
+# SystemRoot: Windows directory used to locate powershell.exe (default: C:/Windows).
 POWERSHELL = Path(os.environ.get('SystemRoot', 'C:/Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
 
 
@@ -33,7 +34,7 @@ def pe(path, imports=(), machine=0x8664):
 
 def bundle(stage, search):
     env = dict(os.environ, PATH=str(POWERSHELL.parent))
-    return subprocess.run([str(POWERSHELL), '-NoProfile', '-NonInteractive', '-File',
+    return subprocess.run([str(POWERSHELL), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
                            str(ROOT / 'tools/release/stage_runtime_dlls.ps1'),
                            '-StageDir', str(stage), '-SearchDirsJson', json.dumps([str(search)])],
                           env=env, capture_output=True, text=True)
@@ -91,7 +92,7 @@ def test_archive_entries_are_portable_and_match_all_staged_bytes(tmp_path):
     script.write_text('param($Engine, $Stage, $Archive)\n'
                       '. (Join-Path $Engine "tools/release/RuntimeRelease.ps1")\n'
                       'New-RuntimeReleaseArchive -StageDir $Stage -ArchivePath $Archive\n')
-    subprocess.run([str(POWERSHELL), '-NoProfile', '-NonInteractive', '-File', str(script),
+    subprocess.run([str(POWERSHELL), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(script),
                     '-Engine', str(ROOT), '-Stage', str(stage), '-Archive', str(archive)], check=True)
     with zipfile.ZipFile(archive) as zipped:
         assert zipped.namelist() == ['assets/payload.txt']

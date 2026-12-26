@@ -210,6 +210,20 @@ typedef struct RtlGameInfo {
    * frame (end of playback or invalid input). NULL preserves ordinary input. */
   bool (*frame_begin)(uint32_t *inputs);
   void (*frame_end)(void);
+  /* run_frame owns the CPU, beam and coprocessor frame schedule independently
+   * of ppuBeamState/raster ownership. Its short/long callback intervals can
+   * compensate each other: neither rebase its clock nor round each one up. */
+  bool owns_master_clock;
+  /* Optional: a save-state slot does not replace the player's in-game saves.
+   * A state carries the whole battery save from its own moment, and the host
+   * writes that memory to disk at exit, so one wrong hotkey could put an old
+   * or empty save over the real one. When set, it is asked before a slot load
+   * whether `sram` holds a save worth keeping; if so, that memory is as it was
+   * once the state is in. Slots only: a state file by path, rewind, netplay
+   * and rollback restore everything. NULL: the state's copy is used. Set it
+   * only when the battery RAM holds nothing but saves: a game that also works
+   * in it would resume with the wrong data. docs/TITLE_UI_HOOKS.md. */
+  bool (*battery_has_save)(const uint8_t *sram, size_t size);
 } RtlGameInfo;
 
 extern const RtlGameInfo *g_rtl_game_info;

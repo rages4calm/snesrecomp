@@ -15,6 +15,7 @@ $baseArgs = @(
     "$root\runner\src\snes\dsp_shadow.c",
     "$root\runner\src\snes\audio_shadow.c",
     "$root\runner\src\audio_trace.c",
+    "$root\runner\src\execution_mode.c",
     "-Wl,--gc-sections", "-lm"
 )
 

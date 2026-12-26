@@ -75,6 +75,8 @@ enum {
   /* In-game settings (snes_settings_menu.c), for a host that offers it
    * (SnesDesktopHostGame.settings_menu). Appended like the rest. */
   kKeys_SettingsMenu,
+  /* "Report a problem" (SnesDesktopHostGame.problem_report). */
+  kKeys_ReportProblem,
   kKeys_Total,
 };
 
@@ -93,6 +95,26 @@ enum {
   kSnesVSync_Adaptive = 2,
 };
 
+/* [Graphics] FramePacing: how game frames meet the display.
+ *   auto  the host's own timer at the game's rate; driver vsync only when the
+ *         display runs at about the game's rate (the behaviour every port
+ *         had before this setting existed). Also what a variable-refresh
+ *         (G-Sync / FreeSync) display wants: each frame is presented as
+ *         soon as it is due and the display follows.
+ *   lock  on a display at about 60, 120, 180 or 240 Hz (within 0.4% of a
+ *         whole multiple of the game's rate), hold every game frame for
+ *         exactly that many refreshes and run the game at refresh/N, with
+ *         the audio rate following. Elsewhere it behaves as auto.
+ *   vrr   auto, plus a sharper timer: the last millisecond of each wait is
+ *         spun so presents land within a fraction of a millisecond of the
+ *         deadline, which a variable-refresh display shows directly. */
+enum {
+  kSnesFramePacing_Auto = 0,
+  kSnesFramePacing_Lock = 1,
+  kSnesFramePacing_Vrr = 2,
+};
+
+
 typedef struct Config {
   int window_width;
   int window_height;
@@ -104,6 +126,7 @@ typedef struct Config {
   bool enable_audio;
   bool linear_filtering;
   bool blur_borders;   /* fill the bars beside the picture with a blur of it */
+  bool integer_scaling; /* Keep source rows equally tall, including custom views. */
   SnesHdSettings mode7; /* Local presentation; defaults to GPU 8x. */
   uint8 output_method;
   uint16 audio_freq;
@@ -125,6 +148,32 @@ typedef struct Config {
   // stays in sync; cfg-only escape hatch (DisableFrameDelay = 1) for users on
   // an exactly-60 Hz / vsync-correct display who want the perf.
   bool disable_frame_delay;
+  /* [General] TurboSpeed: held Turbo runs at this many times the guest's
+   * rate, 2..16; 0 (the default) is as fast as possible, as before.
+   * snesrecomp_desktop_set_turbo_speed() changes it for this session. */
+  uint8 turbo_speed;
+
+  /* [Graphics] ShaderWarmup (default 1): build and draw every GPU program the
+   * presentation settings can use before the frame that needs it; 0 restores
+   * build-on-first-use. SNESRECOMP_SHADER_WARMUP overrides. shader_warmup.h. */
+  bool shader_warmup;
+  /* [General] ControllerThread (default 0): poll controllers on their own
+   * thread (SDL3 desktop builds). SNESRECOMP_CONTROLLER_THREAD overrides.
+   * pad_poller.h. */
+  bool controller_thread;
+  /* [General] AutoFrameDelay (default 0): with vsync on a display at about the
+   * game's rate, wait before reading input instead of after drawing, so input
+   * reaches the screen sooner. Host timing only; not DisableFrameDelay, which
+   * turns pacing off. SNESRECOMP_AUTO_FRAME_DELAY overrides. host_clock.h. */
+  bool auto_frame_delay;
+  /* [General] FrameTimePanel (default 0): a small on-screen table of where
+   * each frame's time goes, and the same numbers in the log at exit.
+   * SNESRECOMP_FRAME_TIME_PANEL overrides. frame_times.h. */
+  bool frame_time_panel;
+  /* [General] ProblemReports (default 1): for a host that offers problem
+   * reports, keep the last seconds of play in memory so a report can show
+   * them, and bind the key. docs/PROBLEM_REPORTS.md. */
+  bool problem_reports;
 
   // Boot straight to the game, skipping the GUI launcher, on subsequent runs.
   // Set from the launcher's dashboard checkbox. Force the launcher back with the
@@ -173,8 +222,17 @@ typedef struct Config {
    * settings are accepted on read. */
   bool frame_blend;
   uint8 vsync;
+  /* [Graphics] FramePacing, kSnesFramePacing_* below (default auto). */
+  uint8 frame_pacing;
+  /* [Graphics] ColorFilter: a colour-blind filter applied at present time
+   * (none, protanopia, deuteranopia, tritanopia, or *-sim to simulate; see
+   * snes/color_lut.h and docs/TITLE_UI_HOOKS.md). Kept as written; the host
+   * interprets it. Empty is none. ColorFilterStrength: 0..100 (default 70). */
+  char color_filter[24];
+  int color_filter_strength;
 
-  /* config.ini [Rewind], for a host whose descriptor sets rewind_settings.
+  /* config.ini [Rewind], honoured for every port; written back only for a host
+   * whose descriptor sets rewind_settings.
    * The ring holds whole-machine snapshots on a frame cadence, so depth and
    * interval are memory decisions, not cosmetics. Seeded from snes_rewind.c's
    * own defaults; a port that wants rewind off out of the box ships
@@ -251,13 +309,17 @@ extern Config g_config;
  * without pulling in the desktop host's API header. */
 extern bool g_config_dirty;
 
-void ConfigUseStateMenuDefaults(void);
 void ConfigUsePresentationDebugDefaults(void);
 /* Opt in before parsing: binds [KeyMap] OpenLauncher to Ctrl+L by default. */
 void ConfigUseInGameLauncherDefaults(void);
 /* Escape opens the in-game settings (SnesDesktopHostGame.settings_menu). */
 void ConfigUseSettingsMenuDefaults(void);
+void ConfigUseProblemReportDefaults(void);
 void ParseConfigFile(const char *filename);
+/* [Graphics] FramePacing spellings: auto/timer/0, lock/1, vrr/2. Shared with
+ * the SNESRECOMP_FRAME_PACING override. Returns false for anything else. */
+bool ParseFramePacing(const char *value, uint8 *result);
+const char *FramePacingName(uint8 mode);
 // Re-apply only the [KeyMap] section (launcher hotkey editor wrote it after
 // the initial parse). Keyboard command map is rebuilt; gamepad map and all
 // scalar settings are left alone.
@@ -267,14 +329,45 @@ void ConfigReloadKeyMap(const char *filename);
 // rebuilt; every scalar setting, EnableGamepadN and the deadzone included,
 // keeps its live value.
 void ConfigReloadGamepadMap(const char *filename);
+
+/* One binding at a time, for the in-game Controls page (controls_panel.h).
+ * The keyboard calls change the command's [KeyMap] line in `filename`, every
+ * other line kept, and read the section again, so the change counts at once;
+ * each returns 1, or 0 when the file could not be written or the binding did
+ * not take. Load and Save hold one key for each of their first slots.
+ *
+ * ConfigKeyOfCmd: the first key a command answers to now; false for none.
+ * ConfigKeyText: "Ctrl+Alt+Shift+Key", as [KeyMap] spells it.
+ * ConfigCmdName: the command's [KeyMap] name, with the slot for Load/Save.
+ * ConfigBindKey: `code` becomes the command's only key (SDLK_UNKNOWN: none).
+ *   The caller frees the key first; one that is still taken changes nothing.
+ * ConfigFreeKey: whatever hotkey has the key loses it; its other keys stay.
+ * ConfigResetKeys: every hotkey line the file has names its default again;
+ *   one with no default (WindowBigger) is left alone.
+ * ConfigWritePadLine: a [GamepadMap] line, written only. The caller reads the
+ *   section again with ConfigReloadGamepadMap, or the title does. */
+bool ConfigKeyOfCmd(int cmd, SDL_Keycode *code, int *mod);
+void ConfigKeyText(SDL_Keycode code, int mod, char *out, size_t size);
+const char *ConfigCmdName(int cmd, char *out, size_t size);
+int ConfigBindKey(const char *filename, int cmd, SDL_Keycode code, int mod);
+int ConfigFreeKey(const char *filename, SDL_Keycode code, int mod);
+int ConfigResetKeys(const char *filename);
+int ConfigWritePadLine(const char *filename, const char *key, const char *value);
 /* True when ParseConfigFile read a [KeyMap] line that carried a former
  * generated default and mapped it to the current one; WriteConfigFile then
  * rewrites that line. The host writes the file once when this is set. */
 bool ConfigKeyMapMigrated(void);
+/* The same for the save-state panel and rewind lines that still named a key
+ * shipped before F7 and F8. */
+bool ConfigStateKeysMigrated(void);
+/* A rewind key this title shipped before F8, other than F12 ("Shift+F12").
+ * Call before ParseConfigFile. */
+void ConfigSetOldRewindKey(const char *name);
+/* Hotkeys to load and save a slot exist for slots 1-4 only. */
+enum { kSlotHotkeys = 4 };
 /* True when the file carried the former generated GamepadDeadzone (10000 raw
  * units, 30%) and it was read as the current default instead. The caller
  * rewrites config.ini once so the file says what the game is using. */
-bool ConfigRewindKeyMigrated(void);
 bool ConfigDeadzoneMigrated(void);
 
 /* True when config.ini actually named [Controller] SourceP<player+1>. A file
@@ -282,6 +375,7 @@ bool ConfigDeadzoneMigrated(void);
  * device, and the caller falls back to the older EnableGamepadN spelling
  * rather than to the seeded default. player is 0 or 1. */
 bool ConfigHasPlayerSource(int player);
+bool ConfigHasWidescreen(void);
 /* Accept an empty preference or a 32-digit SDL GUID, canonicalized to lowercase.
  * Invalid input leaves the previous preference untouched. */
 bool ConfigSetPlayerGuid(int player, const char *value);
@@ -325,10 +419,25 @@ void ConfigEnableInputActions(int count);
 // launcher returns PLAY.
 void WriteConfigFile(const char *filename);
 
+/* One key, for a title (snesrecomp_desktop_config_set/get in host_main.h,
+ * docs/TITLE_UI_HOOKS.md). ConfigSetKey applies `value` to the live
+ * configuration as the parser would (a title binding first, then an engine
+ * key, which must be one the engine accepts), then merges that line alone
+ * into `filename`, keeping every other line. [KeyMap], [GamepadMap] and
+ * [Controller.<guid>] are refused. Returns 1 when written, 0 when refused
+ * (nothing changed), -1 when applied but the file could not be written.
+ * ConfigGetKey answers the live value of a key the writer owns or a binding,
+ * else the last value in `filename` then config.local.ini; 1 if found. */
+int ConfigSetKey(const char *filename, const char *section, const char *key,
+                 const char *value);
+int ConfigGetKey(const char *filename, const char *section, const char *key,
+                 char *out, size_t cap);
+
 /* Extra title settings use the shared parser/writer. Bindings and their data
  * remain alive for the process. A legacy codec for a core key must update its
  * core storage too; the writer retains the core key's canonical format.
- * Defaults and special enum meanings belong in the title, not this parser. */
+ * Defaults and special enum meanings belong in the title, not this parser.
+ * There is no limit on the number of bindings. */
 typedef enum SnesConfigBindingType {
   SNES_CONFIG_BOOL, SNES_CONFIG_U8, SNES_CONFIG_U16, SNES_CONFIG_INT,
   SNES_CONFIG_FLOAT, SNES_CONFIG_DOUBLE, SNES_CONFIG_STRING
@@ -339,9 +448,14 @@ typedef struct SnesConfigBinding {
   void *data;
   size_t capacity; /* string buffer capacity */
   int (*parse)(void *data, const char *value);
+  /* Give a parse its format too. Without one the writer keeps the text parse
+   * last took while the value is unchanged, then falls back to a plain number
+   * (one line on stderr says so), which parse must be able to read. */
   int (*format)(const void *data, char *out, size_t capacity);
 } SnesConfigBinding;
 void ConfigSetBindings(const SnesConfigBinding *bindings, int count);
 int ConfigPlayerDeadzone(int player);
 int FindCmdForSdlKey(SDL_Keycode code, SDL_Keymod mod);
 int FindCmdForGamepadButton(int button, uint32 modifiers);
+/* True when a [GamepadMap] line such as Back+X uses `button` as the held half. */
+bool GamepadButtonStartsShortcut(int button);

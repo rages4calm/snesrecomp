@@ -67,11 +67,62 @@ void snes_mod_audio_stop_all(void);
  * acknowledgements and loop intent without serializing presentation state. */
 uint32_t snes_mod_audio_reset_generation(void);
 
-/* Saturating-mix active one-shots into interleaved mono/stereo destination
- * PCM. output_rate is the actual device rate for this callback. The host calls
- * this from its existing audio lock; control functions take that same lock. */
+/* Saturating-mix active one-shots, then active streams (below), into
+ * interleaved mono/stereo destination PCM. output_rate is the actual device
+ * rate for this callback. The host calls this from its existing audio lock;
+ * control functions take that same lock. */
 void snes_mod_audio_mix(int16_t *dst, int frame_count, uint32_t output_rate,
                         uint32_t output_channels);
+
+/* ── Streaming voices ─────────────────────────────────────────────────────
+ *
+ * A stream is PCM the caller produces on demand, at its own rate, for as long
+ * as it likes: a second SPC core playing music, a decoder. The mixer pulls
+ * source frames as the device consumes them and resamples them (linear
+ * interpolation, 32.32 phase) onto the device rate, after the guest mix.
+ *
+ * pull() runs on the audio thread with the APU lock held. It writes up to
+ * max_frames interleaved s16 frames of `channels` channels into dst and
+ * returns how many it wrote. Returning fewer (even 0) is an underrun: the
+ * stream holds its position and that output is silent; it stays active.
+ * Returning a negative number ends the stream. pull must not block for long
+ * and must not call back into this API except snes_mod_audio_stream_*()
+ * queries. Once snes_mod_audio_stop_stream() (or the end) returns, pull is
+ * never called again for that handle, so its user data may be freed.
+ *
+ * Streams are host presentation, not guest state: snes_mod_audio_stop_all()
+ * (reset, state load) leaves them playing; their owner stops them. They are
+ * also mixed while the host plays no guest audio (startup priming, the
+ * settings menu with SnesDesktopHostGame.settings_menu_audio), so they
+ * keep playing over a silent or frozen guest. */
+typedef int SNESModAudioStream;
+#define SNES_MOD_AUDIO_STREAM_INVALID 0
+#define SNES_MOD_AUDIO_MAX_STREAMS 4
+
+typedef int (*SNESModAudioPull)(void *user, int16_t *dst, int max_frames);
+
+/* rate 8000..192000, channels 1 or 2, gain_percent clamped 0..200. Returns a
+ * handle, or SNES_MOD_AUDIO_STREAM_INVALID (bad arguments, all slots busy). */
+SNESModAudioStream snes_mod_audio_play_stream(SNESModAudioPull pull, void *user,
+                                              uint32_t sample_rate,
+                                              uint32_t channels,
+                                              int gain_percent);
+/* Gain 0..200. A change ramps linearly over the next mix block (no zipper
+ * noise), so a caller can crossfade by stepping gains once per frame.
+ * Returns 0 for a stale handle. */
+int snes_mod_audio_set_stream_gain(SNESModAudioStream stream, int gain_percent);
+/* Stop a stream; a stale handle is ignored. See pull() for the guarantee. */
+void snes_mod_audio_stop_stream(SNESModAudioStream stream);
+/* Nonzero while the stream is active. */
+int snes_mod_audio_stream_active(SNESModAudioStream stream);
+/* Output frames the stream had to fill with silence because pull() came up
+ * short, since it started (diagnostics). 0 for a stale handle. */
+uint32_t snes_mod_audio_stream_underruns(SNESModAudioStream stream);
+
+/* Saturating-mix only the active streams (not clips). For a host filling the
+ * device while no guest audio plays. Same locking contract as the mix above. */
+void snes_mod_audio_mix_streams(int16_t *dst, int frame_count,
+                                uint32_t output_rate, uint32_t output_channels);
 
 #ifdef __cplusplus
 }

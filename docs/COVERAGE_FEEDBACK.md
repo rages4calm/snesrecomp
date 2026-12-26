@@ -102,6 +102,27 @@ records and conflicting equal-sequence rows are errors. Overflow, missing
 identity, failed writes and a journal newer than its checkpoint are visible
 warnings, not silent success.
 
+## The whole loop in one command
+
+A new port compiles only what the analyzer reaches from the reset and interrupt
+vectors. `tools/grow_native.py` plays it, captures, regenerates and rebuilds
+until a round stops adding much:
+
+```sh
+python tools/grow_native.py --project ../MyGameSNESRecomp --rom game.sfc \
+    --script boot.txt --script walk.txt --rounds 3
+```
+
+Each script is a `--script` input file that ends in `quit`; the build folder
+must already be configured. Every run is headless and gets an empty data
+folder, so an old save cannot change the route. The captures (addresses and
+counts, no game data) stay in `recomp/captures/` and are listed in
+`generate.toml`, so later regenerations keep them. It only learns what the
+scripts play, and a game that waits in interpreted code shows a low share with
+little left to gain; [GAP_BRACKET.md](GAP_BRACKET.md) tells waits from work.
+It measures; it does not qualify the result: run
+[the oracle](ORACLE.md) for that.
+
 ## Discover, regenerate, qualify
 
 ```sh

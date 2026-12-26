@@ -152,10 +152,76 @@ stops its voices; reset and successful save-state loads stop every voice while
 keeping registrations available for the active trusted plugin plan.
 
 The mixer has no SDL device or callback of its own. In `RtlRenderAudio` it runs
-immediately after native S-DSP plus MSU-1 mixing and immediately before the
-existing recovery fade. This preserves the normal device clock and lets the
-fade smooth a discontinuity in the complete delivered mix. With no registered
-or playing clips the mix call is a no-op and native/MSU output is unchanged.
+immediately after the S-DSP output has been delivered at the device rate by
+recomp-audio-core and MSU-1 has been mixed over it. This preserves the normal
+device clock. With no registered or playing clips the mix call is a no-op and
+native/MSU output is unchanged.
+
+### Streaming voices
+
+A stream is PCM the caller produces on demand rather than a registered clip:
+a private second SPC core playing music at 1x while the game fast-forwards, a
+jukebox, a decoder. `mod_audio.h`:
+
+```c
+typedef int (*SNESModAudioPull)(void *user, int16_t *dst, int max_frames);
+SNESModAudioStream snes_mod_audio_play_stream(SNESModAudioPull pull, void *user,
+                                              uint32_t sample_rate,
+                                              uint32_t channels,
+                                              int gain_percent);
+int      snes_mod_audio_set_stream_gain(SNESModAudioStream stream, int gain_percent);
+void     snes_mod_audio_stop_stream(SNESModAudioStream stream);
+int      snes_mod_audio_stream_active(SNESModAudioStream stream);
+uint32_t snes_mod_audio_stream_underruns(SNESModAudioStream stream);
+```
+
+- Up to `SNES_MOD_AUDIO_MAX_STREAMS` (4) at once; rate 8000-192000 Hz, mono
+  or stereo, gain 0-200%.
+- The mixer pulls source frames as the device consumes them (at most 513
+  buffered per stream) and resamples them onto the device rate by linear
+  interpolation with a 32.32 phase, after the guest S-DSP, MSU-1 and clip mix.
+  It is clocked by the audio device, never by guest frames, so a stream plays
+  at 1x whatever the guest does (turbo, a stall, a frozen menu).
+- `pull` runs on the audio thread with the APU lock held. It returns the frames
+  it wrote; fewer than asked is an underrun (that output is silent, the stream
+  holds its place and stays active), a negative value ends the stream. After
+  `snes_mod_audio_stop_stream` returns, `pull` is never called again for that
+  handle.
+- A gain change ramps over the next device block, so a crossfade is a gain
+  step per frame on each of two streams.
+- Streams are host presentation, not guest state: `snes_mod_audio_stop_all`
+  (reset, state load) leaves them alone, and they are mixed even while the
+  host plays no guest audio: during the startup prefill and, when the title
+  opts in, over the frozen game in the settings menu.
+- A private second core behind a stream (its own `apu_init()`) feeds the
+  global audio trace (`audio_trace.h`: samples, DSP register writes,
+  consumption, S-SMP port traffic) like the console's APU unless told not to:
+  `apu_setAudioTrace(apu, false)` keeps that instance, and its `Dsp`, out of
+  it, so the trace, the debug server's audio queries and the diagnostics
+  built on them describe the game alone. It is host policy (never serialized)
+  and changes nothing the instance produces; the default stays traced. A bare
+  `Dsp` sets `dsp->noAudioTrace = true`.
+
+A title that wants a stream audible in the settings menu (a jukebox page)
+sets `SnesDesktopHostGame.settings_menu_audio`. The host asks it when the
+menu opens and on every menu pump; while it returns nonzero the audio device
+keeps running and plays host streams only, without a gap at either edge (the
+block being played is kept, not cleared). The guest stays frozen: its S-DSP
+ring, the render servo and fade, MSU-1 and clips are neither produced nor
+consumed, so the game resumes exactly as it would have, and without added
+latency: at close the guest's own audio continues at once from its ring as
+it was left (its fill level and priming kept, not re-primed), and when the
+rest of the block being played is silence (no stream, or a silent one) it is
+dropped, so the guest's audio is what the device's next request gets. A
+block that carries stream audio still plays out. When the hook is NULL
+or returns zero the device is paused, as before. The breadcrumb at menu close
+counts the host-only blocks played. Headless `--capture-wav` has no device:
+there each menu pump (or title panel pump with `keep_audio`) appends one
+simulated frame's worth of the streams alone to the WAV (about 799 samples at
+the capture's 48 kHz, the same per-frame counts guest frames get), so a stream
+played in the menu is captured; one step per pump keeps a scripted capture
+deterministic. Without host-only audio the capture is unchanged.
+- With no stream active, nothing changes: the guest mix is byte-identical.
 
 ## Plugin registration
 

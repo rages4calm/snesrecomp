@@ -449,6 +449,13 @@ static void dump_breadcrumbs_json(FILE *f) {
     hr_unlock();
 }
 
+void host_report_dump_log(FILE *f) {
+    dump_build_json(f);
+    dump_os_json(f);
+    dump_sdl_json(f);
+    dump_breadcrumbs_json(f);
+}
+
 void host_report_dump_json(FILE *f) {
     dump_build_json(f);
     dump_os_json(f);
@@ -570,6 +577,8 @@ void host_report_crash_test_tick(void) {
     static int armed = -1, ticks = 0;
     static const char *mode;
     if (armed < 0) {
+        /* SNESRECOMP_CRASH_TEST=<mode>: crash drill after 120 ticks; die calls Die(), any
+         * other non-empty value forces an access violation. */
         mode = getenv("SNESRECOMP_CRASH_TEST");
         armed = (mode && mode[0]) ? 1 : 0;
     }

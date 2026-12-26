@@ -1,6 +1,8 @@
 #include "beam_frame_driver.h"
 #include "cpu_state.h"
 #include "common_rtl.h"
+#include "common_cpu_infra.h"
+#include "snes/cart.h"
 #include "snes/saveload.h"
 #include "snes/ppu.h"
 #include <stddef.h>
@@ -40,8 +42,10 @@ static bool beam_state_valid(const BeamFrameState *s) {
   size_t size = beam_state_size(s->magic);
   return size && s->size == size &&
       s->wai_halted <= 1 && s->resume_pc <= 0xffffffu &&
+      (!s->wai_done || s->wai_done >= 12u) &&
       (s->wai_halted || (!s->wai_done && !s->wai_rise)) &&
-      (!s->resume_pc || cpu_pc24_resumable(s->resume_pc)) &&
+      (!s->resume_pc || cpu_pc24_resumable_with_vector_mirror(s->resume_pc,
+          !g_snes || !g_snes->cart || g_snes->cart->type != CART_EXHIROM)) &&
       s->last_pc <= 0xffffffu && !s->pad && (s->last_pc || !s->dma_since_last);
 }
 

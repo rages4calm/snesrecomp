@@ -15,6 +15,12 @@ enum {
   kWsLiveDyMax = 8
 };
 
+typedef struct WsFoldRow {
+  uint8_t set;
+  uint8_t natCol;
+  uint8_t period;
+} WsFoldRow;
+
 typedef struct WsShadowLayer {
   bool registered;
   bool active;
@@ -75,11 +81,15 @@ typedef struct WsShadowLayer {
    * is keyed by that anchor. period 0 = no exact period found -> that
    * (row, anchor) keeps the plain map-wrap fallback. */
   const uint16_t *foldVram;
-  struct {
-    uint8_t set;
-    uint8_t natCol;
-    uint8_t period;
-  } foldRow[32];
+  WsFoldRow foldRow[32];
+  /* WsShadowRequireSource. fresh: registered for this frame. hiddenPlus1:
+   * the empty tile drawn where no source answers (0 = off, per frame).
+   * emptyChar: where that tile was found last. settle: frames the source
+   * must still last before the layer opens; survives WsShadowReset. */
+  bool fresh;
+  int hiddenPlus1;
+  int emptyChar;
+  int settle;
 } WsShadowLayer;
 
 static WsShadowLayer s_layers[kLayers];
@@ -114,7 +124,13 @@ static struct {
 } s_audit;
 /* Set by WsShadowTileImpl at each return: how the returned entry was
  * resolved, or kAuditNone when it is native, an override or unjudgeable. */
-static uint8_t s_tileSource = kAuditNone;
+#ifdef _MSC_VER
+#define WS_THREAD_LOCAL __declspec(thread)
+#else
+#define WS_THREAD_LOCAL _Thread_local
+#endif
+/* Per thread: detached lines can be drawn on render workers (Session). */
+static WS_THREAD_LOCAL uint8_t s_tileSource = kAuditNone;
 static const char *const kAuditSourceNames[kWsAuditSources] = {
     "exact", "history", "fold", "blank", "raw"};
 
@@ -186,7 +202,9 @@ static void AuditInitFromEnv(void) {
   s_audit.init = true;
   const char *on = getenv("SNESRECOMP_WS_AUDIT");
   if (!on || !*on || !strcmp(on, "0")) return;
+  /* SNESRECOMP_WS_AUDIT_WINDOW=<frames>: how long a margin prediction stays checkable against the game's tile (default 120). Needs SNESRECOMP_WS_AUDIT. */
   const char *w = getenv("SNESRECOMP_WS_AUDIT_WINDOW");
+  /* SNESRECOMP_WS_AUDIT_LOG=<n>: max [ws_audit] mismatch lines to print (default 200; <=0 prints none). Needs SNESRECOMP_WS_AUDIT. */
   const char *n = getenv("SNESRECOMP_WS_AUDIT_LOG");
   s_audit.logLeft = n ? atoi(n) : 200;
   if (s_audit.logLeft <= 0) s_audit.logLeft = -1; /* -1: no lines */
@@ -301,6 +319,8 @@ void WsShadowReset(void) {
     layer->validCount = 0;
     layer->registered = false;
     layer->active = false;
+    layer->fresh = false;
+    layer->hiddenPlus1 = 0;
     layer->fold = false;
     layer->worldSet = false;
     layer->haveWorldAnchor = false;
@@ -374,6 +394,8 @@ void WsShadowUseVram(int layerIndex) {
   if (layerIndex < 0 || layerIndex >= kLayers) return;
   WsShadowLayer *layer = &s_layers[layerIndex];
   layer->active = layer->registered = layer->worldSet = layer->fold = false;
+  layer->fresh = false;
+  layer->hiddenPlus1 = 0;
   layer->provider = NULL;
   layer->providerContext = NULL;
   layer->providerNativeOverrides = false;
@@ -390,7 +412,7 @@ void WsShadowUseFilteredVram(int layerIndex, const Ppu *ppu,
   layer->tileShift = PPU_bigTiles(ppu, layerIndex) ? 4 : 3;
   layer->vramMarginFilter = filter;
   layer->vramMarginContext = context;
-  layer->active = true;
+  layer->active = layer->fresh = true;
 }
 
 void WsShadowSetScroll(int layerIndex, uint32_t scrollX, uint32_t scrollY) {
@@ -1137,7 +1159,8 @@ void WsShadowFrame(const struct Ppu *ppu) {
     WsShadowLayer *layer = &s_layers[i];
     layer->vramMarginFilter = NULL;
     layer->vramMarginContext = NULL;
-    layer->active = layer->registered;
+    layer->active = layer->fresh = layer->registered;
+    layer->hiddenPlus1 = 0;
     layer->registered = false;
     /* Under mosaic (block size > 1) a native cell is not its tile: a frame
      * with it on is not part of a run (FFMQ's battle transition writes
@@ -1332,6 +1355,7 @@ void WsShadowFrame(const struct Ppu *ppu) {
 
       {
         static int ylog;
+        /* SNESRECOMP_WS_YLOG=1: log widescreen margin vertical-shift estimates and the applied shift ([ws_ylog]), up to 200 lines. */
         const char *e = getenv("SNESRECOMP_WS_YLOG");
         if (e && e[0] == '1' && ylog < 200 &&
             (apply != 0 || dy_est != 0 || dy_deck != 0 || dy_mass != 0 ||
@@ -1436,10 +1460,12 @@ static uint16_t FoldMapEntry(const WsShadowLayer *layer, int row, int col) {
  * are correct-by-definition on this very line, so a fold anchored there
  * can never serve stale or unwritten map content. Periods must divide 64
  * so the renderer's mod-64 column wrap preserves congruence. */
-static uint8_t FoldRowPeriod(WsShadowLayer *layer, int row, int natCol) {
+/* cache: the layer's own foldRow, or a session thread's copy of it. */
+static uint8_t FoldRowPeriod(const WsShadowLayer *layer, WsFoldRow *cache,
+                             int row, int natCol) {
   static const uint8_t kPeriods[] = {4, 8, 16};
-  if (layer->foldRow[row].set && layer->foldRow[row].natCol == natCol)
-    return layer->foldRow[row].period;
+  if (cache[row].set && cache[row].natCol == natCol)
+    return cache[row].period;
   uint8_t period = 0;
   for (size_t p = 0; p < sizeof(kPeriods) && !period; p++) {
     int ok = 1;
@@ -1449,15 +1475,199 @@ static uint8_t FoldRowPeriod(WsShadowLayer *layer, int row, int natCol) {
     if (ok)
       period = kPeriods[p];
   }
-  layer->foldRow[row].set = 1;
-  layer->foldRow[row].natCol = (uint8_t)natCol;
-  layer->foldRow[row].period = period;
+  cache[row].set = 1;
+  cache[row].natCol = (uint8_t)natCol;
+  cache[row].period = period;
   return period;
 }
 
+/* ── Parallel detached draws (WsShadowSessionBegin) ─────────────────── */
+
+enum { kSessionSlots = 32, kMemoBits = 13, kMemoSize = 1 << kMemoBits };
+
+typedef struct WsSessionThread {
+  uint32_t session;  /* s_session.id this thread's state belongs to */
+  /* Provider answers, open addressing; a cell is live when stamp == id. */
+  uint64_t key[kMemoSize];
+  uint32_t stamp[kMemoSize];
+  uint16_t entry[kMemoSize];
+  uint8_t source[kMemoSize];
+  uint8_t forced[kMemoSize]; /* exact force already queued by this thread */
+  unsigned used;
+  WsShadowMarginStat stats[kLayers];
+  WsFoldRow foldRow[kLayers][32];
+} WsSessionThread;
+
+typedef struct WsSessionForce {
+  uint8_t layer;
+  uint16_t entry;
+  uint32_t tx, ty;
+} WsSessionForce;
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static SRWLOCK s_sessionLock = SRWLOCK_INIT;
+static void SessionLock(void) { AcquireSRWLockExclusive(&s_sessionLock); }
+static void SessionUnlock(void) { ReleaseSRWLockExclusive(&s_sessionLock); }
+#else
+#include <pthread.h>
+static pthread_mutex_t s_sessionLock = PTHREAD_MUTEX_INITIALIZER;
+static void SessionLock(void) { pthread_mutex_lock(&s_sessionLock); }
+static void SessionUnlock(void) { pthread_mutex_unlock(&s_sessionLock); }
+#endif
+
+static struct {
+  bool active;
+  uint32_t id;
+  unsigned slots;
+  WsSessionThread *thread[kSessionSlots];
+  WsSessionForce *forces; /* exact tiles to enter at End, under the lock */
+  size_t forceCount, forceCapacity;
+} s_session;
+static WS_THREAD_LOCAL WsSessionThread *s_bound;
+
+bool WsShadowSessionBegin(unsigned slots) {
+  if (s_session.active || !slots || slots > kSessionSlots || s_audit.on)
+    return false;
+  for (int i = 0; i < kLayers; i++)
+    if (s_layers[i].active && s_layers[i].vramMarginFilter) return false;
+  for (unsigned i = 0; i < slots; i++)
+    if (!s_session.thread[i] &&
+        !(s_session.thread[i] = calloc(1, sizeof(WsSessionThread))))
+      return false;
+  /* 0 is never an id, so a fresh thread's zeroed stamps are all stale. */
+  if (!++s_session.id) ++s_session.id;
+  s_session.slots = slots;
+  s_session.forceCount = 0;
+  s_session.active = true;
+  return true;
+}
+
+void WsShadowSessionBindThread(unsigned slot) {
+  if (!s_session.active || slot >= s_session.slots) return;
+  WsSessionThread *t = s_session.thread[slot];
+  if (t->session != s_session.id) {
+    t->session = s_session.id;
+    t->used = 0;
+    memset(t->stats, 0, sizeof(t->stats));
+    for (int i = 0; i < kLayers; i++)
+      memcpy(t->foldRow[i], s_layers[i].foldRow, sizeof(t->foldRow[i]));
+  }
+  s_bound = t;
+}
+
+void WsShadowSessionUnbindThread(void) { s_bound = NULL; }
+
+void WsShadowSessionEnd(void) {
+  if (!s_session.active) return;
+  s_session.active = false;
+  for (unsigned slot = 0; slot < s_session.slots; slot++) {
+    const WsSessionThread *t = s_session.thread[slot];
+    if (!t || t->session != s_session.id) continue;
+    for (int i = 0; i < kLayers; i++) {
+      const WsShadowMarginStat *a = &t->stats[i];
+      WsShadowMarginStat *m = &s_marginStats[i];
+      m->westHit += a->westHit; m->westMiss += a->westMiss;
+      m->eastHit += a->eastHit; m->eastMiss += a->eastMiss;
+      m->westFold += a->westFold; m->eastFold += a->eastFold;
+      m->westBlank += a->westBlank; m->eastBlank += a->eastBlank;
+      m->westRawFallback += a->westRawFallback;
+      m->eastRawFallback += a->eastRawFallback;
+      m->westHidden += a->westHidden; m->eastHidden += a->eastHidden;
+    }
+  }
+  /* The same entries ForceTile would have made during the draw: each is the
+   * provider's one answer for its cell, so order and repeats do not matter. */
+  for (size_t i = 0; i < s_session.forceCount; i++) {
+    const WsSessionForce *f = &s_session.forces[i];
+    WsShadowForceTile(f->layer, f->tx, f->ty, f->entry);
+  }
+  s_session.forceCount = 0;
+}
+
+/* Whether WsShadowForceTile would write this cell now (it changes nothing
+ * the check reads, so the answer holds for the whole session). */
+static bool WouldForce(const WsShadowLayer *layer, uint32_t tx, uint32_t ty) {
+  if (layer->retainHistory || !layer->entries ||
+      !(layer->active || layer->registered))
+    return false;
+  if (layer->respectGameWrites && layer->cooldown && InBounds(tx, ty)) {
+    uint8_t stamp = layer->cooldown[ty * kWsShadowXTiles + tx];
+    if (stamp) {
+      extern int snes_frame_counter;
+      uint8_t age = (uint8_t)((snes_frame_counter & 0xFF) - stamp);
+      if (age <= (uint8_t)layer->respectGameWrites)
+        return false;
+    }
+  }
+  return true;
+}
+
+/* The provider's answer for a cell, once per thread and session. Returns
+ * the memo index, or -1 when the memo is full (answer still in *entry). */
+static int SessionProvide(WsSessionThread *t, int layerIndex,
+                          const WsShadowLayer *layer, uint32_t tx, uint32_t ty,
+                          WsShadowSource *source, uint16_t *entry) {
+  const uint64_t key = ((uint64_t)tx << 32) | ((uint64_t)layerIndex << 31) | ty;
+  uint32_t i = (uint32_t)((key * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - kMemoBits));
+  for (;; i = (i + 1) & (kMemoSize - 1)) {
+    if (t->stamp[i] != t->session) break;
+    if (t->key[i] == key) {
+      *source = (WsShadowSource)t->source[i];
+      *entry = t->entry[i];
+      return (int)i;
+    }
+  }
+  SessionLock();
+  *source = layer->provider(layer->providerContext, tx, ty, entry);
+  SessionUnlock();
+  if (t->used >= kMemoSize * 3 / 4) return -1;
+  t->used++;
+  t->stamp[i] = t->session;
+  t->key[i] = key;
+  t->source[i] = (uint8_t)*source;
+  t->entry[i] = *entry;
+  t->forced[i] = 0;
+  return (int)i;
+}
+
+static void SessionQueueForce(WsSessionThread *t, int memo, int layerIndex,
+                              uint32_t tx, uint32_t ty, uint16_t entry) {
+  if (memo >= 0) {
+    if (t->forced[memo]) return;
+    t->forced[memo] = 1;
+  }
+  SessionLock();
+  if (s_session.forceCount == s_session.forceCapacity) {
+    const size_t capacity = s_session.forceCapacity ? s_session.forceCapacity * 2 : 4096;
+    WsSessionForce *grown = realloc(s_session.forces, capacity * sizeof(*grown));
+    if (grown) {
+      s_session.forces = grown;
+      s_session.forceCapacity = capacity;
+    }
+  }
+  /* Out of memory: the cell's history entry is not made (presentation only;
+   * this draw already used the value). */
+  if (s_session.forceCount < s_session.forceCapacity) {
+    WsSessionForce *f = &s_session.forces[s_session.forceCount++];
+    f->layer = (uint8_t)layerIndex;
+    f->tx = tx;
+    f->ty = ty;
+    f->entry = entry;
+  }
+  SessionUnlock();
+}
+
+/* t: the calling thread's session state (WsShadowSessionBegin), or NULL for
+ * an ordinary call, which reads and writes the shared state directly. With t
+ * nothing shared is written: provider answers come through t's memo, exact
+ * tiles are queued for End and read as their entry would read, statistics
+ * and the fold cache are t's. The entry returned is the same either way. */
 static uint16_t WsShadowTileImpl(int layerIndex, int screenX,
                                  uint32_t wrappedY, uint16_t hScroll,
-                                 uint16_t mapWordAdr, uint16_t realTile) {
+                                 uint16_t mapWordAdr, uint16_t realTile,
+                                 WsSessionThread *t) {
   if (layerIndex < 0 || layerIndex >= kLayers)
     return realTile;
   WsShadowLayer *layer = &s_layers[layerIndex];
@@ -1496,7 +1706,7 @@ static uint16_t WsShadowTileImpl(int layerIndex, int screenX,
                       (layer->scrollY & ((1u << shift) - 1)))
           : (int32_t)(layer->worldY +
                       ((wrappedY - layer->scrollY) & 0x3ff));
-  bool exact = false;
+  bool exact = false, forced = false;
   uint16_t exactEntry = 0;
   if (layer->provider && !layer->retainHistory) {
     /* One tile can straddle the native edge under fine scroll. Its native
@@ -1513,29 +1723,39 @@ static uint16_t WsShadowTileImpl(int layerIndex, int screenX,
     worldX += dx;
     worldY = (int32_t)layer->worldY + dy;
     if (worldX >= 0 && worldY >= 0) {
-      WsShadowSource source = layer->provider(layer->providerContext,
-                             (uint32_t)worldX >> shift,
-                             (uint32_t)worldY >> shift, &exactEntry);
+      const uint32_t tx = (uint32_t)worldX >> shift, ty = (uint32_t)worldY >> shift;
+      WsShadowSource source;
+      int memo = -1;
+      if (t)
+        memo = SessionProvide(t, layerIndex, layer, tx, ty, &source, &exactEntry);
+      else
+        source = layer->provider(layer->providerContext, tx, ty, &exactEntry);
       if (source == kWsShadowOverride ||
           (source == kWsShadowMarginOverride && !native)) return exactEntry;
       if (native) return realTile;
       exact = source == kWsShadowExact;
-      if (exact) WsShadowForceTile(layerIndex, (uint32_t)worldX >> shift,
-                                  (uint32_t)worldY >> shift, exactEntry);
+      if (exact && !t) WsShadowForceTile(layerIndex, tx, ty, exactEntry);
+      /* Deferred: the cell reads as the forced entry from here on, as it
+       * would once ForceTile had written it (or, out of bounds, through the
+       * exact fallback below: the same entry). */
+      if (exact && t && WouldForce(layer, tx, ty)) {
+        forced = true;
+        SessionQueueForce(t, memo, layerIndex, tx, ty, exactEntry);
+      }
     }
     if (native) return realTile;
   }
   if (layer->entries && worldX >= 0 && worldY >= 0) {
-    uint16_t entry;
-    bool hit = GetEntry(layer, (uint32_t)worldX >> shift,
-                        (uint32_t)worldY >> shift, &entry);
+    uint16_t entry = exactEntry;
+    bool hit = forced || GetEntry(layer, (uint32_t)worldX >> shift,
+                                  (uint32_t)worldY >> shift, &entry);
     /* An exact source is not constrained by the bounded history store. */
     if (!hit && exact) { entry = exactEntry; hit = true; }
     /* Always-on margin hit/miss accounting, split by side. Cheap counters, no
      * arming: without them "the gutter looks the same" is indistinguishable
      * from "history was never consulted" from "history was consulted and
      * missed". */
-    WsShadowMarginStat *st = &s_marginStats[layerIndex];
+    WsShadowMarginStat *st = t ? &t->stats[layerIndex] : &s_marginStats[layerIndex];
     if (screenX < 0) {
       if (hit) st->westHit++; else st->westMiss++;
     } else {
@@ -1553,14 +1773,16 @@ static uint16_t WsShadowTileImpl(int layerIndex, int screenX,
       int col = (off & 0x1f) | (off & 0x400 ? 0x20 : 0);
       int row = (off >> 5) & 0x1f;
       int natCol = (hScroll >> shift) & 63;
-      uint8_t period = FoldRowPeriod(layer, row, natCol);
+      uint8_t period = FoldRowPeriod(
+          layer, t ? t->foldRow[layerIndex] : layer->foldRow, row, natCol);
       if (period) {
         int rel = (col - natCol) & 63;
         if (rel >= 32) {
+          WsShadowMarginStat *st = t ? &t->stats[layerIndex] : &s_marginStats[layerIndex];
           if (screenX < 0)
-            s_marginStats[layerIndex].westFold++;
+            st->westFold++;
           else
-            s_marginStats[layerIndex].eastFold++;
+            st->eastFold++;
           s_tileSource = kWsAuditFold;
           return FoldMapEntry(layer, row, (natCol + rel % period) & 63);
         }
@@ -1569,18 +1791,28 @@ static uint16_t WsShadowTileImpl(int layerIndex, int screenX,
     }
   }
 
+  WsShadowMarginStat *st = t ? &t->stats[layerIndex] : &s_marginStats[layerIndex];
   if (layer->blankTilePlus1) {
     if (screenX < 0)
-      s_marginStats[layerIndex].westBlank++;
+      st->westBlank++;
     else
-      s_marginStats[layerIndex].eastBlank++;
+      st->eastBlank++;
     s_tileSource = kWsAuditBlank;
     return (uint16_t)(layer->blankTilePlus1 - 1);
   }
+  if (layer->hiddenPlus1) {
+    /* The tile the native edge cuts is the game's own on both sides of it. */
+    if (native) return realTile;
+    if (screenX < 0)
+      st->westHidden++;
+    else
+      st->eastHidden++;
+    return (uint16_t)(layer->hiddenPlus1 - 1); /* claims nothing: no audit */
+  }
   if (screenX < 0)
-    s_marginStats[layerIndex].westRawFallback++;
+    st->westRawFallback++;
   else
-    s_marginStats[layerIndex].eastRawFallback++;
+    st->eastRawFallback++;
   s_tileSource = kWsAuditRaw;
   return realTile;
 }
@@ -1682,14 +1914,73 @@ static void AuditTile(int layerIndex, int screenX, uint32_t wrappedY,
 uint16_t WsShadowTile(int layerIndex, int screenX, uint32_t wrappedY,
                       uint16_t hScroll, uint16_t mapWordAdr,
                       uint16_t realTile) {
+  /* A bound thread is drawing in a session, which the audit refuses. */
+  if (s_bound)
+    return WsShadowTileImpl(layerIndex, screenX, wrappedY, hScroll,
+                            mapWordAdr, realTile, s_bound);
   if (!s_audit.on)
     return WsShadowTileImpl(layerIndex, screenX, wrappedY, hScroll,
-                            mapWordAdr, realTile);
+                            mapWordAdr, realTile, NULL);
   s_tileSource = kAuditNone;
   const uint16_t out = WsShadowTileImpl(layerIndex, screenX, wrappedY,
-                                        hScroll, mapWordAdr, realTile);
+                                        hScroll, mapWordAdr, realTile, NULL);
   AuditTile(layerIndex, screenX, wrappedY, hScroll, realTile, out);
   return out;
+}
+
+/* Whether the renderer asks WsShadowTile about this layer's tiles. The 2bpp
+ * 8x8 and the 8bpp drawers do not, nor does the compatibility renderer. */
+static bool RendererAsks(const Ppu *ppu, int layerIndex) {
+  const int mode = PPU_mode(ppu);
+  return mode == 1 || mode == 2 || (mode == 3 && layerIndex == 1) ||
+         (mode == 0 && PPU_bigTiles(ppu, layerIndex));
+}
+
+static bool EmptyChar(const Ppu *ppu, int layerIndex, int c) {
+  const int words = PPU_mode(ppu) == 0 ? 8 : 16;
+  const int parts = PPU_bigTiles(ppu, layerIndex) ? 4 : 1;
+  static const uint8_t part[4] = {0, 1, 16, 17};
+  const uint16_t *vram = PpuRenderVram(ppu);
+  for (int p = 0; p < parts; p++) {
+    const int adr = PPU_bgTileAdr(ppu, layerIndex) + ((c + part[p]) & 0x3ff) * words;
+    for (int w = 0; w < words; w++)
+      if (vram[(adr + w) & 0x7fff]) return false;
+  }
+  return true;
+}
+
+uint8_t WsShadowRequireSource(struct Ppu *ppu, uint8_t needs, int settleFrames) {
+  if (!ppu) return 0;
+  uint8_t closed = needs & 0x0f & (uint8_t)~((1u << kLayers) - 1u);
+  for (int i = 0; i < kLayers; i++) {
+    WsShadowLayer *layer = &s_layers[i];
+    const bool fresh = layer->fresh;
+    layer->fresh = false;
+    layer->hiddenPlus1 = 0;
+    if (!(needs & (1u << i))) {
+      layer->settle = 0;
+      continue;
+    }
+    int empty = -1;
+    if (fresh && WsShadowLayerActive(i) && RendererAsks(ppu, i)) {
+      if (EmptyChar(ppu, i, layer->emptyChar)) empty = layer->emptyChar;
+      for (int c = 0; c < 1024 && empty < 0; c++)
+        if (EmptyChar(ppu, i, c)) empty = c;
+    }
+    if (empty < 0) {
+      layer->settle = settleFrames > 0 ? settleFrames : 0;
+      closed |= (uint8_t)(1u << i);
+      continue;
+    }
+    layer->emptyChar = empty;
+    layer->hiddenPlus1 = empty + 1;
+    if (layer->settle > 0) {
+      layer->settle--;
+      closed |= (uint8_t)(1u << i);
+    }
+  }
+  ppu->wsLayerClamp |= closed;
+  return closed;
 }
 
 bool WsShadowLayerActive(int layerIndex) {

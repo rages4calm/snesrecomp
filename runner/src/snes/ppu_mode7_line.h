@@ -3,6 +3,7 @@
 
 #include "raster_jobs.h"
 #include "ppu_brightness.h"
+#include "ppu_hires_dot.h"
 
 /* Image-only replacement for the legacy Mode 7 line service. The caller has
  * prepared m7startX/Y and evaluated live OAM. No device, persistent cache,
@@ -98,8 +99,11 @@ static void ppu_draw_mode7_line_native(Ppu *p, int line) {
     else ppu_mode7_row(p, left, right, 1, rows[1]);
   }
   uint8_t brightness[32];
+  /* A detached draw at a fractional brightness (smooth motion E5) has its
+   * blended table in brightnessMult already. */
   for (unsigned c = 0; c < 32; ++c)
-    brightness[c] = ppu_brightness_level(c, PPU_brightness(p));
+    brightness[c] = p->fineBrightness ? p->brightnessMult[c]
+                                      : ppu_brightness_level(c, PPU_brightness(p));
   SnesRenderWindowPlan windows = SnesRenderWindows(p, p->window1left,
       p->window1right, p->window2left, p->window2right);
   /* Window geometry has at most four internal boundaries. Resolve all six
@@ -121,6 +125,8 @@ static void ppu_draw_mode7_line_native(Ppu *p, int line) {
   const bool half = PPU_halfColor(p), pseudo = PPU_pseudoHires(p);
   const unsigned fixed = PPU_fixedColorR(p) | (PPU_fixedColorG(p) << 5) |
                          (PPU_fixedColorB(p) << 10);
+  PpuHiresDot prev = {0};
+  bool have_prev = false;
   for (int span = 0; span + 1 < count; ++span) {
     unsigned mask = SnesRenderWindowMask(&windows, edges[span]);
     unsigned main = p->screenEnabled[0] & g_snes_ppu_dbg_layer_mask & ~(mask & p->screenWindowed[0]);
@@ -135,13 +141,13 @@ static void ppu_draw_mode7_line_native(Ppu *p, int line) {
       uint16_t object = p->objBuffer.data[x + kPpuExtraLeftRight];
       uint16_t top = ppu_mode7_top(main, bg0, bg1, object, ext);
       unsigned layer = (top >> 8) & 15;
-      unsigned color = clip ? 0 : ppu_mode7_color(p, top, x, direct);
+      const unsigned main_color =
+          (clip && !sub_dst) ? 0 : ppu_mode7_color(p, top, x, direct);
+      unsigned color = clip ? 0 : main_color;
       bool enabled = layer < 6 && (math & (1u << layer));
       uint16_t second = (sub_dst || (enabled && (add || pseudo))) ?
           ppu_mode7_top(sub, bg0, bg1, object, ext) : 0x0500;
       bool backdrop = ((second >> 8) & 15) == 5;
-      /* Publish the resolved sub dot before main-screen clip/math. It uses
-       * the same layer windows and master brightness as the legacy path. */
       unsigned sub_color = (sub_dst || (enabled && add && !backdrop)) ?
           ppu_mode7_color(p, second, x, direct) : 0;
       if (enabled) {
@@ -166,6 +172,12 @@ static void ppu_draw_mode7_line_native(Ppu *p, int line) {
       dst[3] = 0;
       dst += 4;
       if (sub_dst) {
+        const PpuHiresDot dot = PpuHiresMainDot(p, (uint16_t)main_color, clip,
+                                                enabled, backdrop);
+        sub_color = PpuHiresSubDot(p, have_prev ? &prev : &dot,
+                                   (uint16_t)sub_color);
+        prev = dot;
+        have_prev = true;
         sub_dst[0] = brightness[(sub_color >> 10) & 31];
         sub_dst[1] = brightness[(sub_color >> 5) & 31];
         sub_dst[2] = brightness[sub_color & 31];

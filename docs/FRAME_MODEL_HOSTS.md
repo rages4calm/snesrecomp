@@ -39,6 +39,19 @@ of NMITIMEN; that register controls interrupt delivery, not RDNMI visibility.
 
 This selects ownership rather than disabling beam progression. IRQ/HDMA,
 joypad timing and raster field observers retain their existing behavior.
+
+VRAM access restrictions use `snes_set_ppu_beam_enabled(true)` ownership,
+which the shared beam driver establishes. A projected CPU/APU clock alone
+does not establish a custom render-owned host's NMI/upload boundary. Such
+hosts retain their existing VRAM port access until they use a beam-owned
+PPU; no per-title environment setting is required.
+
+With the master-clock APU timeline, `RtlRunFrame()` completes the elapsed
+video period when a render-owned host yields early at its NMI wait. This
+advances elapsed master time without inventing CPU instructions or replaying
+the renderer's raster/HDMA work. Beam-owned hosts retain their existing field
+clock, and a loader that takes longer than one period retains its full time.
+
 Reading RDNMI still clears both pending fields; a stale serialized beam latch
 is ignored under manual ownership. The choice is host configuration outside
 guest save states: select it when setting up a host and restore the proper
@@ -92,9 +105,19 @@ register-access beam hook. `SNESRECOMP_PPU_RENDER_READS=0` retains the CPU-addre
 behavior throughout. This is a limited register-read model, not full PPU bus
 fetch emulation.
 
-With the master-clock APU timeline (`RtlApuUseMasterClock`) the beam and the
-driver follow MesenCE's timing; each rule has its own switch (`=0` turns it
-off, `=1` on without the timeline):
+The master-clock APU timeline is the runtime default. `SNESRECOMP_APU_MASTER_CLOCK=0`
+or `RtlApuUseMasterClock(false, lead)` selects the older frame-quantized model
+(frame-sized SPC steps, phase-accumulated refresh, no 60-clock interrupt entry,
+CPU addresses for PPU register reads); any other env value, or none, keeps the
+timeline. The call overrides the env var and `lead` (master clocks from an
+instruction's start to its port access) is 0 unless the call sets it. The
+choice is made on the first query, so a host that opts out calls the API (or
+sets the env var) before the first frame or state load. Save states do not
+record the mode: loading one made in the other mode re-anchors the SPC clock
+but is not otherwise reconciled, so keep one mode per session.
+
+With the timeline the beam and the driver follow MesenCE's timing; each rule
+has its own switch (`=0` turns it off, `=1` on regardless of the timeline):
 
 | Switch | Where | Rule |
 |---|---|---|
@@ -122,6 +145,10 @@ No host needs to walk the beam ahead of the CPU or move it after a field for
 these. A host adds its own work through `SnesBeamFrameHooks` (field start,
 interrupt entry, NMI taken, a field NMI it takes itself, slice end) and reads
 the running slice's deadlines with `snes_beam_frame_driver_deadlines`.
+
+Opt-in lag-frame removal (`SNESRECOMP_NATIVE_PACE`, off by default) and the
+field-end load counter (`SNESRECOMP_LAGSTAT`) live in the same driver; see
+[NATIVE_PACE.md](NATIVE_PACE.md).
 
 ## APU Pacing
 
@@ -154,8 +181,18 @@ Compiled continuation is generated with `--instruction-blocks --region-paced
 guest return contracts; only those frames can resume in compiled code, each in
 the variant it was running, and no IRQ is taken before a resumed run's first
 instruction (as when it is interpreted).
-`SNESRECOMP_AOT_RESUME=0` keeps their continuations interpreted. Arbitrary
-interpreter PCs do not trigger speculative compiled entry. Loading a snapshot
+`SNESRECOMP_AOT_RESUME=0` keeps their continuations interpreted. By default,
+arbitrary interpreter PCs do not trigger speculative compiled entry.
+The build option `SNESRECOMP_AOT_FRAMELESS` (CMake, off by default) lets the interpreter enter a
+resume variant where no frame was recorded: it enters with the dispatch ABI
+(no host return, no frame sampled from the stack) at an entry S one below the
+current S. The first RTS/RTL that pops the frame on top of the stack then hands
+its popped address back to the interpreter, which goes on there as it would
+have. If that pop starts at the entry S of a live compiled ancestor, it
+resolves to that ancestor, as every compiled non-local return does. The switch
+pays where a host slices often (a timed unwind ends many compiled frames whose
+remaining code then runs interpreted) and costs one bitset lookup per
+interpreted instruction elsewhere. Loading a snapshot
 discards the host-only frame records, so execution continues through the normal
 interpreter/call-dispatch contract until a compiled call creates a new frame.
 Selected alternate/interpreted content cannot enter the stock resume table.

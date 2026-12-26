@@ -348,7 +348,19 @@ struct Ppu {
   uint8_t wsOamMotionSeen[16];
   uint8_t wsOamMotionGrace[128];
   uint8_t lastMosaicModulo;
+  uint8_t mosaicVcounter; /* vertical mosaic countdown, per visible line */
+  int8_t mosaicVoffset;   /* source row = y - mosaicVoffset when mosaic is on;
+                             signed: size - vcounter goes negative when $2106
+                             shrinks mid-block (ares voffset() is u32) */
   uint8_t lastBrightnessMult;
+  /* Host-only, honoured by detached draws only (PpuDrawDetachedLine; smooth
+   * motion E5, snes_motion.h). Fractions, in 1/256, of the next step above
+   * INIDISP's brightness and above each COLDATA component (r, g, b). Each
+   * output channel is the linear blend, by that fraction, of the line drawn
+   * at the integer value and at the next one. All zero: exactly the integer
+   * picture. Never set on, and ignored by, the live PPU. */
+  uint8_t fineBrightness;
+  uint8_t fineFixed[3];
   bool lineHasSprites;
   // Active kPpuRenderFlags_* set by PpuBeginDrawing. Kept outside the stable
   // snapshot region because it is host rendering policy, not emulated state.
@@ -637,8 +649,61 @@ void ppu_drawInspectionLine(Ppu* ppu, int line, bool pixels);
  * Invalid lines, NULL and the live machine's Ppu are ignored. This is picture
  * drawing only: it does not replay register writes or advance the console. */
 void PpuDrawDetachedLine(Ppu *ppu, int line);
-/* Let detached lines use the global WS shadow (world-keyed BG tiles) too. */
+/* Let detached lines use the global WS shadow (world-keyed BG tiles) too.
+ * Per calling thread; off on every thread until set. */
 void PpuSetDetachedWsShadow(bool on);
+bool PpuDetachedWsShadow(void);
+
+/* Centre check (docs/WIDESCREEN_PATTERNS.md, P16): does widescreen leave the
+ * game's own picture alone? While it is on, every line drawn with live side
+ * margins is drawn again from a private copy of the PPU, at the same moment,
+ * with all widescreen settings and the WS shadow off, and the 256 native
+ * columns are compared. One machine state, so a port that widens its object
+ * windows can use it. The native columns are found through the frame origin, so
+ * a slid view (PpuSetWidescreenViewAnchor) compares like any other.
+ *
+ * Where they differ, each layer is drawn alone both ways to name the ones at
+ * fault. A layer that a setting on that line is meant to move (HUD split,
+ * anchor, elastic and stretch bands, HUD sprites, scaled or opened windows)
+ * counts as moved, any other as wrong. Index 0..3 BG1..BG4, 4 OBJ, 5 "mix": no
+ * single layer differs (colour maths, or a line enhancer).
+ *
+ * It judges the PPU's own lines: not what a host paints over the finished
+ * frame, and not detached lines (smooth motion, a zoomed-out view). It changes
+ * no pixel. SNESRECOMP_WS_CENTER=1 turns it on and prints a summary at exit;
+ * tools/ws_center_check.py runs that over save states. */
+typedef struct PpuCenterCheckStats {
+  uint64_t lines, differ;      /* wide lines checked; those that differ */
+  uint64_t wrongFrames[6], movedFrames[6];
+} PpuCenterCheckStats;
+void PpuCenterCheckEnable(bool on); /* also clears the counts */
+void PpuGetCenterCheckStats(PpuCenterCheckStats *out);
+
+/* Host-only observer of the live picture: called with the live machine's Ppu
+ * just before each visible line (1..240) of its picture is drawn with pixels,
+ * on the replay path (ppu_renderRasterLine) and the line-owned one
+ * (ppu_runLine) alike. Not for state-only lines, detached or private copies,
+ * or isolated guest-scope work. The observer must only read the Ppu. A line
+ * drawn twice is observed twice. NULL (the default) observes nothing. */
+typedef void PpuPictureLineObserver(const Ppu *ppu, int line, void *context);
+void PpuSetPictureLineObserver(PpuPictureLineObserver *observer, void *context);
+
+/* Host-only display palette (docs/TITLE_UI_HOOKS.md, "Display palette"):
+ * called for the same lines as the observer above (the live machine's
+ * visible lines 1..240 drawn with pixels, on the beam driver's replay and the
+ * line-owned path alike, a line drawn twice called twice), just before it.
+ * `cgram` holds the colours the line would be drawn with; change any of them
+ * and return nonzero to draw this line with the result. The PPU's CGRAM is
+ * swapped for the line's draw and put back right after it, before the next
+ * guest write can happen, so guest reads, savestates, rewind, run-ahead,
+ * netplay and every hash of guest state keep the game's colours. What the
+ * line's draw reads sees the substitute: the pixels, the HD Mode 7 jobs,
+ * the WS shadow and the picture-line observer (a smooth-motion record keeps
+ * the colours the line was shown with). Detached and private Ppu copies are
+ * never called. Return 0 (cgram contents ignored) to draw the game's
+ * colours. NULL, the default, costs one test per line. Main thread. */
+typedef int PpuPictureLinePalette(const Ppu *ppu, int line, uint16_t cgram[256], void *context);
+void PpuSetPictureLinePalette(PpuPictureLinePalette *hook, void *context);
 
 void ppu_sec_reset(void);
 void ppu_sec_read(double *eval, double *line, double *bg, double *spr,
@@ -648,12 +713,18 @@ uint8_t ppu_read(Ppu* ppu, uint8_t adr);
    with no read path), the CPU sees open bus. */
 bool ppu_reg_drives_bus(uint8_t adr);
 void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val);
+/* The PPU is drawing a visible line with the display on, so VRAM port access
+ * (B-bus $16-$19, $39, $3A) now does nothing useful; see ppu.c. */
+bool ppu_vramBusy(const Ppu *ppu, uint8_t adr);
 /* Notified on every CPU write to VRAM through $2118/$2119, with the BYTE
  * address written and the value. Mirrors snes_set_wram_write_log_hook():
  * a host can name the instruction responsible, which the AOT-side
  * watchpoints cannot do on the interp816 path. Unset by default. */
 typedef void (*PpuVramWriteLogHook)(uint32_t byte_addr, uint8_t value);
 void ppu_set_vram_write_log_hook(PpuVramWriteLogHook hook);
+/* Whether a write to VRAM through `adr` ($2118/$2119) lands now: only in
+ * vblank and forced blank while the beam hook answers. */
+bool ppu_vramWritable(const Ppu *ppu, uint16_t adr);
 
 /* Raster journal — per-line replay of mid-field PPU register writes for
  * frame-model hosts. See the block comment in ppu.c. The beam cuts it into
@@ -757,6 +828,8 @@ typedef struct PpuRollbackResidue {
   uint8_t vramIncrementOnHigh, vramRemapMode, vramIncrement;
   uint8_t cgramPointer, cgramSecondWrite, cgramBuffer;
   uint8_t scrollPrev, scrollPrev2, m7prev, mosaicStartLine;
+  uint8_t mosaicVcounter;
+  int8_t mosaicVoffset;
   int32_t m7startX, m7startY;
   uint16_t hCount, vCount;
   uint8_t hCountSecond, vCountSecond, countersLatched;
@@ -814,20 +887,21 @@ bool PpuBindOverlaySurface(Ppu *ppu, PpuOverlaySource source,
 // receives the sub-screen dot of every hi-res line, and can interleave the two
 // into 512 columns. Lines that are not hi-res are not written;
 // PpuHiresLine/PpuHiresFrame say which rows were. renderBuffer is unchanged
-// for a host that binds nothing; with a surface bound, pseudo hi-res lines in
-// modes 0-3 are drawn by the compatibility renderer, which computes both
-// dots. NULL unbinds; reset preserves the binding, like renderBuffer.
+// by binding, except for pseudo hi-res lines of mode 3 with direct colour,
+// which then take the compatibility renderer. NULL unbinds; reset preserves
+// the binding, like renderBuffer.
 // Emulated state is unchanged.
 //
-// What the sub-screen dot holds: the sub-screen colour as resolved by the
-// compatibility renderer (layers, sub-screen windows, mosaic; an empty sub
-// screen shows the backdrop CGRAM[0], as hardware does in hi-res), at the
-// master brightness. The colour window's clip-to-black and colour math are
-// NOT applied to it. The main dot keeps both; where CGWSEL selects the sub
-// screen as operand, it uses this colour, or the fixed colour where the sub
-// dot is the backdrop. Mesen2 and bsnes also clip and blend the sub dot, but
-// gate it on different columns' window state; that is left for a later
-// change.
+// What the sub-screen dot holds: the sub-screen colour (an empty sub screen
+// shows the backdrop CGRAM[0]) after clip-to-black and colour math, at the
+// master brightness. As on hardware, the previous column's main dot decides
+// both, and is the operand where CGWSEL selects the sub screen; see
+// ppu_hires_dot.h. The main dot's own math uses the unblended sub colour.
+// bsnes and Mesen2 both work this way; they differ in which column's colour
+// window counts, and this follows bsnes (the previous one). In modes 0-3 and
+// 7 the margins, world tiles and HUD bands of a widescreen line are those of
+// the main screen; modes 5/6, mode 7 EXTBG and direct colour use the
+// compatibility renderer, which knows no world provider.
 bool PpuBindHiresSurface(Ppu *ppu, uint8_t *pixels, size_t pitch);
 // Row y (1..239) of the current frame was drawn in hi-res into the surface.
 bool PpuHiresLine(const Ppu *ppu, int y);
@@ -1050,7 +1124,8 @@ void PpuSetWidescreenLayerStretchBand(Ppu *ppu, uint8_t layer, uint8_t y0,
 
 // On scanlines [y0,y1), anchor [0,left_end) and [right_start,256) of
 // BG(layer+1) to the expanded viewport edges while keeping the middle
-// centered. Intended for HUDs embedded in a 4bpp background layer.
+// centered. Works on 4bpp and 2bpp layers; on a BG3 line that
+// PpuSetWidescreenHudSplit already splits, the HUD split wins.
 void PpuSetWidescreenLayerAnchorBand(Ppu *ppu, uint8_t layer, uint8_t y0,
                                      uint8_t y1, uint8_t left_end,
                                      uint8_t right_start);

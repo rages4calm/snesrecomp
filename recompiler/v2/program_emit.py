@@ -16,11 +16,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Iterable, Mapping
 
-from snes65816 import vector_table_offset, rom_offset
+from snes65816 import rom_offset
 
 from .atomic_output import AtomicOutputDir, write_if_changed
 from .cfg_loader import is_wram_pc24
 from .codegen import (
+    set_declared_exits,
     set_force_variant_at,
     set_emitted_names,
     set_name_resolver,
@@ -41,6 +42,8 @@ from .emit_bank import BankEntry, emit_bank, _default_file_header
 from .idle_loops import emit_idle_loop_table
 from .link_closure import assert_closed
 from .program_analysis import NodeDisposition, ProgramManifest, VariantKey
+from .source_reads import Collector
+from .source_graph import build_source_graph, emit_source_metadata
 from .translation_units import (_TOP_LEVEL_CPU_FN_RE,
                                 write_bank_translation_units)
 
@@ -73,6 +76,7 @@ _MODULE_GLOBAL_SYMBOLS = (
     "g_idle_loops",
     "g_program_module",
     "snes_program_module_register_generated",
+    "snes_program_sources_register_generated",
 )
 # Defined by mod_hooks_v2.c, which is emitted only for a program that declares
 # a `mod_hook`; the namespace renames them only then, so a program without the
@@ -371,6 +375,29 @@ def emit_mod_hook_table(decls, module_prefix: str | None = None) -> str:
     return "\n".join(lines)
 
 
+def _operand_sites_for_bank(cfg_by_bank, bank: int, attr: str):
+    """`live_operand` / `mod_operand` sites that reach code emitted as `bank`.
+
+    A site names ROM bytes, and code runs (and is emitted) from either bank of
+    a mirror pair: Breath of Fire's $80:C6F5 is emitted as $00:C6F5. A site in
+    the cfg of this bank or of its mirror applies here, keyed by this bank.
+    """
+    from snes65816 import rom_bank_mirror
+    cfgs = [_cfg_for_bank(cfg_by_bank, bank)]
+    mirror = rom_bank_mirror(bank & 0xFF)
+    if mirror is not None:
+        cfgs.append(cfg_by_bank.get(mirror))
+    sites = set()
+    seen = set()
+    for cfg in cfgs:
+        if cfg is None or id(cfg) in seen:
+            continue
+        seen.add(id(cfg))
+        sites.update((bank << 16) | (site & 0xFFFF)
+                     for site in getattr(cfg, attr, None) or ())
+    return sites or None
+
+
 def _lorom_mirror_pc24(pc24: int):
     from snes65816 import rom_bank_mirror
     bank = (pc24 >> 16) & 0xFF
@@ -381,7 +408,7 @@ def _lorom_mirror_pc24(pc24: int):
 
 def _architectural_interrupt_pcs(rom: bytes) -> frozenset[int]:
     """Return native/emulation NMI+IRQ vector entries and bank mirrors."""
-    vector_base = vector_table_offset(rom)
+    vector_base = rom_offset(0, 0xffe0)
     if len(rom) < vector_base + 0x20:
         return frozenset()
     result = set()
@@ -1074,6 +1101,14 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
     old_bank_outputs = old_cache.get("bank_outputs", {})
     old_output_hashes = old_cache.get("outputs", {})
     old_bank_symbols = old_cache.get("bank_symbols", {})
+    previous_reads = {}
+    source_path = pathlib.Path(out_dir) / "source_reads.json"
+    if (manifest.source_reads and old_output_hashes.get(source_path.name)
+            and source_path.is_file()
+            and hashlib.sha256(source_path.read_bytes()).hexdigest()
+                == old_output_hashes[source_path.name]):
+        previous_reads = json.loads(source_path.read_text(encoding="utf-8")).get("emitter_nodes", {})
+    source_collector = Collector(previous_reads) if manifest.source_reads else None
     new_bank_symbols = {}
     bank_file_header = None
     if module_prefix:
@@ -1089,6 +1124,8 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
     new_bank_keys = {}
     new_bank_outputs = {}
     planned_bank_outputs = set()
+    if source_collector is not None:
+        source_collector.__enter__()
     try:
         clear_decode_cache()
         set_decode_cache_enabled(True)
@@ -1097,6 +1134,7 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
         # The same map, unaliased: what each body is really called.
         set_emitted_names(dict(name_for_pc))
         set_force_variant_at({})
+        set_declared_exits(cfg_by_bank.values())
         set_valid_variants(emitted, authoritative=True)
         set_trampoline_returns(set())
         set_active_inline_arg_map(dict(inline_arg_map) or None)
@@ -1126,7 +1164,11 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
             # the namespace header would silently omit that bank's symbols.
             previous_symbols = old_bank_symbols.get(f"{bank:02X}")
             if (old_bank_keys.get(f"{bank:02X}") == cache_key
-                    and reusable_output and previous_symbols is not None):
+                    and reusable_output and previous_symbols is not None
+                    and (source_collector is None or all(
+                        f"{pc:06X}:M{m}X{x}" in previous_reads
+                        for pc, modes in emitted.items() if (pc >> 16) == bank
+                        for m, x in modes))):
                 names = tuple(sorted(previous_names))
                 new_bank_outputs[f"{bank:02X}"] = list(names)
                 new_bank_symbols[f"{bank:02X}"] = list(previous_symbols)
@@ -1155,18 +1197,10 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
                     (bank << 16) | (site & 0xFFFF)
                     for site in cfg.noreturn_jsr
                 }
-            live_operand_sites = None
-            if cfg is not None and getattr(cfg, "live_operand", None):
-                live_operand_sites = {
-                    (bank << 16) | (site & 0xFFFF)
-                    for site in cfg.live_operand
-                }
-            mod_operand_sites = None
-            if cfg is not None and getattr(cfg, "mod_operand", None):
-                mod_operand_sites = {
-                    (bank << 16) | (site & 0xFFFF)
-                    for site in cfg.mod_operand
-                }
+            live_operand_sites = _operand_sites_for_bank(
+                cfg_by_bank, bank, "live_operand")
+            mod_operand_sites = _operand_sites_for_bank(
+                cfg_by_bank, bank, "mod_operand")
             entry_hooks = None
             if cfg is not None and getattr(cfg, "entry_hook", None):
                 entry_hooks = {
@@ -1261,6 +1295,8 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
             "unresolved_stubs_v2.c",
             MODULE_DESCRIPTOR_SOURCE,
         }
+        if source_collector is not None:
+            planned.update({"source_reads.json", "source_reads_v2.c"})
         if mod_hook_decls:
             planned.add(MOD_HOOK_SOURCE)
         if mod_operand_offsets:
@@ -1334,6 +1370,14 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
                 + funcs_sources[0].read_text(encoding="utf-8",
                                              errors="replace"))
         write_if_changed(staging / "program_manifest.json", manifest_text)
+        if source_collector is not None:
+            sources = build_source_graph(
+                image=rom, image_size=rom_size, native=manifest.source_reads,
+                emitter_nodes=source_collector.nodes, emitted=emitted,
+                module_id=module_id, module_prefix=module_prefix)
+            write_if_changed(staging / "source_reads.json",
+                             json.dumps(sources, indent=2, sort_keys=True) + "\n")
+            write_if_changed(staging / "source_reads_v2.c", emit_source_metadata(sources))
         # Count analyzed architectural variants, not the additional exact HLE
         # shims synthesized for runtime modes absent from the manifest.  Those
         # shims are required override ABI coverage, not newly discovered AOT
@@ -1374,6 +1418,8 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
             assert_closed(staging, display_dir=workspace.target)
         workspace.publish()
     finally:
+        if source_collector is not None:
+            source_collector.__exit__(None, None, None)
         workspace.cleanup()
         clear_decode_cache()
 

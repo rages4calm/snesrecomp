@@ -288,16 +288,35 @@ enum {
 void RtlSaveLoad(int cmd, int slot);
 void RtlApuLock();
 void RtlApuUnlock();
+/* Host audio delivery: drains the DSP's native 32040 Hz FIFO into the
+ * recomp-audio-core bridge, pulls `samples` stereo frames at the output rate,
+ * then mixes MSU-1 and mod audio overlays. Called from the device callback (or
+ * once per frame by a deviceless capture). Takes the APU lock. */
 void RtlRenderAudio(int16 *audio_buffer, int samples, int channels);
-/* Report the rate the host actually opened the audio device at, so the consumer
+/* Report the rate the host actually opened the audio device at, so delivery
  * can convert the SPC's native 32040 Hz onto it. MUST be called from host audio
  * init (before the device is unpaused) by any host whose rate is configurable —
- * omitting it silently assumes 32040 and consumes far too fast at any other
- * rate. Ignored for values outside 8000-192000. */
+ * omitting it silently assumes 32040. Ignored outside 8000-192000. */
 void RtlSetAudioOutputRate(int freq);
+/* The device rate set above (32040 until a host sets one). */
+double RtlAudioOutputRate(void);
+/* The host paces the guest at `scale` times its nominal frame rate (a display
+ * refresh lock: 60.000 / 60.0988 = 0.99836). The delivery bridge's fill servo
+ * absorbs a small change without a break in the sound; one past 0.25% rebuilds
+ * the bridge for the new rate, behind a fresh cushion. 1.0 (the default)
+ * changes nothing; values are clamped to 0.25..4. */
+void RtlAudioSetPaceScale(double scale);
+/* Restart delivery behind a fresh startup cushion (pause/menu/state change). */
+void RtlAudioResetDelivery(void);
+/* Natives queued for the device: the DSP FIFO plus the delivery bridge.
+ * Call with the APU lock held. */
+uint32_t RtlAudioQueuedNatives(void);
+/* recomp-audio-core delivery counters as one JSON object; returns its length. */
+int RtlAudioDeliveryStatsJson(char *out, size_t capacity);
 /* Notify the shared audio runner of host fast-forward state. Guest-frame SPC
- * synchronization is automatic inside RtlRunFrame; clients only supply the
- * presentation policy needed to discard stale PCM after fast-forward. */
+ * synchronization is automatic inside RtlRunFrame; while it is set, delivery
+ * keeps only the newest PCM that fits its cushion, so turbo leaves no stale
+ * latency behind. */
 void RtlAudioSetFastForward(bool active);
 /* Optional host backpressure. Register during host initialization (NULL disables).
  * From the producer thread, call RtlAudioWaitForConsumer after releasing the
@@ -316,6 +335,10 @@ void RtlReadSram();
  * (the previous file is left in place). */
 int RtlWriteSram(void);
 int RtlTryWriteSram(void);
+/* Called on the caller's thread before RtlTryWriteSram/RtlWriteSram/RtlReadSram
+ * touch the save file, and again after a read. The desktop host finishes its own
+ * background write there (sram_autosave.c), so one file never has two writers. */
+void RtlSetSramFileHook(void (*hook)(void));
 /* Publish an immutable SRAM image to an explicit file using the same durable
  * temporary-file/backup protocol. The caller creates its directory and keeps
  * the bytes alive until return. Does not read guest globals or save-root state;
@@ -362,6 +385,23 @@ void RtlSramFilePath(char *buf, size_t buflen);
 void RtlMigrateLegacySram(const char *legacy_title);
 bool RtlSaveSnapshot(const char *filename);
 bool RtlLoadSnapshot(const char *filename);
+/* Where a state load came from, for the desktop host's on_state_loaded
+ * (docs/TITLE_UI_HOOKS.md): a save slot number (>= 0), or one of these. */
+enum {
+  kRtlStateLoadFile = -1,     /* a state file by path (no slot noted) */
+  kRtlStateLoadRewind = -2,   /* the rewind ring */
+  kRtlStateLoadOther = -3,    /* another in-memory snapshot: a netplay peer's
+                               * state, a diagnostics replay checkpoint */
+};
+/* Name the source of the next RtlLoadSnapshot* call, whatever its outcome
+ * (that call takes the note). Unnoted: kRtlStateLoadFile for a path,
+ * kRtlStateLoadOther for memory. */
+void RtlNoteStateLoadSource(int source);
+/* Successful state loads so far, and the source of the last one. Rollback
+ * loads (run-ahead, netplay rollback) are not counted: they return to a
+ * moment the player already saw. */
+uint64_t RtlStateLoadCount(void);
+int RtlStateLoadSource(void);
 /* Opt-in native execution extension for title state callbacks. Save/load in
  * state_*_extra; apply in on_state_loaded, after generic post-load cleanup.
  * Version/size checked, pointer-free; intended for matching runtime builds. */
@@ -394,6 +434,9 @@ bool RtlLoadSnapshotFromMemory(const void *data, size_t size);
  * title's envelope is written without its CRC, and only
  * RtlLoadSnapshotFromMemoryLocal accepts it. Files, peers and anything else
  * that crosses the process boundary use the pair above. */
+/* The bytes RtlSaveSnapshot writes to a file (MSU-1 music position included),
+ * for one that is packed into something else. RtlLoadSnapshot reads them. */
+size_t RtlSaveSnapshotFileBytes(void *data, size_t capacity);
 size_t RtlSaveSnapshotToMemoryLocal(void *data, size_t capacity);
 bool RtlLoadSnapshotFromMemoryLocal(const void *data, size_t size);
 /* True only while a rollback restore invokes the game's load callbacks.
@@ -526,6 +569,8 @@ void RtlAudioRewindProducer(uint32_t cursor);
 #define RTL_MAX_PLAYERS 8
 
 void RtlSetPadState(int slot, uint16 buttons);
+/* Deliver opposing d-pad directions unfiltered (recorded input; also SNESRECOMP_RAW_DPAD=1). */
+void RtlSetRawDpad(bool raw);
 uint16 RtlGetPadState(int slot);
 void RtlSetPadConnected(int slot, int connected);
 int  RtlGetPadConnected(int slot);
@@ -535,8 +580,9 @@ int  RtlGetMultitap(int port);
 /* Seats reachable in the current configuration: 2, 5, or 8. */
 int  RtlPlayerCount(void);
 
-/* Master-clock APU timeline (see common_rtl.c); lead: master clocks from an
- * instruction's start to its port access. */
+/* Master-clock APU timeline (see common_rtl.c). On by default; on=false (or
+ * SNESRECOMP_APU_MASTER_CLOCK=0) selects the frame-quantized model. lead:
+ * master clocks from an instruction's start to its port access. */
 void RtlApuUseMasterClock(bool on, uint32_t lead);
 /* The master clock of a port access by the instruction starting at `start`,
  * `lead` clocks in: a host that places stalls (DRAM refresh) adds those that
@@ -544,6 +590,13 @@ void RtlApuUseMasterClock(bool on, uint32_t lead);
 typedef uint64_t (*RtlCpuAccessClockHook)(uint64_t start, uint32_t lead);
 void RtlSetCpuAccessClockHook(RtlCpuAccessClockHook hook);
 bool rtl_apu_master_clock(void);
+/* Native Pace (docs/NATIVE_PACE.md): while on, every CPU access to the APU
+ * ports is timed at master clock `at`, so CPU time spent in a hold is not SPC
+ * time. Only the beam frame driver calls it, and only inside one frame. */
+void rtl_apu_hold_clock(bool on, uint64_t at);
+/* Why Native Pace must stay off right now (netplay, rollback probe, the
+ * compiled-code oracle, the frame-quantized APU), or NULL. */
+const char *rtl_native_pace_blocked(void);
 void RtlApuWrite(uint16 adr, uint8 val);
 
 /* APU port write observers: called for every guest write to $2140-$217F

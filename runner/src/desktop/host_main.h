@@ -42,6 +42,7 @@
 #include "rom_identity.h"
 #include "hires_present.h"
 #include "frame_views.h"
+#include "present_preview.h"
 struct SnesWidescreenMod;
 
 #ifdef __cplusplus
@@ -60,6 +61,7 @@ struct RecompLauncherCSettings;
 struct SnesHdGpu;
 struct SnesHdGpuImage;
 struct SnesHdGpuStats;
+struct SnesMotionRecord;
 struct SDL_Window;
 union SDL_Event;
 
@@ -113,6 +115,19 @@ typedef struct SnesHostObservation {
   const struct SnesHdGpuStats *hd_gpu;
 } SnesHostObservation;
 
+struct SnesReport;
+typedef struct SnesProblemReportTitle {
+  /* Finishes "Send this one file to ...": a name and a place, in plain
+   * words. NULL: "the person who made this version". */
+  const char *send_to;
+  /* Adds the title's own facts (snes_report_add_text, problem_report.h). */
+  void (*extra)(struct SnesReport *report);
+  /* Replaces the last sentence of the "Report saved" page, which asks for
+   * the file to be sent privately. Up to about 200 characters. NULL keeps
+   * it. What the zip holds is always said before it. */
+  const char *note;
+} SnesProblemReportTitle;
+
 typedef struct SnesDesktopHostGame {
   /* ── Identity ─────────────────────────────────────────────────────────── */
   const char *display_name;      /* "Super Metroid" (report header, launcher) */
@@ -144,10 +159,8 @@ typedef struct SnesDesktopHostGame {
   int frame_width, frame_height;
   /* Use the runner's widened PPU field instead of a game-owned compositor. */
   int native_widescreen;
-  /* F7/F8 menus, with legacy slot 7/8 loads moved to F11/F12. */
-  int state_menu_hotkeys;
   int display_aspect_supported; /* expose the three SNES pixel-aspect choices */
-  int shader_supported;        /* expose GLSL presets (OpenGL presenter) */
+  int shader_supported;        /* expose GLSL presets (OpenGL; OpenGL ES 3 on Android) */
   int blur_borders_supported;  /* BLURRED BORDERS row (OpenGL presenter) */
 
   /* ── Hooks. Every one is optional. ────────────────────────────────────── */
@@ -248,9 +261,9 @@ typedef struct SnesDesktopHostGame {
   int num_known_sha1;
 
   /* Offer the launcher's rewind rows (on/off, buffer depth, interval) and
-   * persist them to config.ini [Rewind]. The runtime has always had rewind;
-   * without this there is no way for a player to configure it, and
-   * WriteConfigFile leaves any [Rewind] lines in the file untouched. The ring
+   * persist them to config.ini [Rewind]. The host honours [Rewind] Enabled,
+   * Depth and Interval with or without this; without it WriteConfigFile
+   * leaves any [Rewind] lines in the file untouched. The ring
    * holds whole-machine snapshots, so a port that wants it off out of the box
    * ships `[Rewind] Enabled = 0` in default_config_ini. */
   int rewind_settings;
@@ -298,6 +311,9 @@ typedef struct SnesDesktopHostGame {
    * Default both stick clicks; the player can capture another chord or clear it.
    * Zero retains the established Select+R behavior for existing consumers. */
   int editable_state_menu_controller;
+  /* Rewind key this title shipped before F8 ("R"), if it was not F12. An old
+   * config.ini that names it is moved to F8. NULL: none. */
+  const char *old_rewind_key;
   /* Compose 2*frame_w physical dots per row when the completed PPU field
    * contains hi-res lines. Geometry arguments retain their logical size;
    * the presenter, capture and OSD share the resulting physical surface.
@@ -382,6 +398,120 @@ typedef struct SnesDesktopHostGame {
    * own from on_machine_ready (between audio and achievements). Zero keeps
    * existing hosts exactly as they were. */
   int settings_menu;
+  /* Asked when the settings menu opens and on every menu pump. Nonzero keeps
+   * the audio device running while the menu is open, playing host streams
+   * only (mod_audio.h snes_mod_audio_play_stream: a jukebox, a preview).
+   * The guest stays frozen and its own audio is neither produced nor
+   * consumed: no S-DSP, MSU-1 or clip output, so the game resumes exactly
+   * as it would have. NULL (or zero) pauses the device, as before. */
+  int (*settings_menu_audio)(void);
+  /* Fast-forward (the Turbo hotkey, a script's `turbo on|off`, the host
+   * clearing it, a title speed in force) went on (1) or off (0). Called once per change on the main
+   * thread, at a frame boundary before the next frame runs, so the first
+   * fast frame already sees it. Presentation only: guest state must not
+   * depend on it. NULL: nothing is called. */
+  void (*turbo_changed)(int on);
+  /* Vsync-aligned decoupled presentation (docs/SMOOTH_MOTION.md). Asked
+   * only while presentation_hz decouples. Return nonzero to present with
+   * swap interval 1, once per display refresh, with draw_frame's alpha taken
+   * for the predicted scanout of that present (phase-locked to the host's
+   * own present-return times) instead of the dispatch time. A present that
+   * would land on a refresh that already has one waits instead. Turbo,
+   * unpaced, DisableFrameDelay, netplay, capture, dummy video and the
+   * software renderer keep the timer-paced decoupled path. NULL or zero:
+   * the timer-paced path at swap interval 0, exactly as before. */
+  int (*presentation_vsync)(void);
+
+  /* Optional synthesized input, ORed into the guest input word once per
+   * emulated frame, after the title actions and before the script, capture,
+   * debug-server and mod inputs, so replays, rewind and run-ahead record it
+   * like a real press. `human` is the word assembled so far (runner_input.h
+   * layout). Not called while paused or frozen under a panel, and never in a
+   * netplay session. NULL changes nothing. docs/TITLE_UI_HOOKS.md. */
+  uint32_t (*title_inputs)(uint32_t human);
+  /* Nonzero: the settings menu offers COLOUR FILTER and FILTER STRENGTH
+   * ([Graphics] ColorFilter / ColorFilterStrength). The filter itself is
+   * applied for every title that selects one (config, SNESRECOMP_COLOR_FILTER
+   * or snes_color_lut_set_vision); default none is byte-identical. */
+  int color_filter_supported;
+  /* A save state was loaded: a numbered or quick slot (hotkey, savestate
+   * menu, script, Lua, debug server), a state file (--load-state,
+   * --resume-state, Lua savestate.load(path)), a rewind commit, or a state
+   * a netplay session applied. `source` is the slot number (>= 0, quick slot
+   * SNES_SAVESTATE_QUICK_SLOT) or kRtlStateLoadFile / kRtlStateLoadRewind /
+   * kRtlStateLoadOther (common_rtl.h). Called on the main thread right after
+   * the host's on_reset for that load, before the next frame runs (a state a
+   * netplay session applied: at the start of the next main-loop pass).
+   * Several loads between two calls are reported once, with the last
+   * source. Not called for a reset,
+   * a closed overlay, or the rollbacks run-ahead and netplay make internally.
+   * NULL: nothing is called. docs/TITLE_UI_HOOKS.md. */
+  void (*on_state_loaded)(int source);
+
+
+  /* Smooth motion record (docs/SMOOTH_MOTION.md, E1). Asked before each
+   * shown field (the one CaptureSimulationFrame draws, run-ahead's speculated
+   * picture included). While it returns nonzero the host keeps the last
+   * three shown fields as immutable records (snes_motion.h) that the title's
+   * draw_frame can draw again with SnesMotionRender, and drops them on every
+   * on_reset. Presentation only: recording never changes guest state. NULL
+   * or zero records nothing and costs nothing. */
+  int (*motion_record)(void);
+  /* Bytes of title data per record (record->game), zeroed per record. */
+  size_t motion_game_bytes;
+  /* After a shown field is recorded, before end_sim_frame: fill
+   * record->game (camera, object table, map id). The record may be refused
+   * (record->refused); the title may still note why. Guest memory may be
+   * read, never written. */
+  void (*motion_capture)(struct SnesMotionRecord *record);
+
+  /* A k-times presentation surface (docs/SMOOTH_MOTION.md, E4), so a
+   * sub-pixel in-between is not rounded away. Asked before each present:
+   * return k, 1..4 (anything else is 1). Above 1 the host presents a surface
+   * of frame_w * k by frame_h * k and calls draw_frame_scaled to fill it; the
+   * presenter scales it like the frame itself (same aspect, integer scaling
+   * and compute_viewport), and the OSD, colour filter, screenshots and frame
+   * dumps work on it at that size. Hi-res fields, an enhanced renderer's
+   * field and a chosen display shader keep k = 1; HD Mode 7 is not drawn
+   * while k > 1. Keep k steady while it is wanted: every change of size
+   * reallocates the presenter's texture. NULL: k = 1. */
+  int (*present_scale)(int frame_w, int frame_h);
+  /* Fill frame_w * scale by frame_h * scale ARGB pixels (frame_w, frame_h
+   * are the logical frame). Return 0 to have the host draw the frame at 1x
+   * (draw_frame or the PPU field) and enlarge it by pixel repetition. */
+  int (*draw_frame_scaled)(uint8_t *dst, size_t pitch, const uint8_t *field,
+                           int frame_w, int frame_h, int scale, double alpha);
+
+  /* Nonzero: on the OpenGL presenter, host panels (settings, save states,
+   * rewind), title panels (snes_overlay_panel.h) and the title HUD
+   * (snes_hud.h) are drawn after the shader chain, nearest and unfiltered,
+   * over the frozen or live picture that still goes through it. Zero keeps
+   * them composited into the picture before the shader, as before; a title
+   * panel can still opt in alone (SnesOverlayPanel.after_shader). The SDL
+   * presenter always composites. docs/TITLE_UI_HOOKS.md. */
+  int ui_after_shader;
+
+  /* Nonzero: the settings menu previews. While a row marked `previewable`
+   * (SHADER, SMOOTHING, COLOUR FILTER, FILTER STRENGTH, and any title row
+   * that sets it) is selected, the menu shrinks to a strip at the bottom and,
+   * on the OpenGL presenter, the frozen picture above is split: left of the
+   * middle as it looked when the menu opened, right of it with the current
+   * values. On the SDL presenters only the strip changes. Zero keeps every
+   * menu as it was. docs/SETTINGS_MENU.md, "Previewable rows". */
+  int settings_preview;
+  /* Nonzero: the settings menu offers SMOOTHING ([Graphics] LinearFiltering,
+   * snesrecomp_desktop_set_smoothing). */
+  int smoothing_supported;
+  /* Non-NULL: "Report a problem" (docs/PROBLEM_REPORTS.md). A row in the
+   * settings menu and [KeyMap] ReportProblem (default F9) write one zip with
+   * a save state, the last seconds of play and a note, for the player to
+   * send. The host keeps those seconds in memory while [General]
+   * ProblemReports is on, as it is by default. NULL costs nothing. */
+  const struct SnesProblemReportTitle *problem_report;
+  /* The settings menu's Controls page (controls_panel.h): every key and
+   * controller button, changed inside the game. NULL: the page with the
+   * button's own names, which is what most titles want. */
+  const struct SnesControlsTitle *controls;
 } SnesDesktopHostGame;
 
 /* The whole program. Returns the process exit code. */
@@ -402,6 +532,96 @@ void snesrecomp_desktop_set_new_renderer(int enabled);
 /* Ask the host to reset its pacing clock at the next opportunity (a title
  * that just changed its presentation settings). */
 void snesrecomp_desktop_request_clock_reset(void);
+
+/* Held-Turbo speed for this session: 0 = as fast as possible (the default),
+ * 2..16 = paced at that many times the guest's rate (2x = 120.2 Hz NTSC).
+ * Starts from config.ini [General] TurboSpeed; this does not write the file.
+ * Returns 0 and changes nothing for any other value. Unpaced runs
+ * (--unpaced, DisableFrameDelay = 1), capture and netplay are never capped. */
+int snesrecomp_desktop_set_turbo_speed(int multiplier);
+int snesrecomp_desktop_turbo_speed(void);
+
+/* A speed-up the title asks for itself, apart from the player's Turbo
+ * (docs/FRAME_PACING.md, "Title speed"): 0 or 1 = normal, 2..16 = that many
+ * times the guest's rate. Main thread, at any frame boundary; in force from
+ * the next frame. Never written to config.ini, and unrelated to TurboSpeed.
+ * While the player holds Turbo, Turbo decides. A console reset or a loaded
+ * save state clears it before on_reset. Netplay, capture and unpaced runs
+ * (--unpaced, DisableFrameDelay = 1) ignore it. Returns 0 and changes nothing
+ * for any other value. The second call returns what was asked for, 0 = normal. */
+int snesrecomp_desktop_set_title_speed(int multiplier);
+int snesrecomp_desktop_title_speed(void);
+
+/* A title's own config.ini keys, set and persisted at once through the
+ * engine's writer (comments and unknown lines kept), on the main thread.
+ * The key is applied to the live configuration first, as the parser would:
+ * a title binding (ConfigSetBindings) or an engine key ([General]
+ * TurboSpeed, [Graphics] ColorFilter, ...) takes effect now and stays what
+ * the host writes later; an engine key or value the engine does not accept
+ * is refused. [KeyMap], [GamepadMap] and [Controller.<guid>] are refused.
+ * Names may not hold '#', '[', ']' or line breaks (keys not '='), values not
+ * '#', line breaks or surrounding blanks. Returns 1 when written, 0 when
+ * refused (nothing changed), -1 when applied but config.ini could not be
+ * written. docs/TITLE_UI_HOOKS.md. */
+int snesrecomp_desktop_config_set(const char *section, const char *key, const char *value);
+/* The current value: live for a key the host writes or a title binding,
+ * else as config.ini (then config.local.ini) has it. Returns 1 if found,
+ * with `out` holding it (truncated to `cap`), 0 if not. */
+int snesrecomp_desktop_config_get(const char *section, const char *key, char *out, size_t cap);
+
+/* Map a pointer position in window coordinates (SDL mouse event x/y) onto
+ * the logical field: 0..snesrecomp_desktop_frame_width()-1 by
+ * 0..snesrecomp_desktop_frame_height()-1, widescreen columns included and
+ * hi-res dot density divided out. Uses the picture rectangle the active
+ * presenter (OpenGL or SDL_Renderer) drew the last frame into, including the
+ * title's compute_viewport and integer scaling. Returns 0 (outputs untouched)
+ * when the pointer is outside the picture or nothing was presented yet;
+ * either output may be NULL. docs/TITLE_UI_HOOKS.md. */
+int snesrecomp_desktop_pointer_to_field(float wx, float wy, int *fx, int *fy);
+
+/* The OS pointer over the focused game window. Hidden is today's policy and
+ * the default: hidden over the game, shown while a host panel is open or the
+ * window lacks focus. Visible always shows it. OverPicture shows it while it
+ * is over the picture and hides it over the bars. Panels and unfocused
+ * windows always show it, whatever the mode. Unknown values mean Hidden. */
+enum {
+  kSnesPointer_Hidden = 0,
+  kSnesPointer_Visible = 1,
+  kSnesPointer_OverPicture = 2,
+};
+void snesrecomp_desktop_set_pointer_mode(int mode);
+int snesrecomp_desktop_pointer_mode(void);
+
+/* Split before/after preview over the frozen game (present_preview.h):
+ * baseline left of the divider, live settings right of it, on the OpenGL
+ * presenter. Call with .baseline = 1 when your menu or panel opens, then
+ * .active = 1 while a previewable row is selected. NULL ends it and frees
+ * the baseline; the host also ends it when the settings menu or a title
+ * panel closes. Returns 1 on the OpenGL presenter, 0 elsewhere (the call
+ * does nothing there). docs/TITLE_UI_HOOKS.md, "Split preview". */
+int snesrecomp_desktop_set_preview(const SnesPresentPreview *preview);
+
+/* Presenter settings for a title's own rows, applied at once: the host's
+ * g_config is updated and the presenter rebuilt (a preset is compiled now),
+ * the way the host's own SHADER row does it. Under a split preview only the
+ * live side changes; the baseline keeps what it was taken with. Without
+ * kSnesDesktopSet_Save nothing asks for config.ini to be written (a later
+ * write for another reason still writes the live value); with it the value
+ * is written as the host's own rows are (when the menu closes, at exit).
+ * Main thread. docs/TITLE_UI_HOOKS.md, "Presenter settings". */
+enum { kSnesDesktopSet_Save = 1u };
+/* A .glslp or .slangp path (relative paths as in config.ini), or NULL / ""
+ * for none; the host copies it. Returns 1 when the running presenter applies
+ * it, 0 when it was stored but needs the OpenGL presenter (the SDL ones run
+ * no shader; it applies at the next start on OpenGL), -1 when refused (a
+ * path of 1024 bytes or more; nothing changed). */
+int snesrecomp_desktop_set_shader(const char *preset, unsigned flags);
+/* The preset in effect, NULL for none. Valid until the next change. */
+const char *snesrecomp_desktop_shader(void);
+/* Linear filtering ("smoothing") of the picture: 0 nearest, nonzero linear.
+ * Returns 1. */
+int snesrecomp_desktop_set_smoothing(int linear, unsigned flags);
+int snesrecomp_desktop_smoothing(void);
 
 #ifdef __cplusplus
 }

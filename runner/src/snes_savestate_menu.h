@@ -63,6 +63,10 @@ int  snes_savestate_menu_poll_open(uint32_t inputs);
 /* Open on a host-owned shortcut edge. Prime actual held navigation buttons,
  * so the opening chord cannot also load/save/close a slot. */
 int  snes_savestate_menu_open(uint32_t inputs);
+/* Buttons that are down as the menu opens, from the device rather than from a
+ * word the host has already masked. None of them is a press in the menu until
+ * it is let go. Nothing while the menu is closed. */
+void snes_savestate_menu_note_held(uint32_t inputs);
 
 /* Gamepad navigation while open: Up/Down pick a slot (with key repeat),
  * A loads, X saves, B closes. ticks_ms is a free-running millisecond clock. */
@@ -71,6 +75,10 @@ void snes_savestate_menu_poll_nav(uint32_t inputs, uint32_t ticks_ms);
 /* Keyboard navigation while open. key is an SDL keycode; repeat is nonzero
  * for auto-repeat events, which are ignored. */
 void snes_savestate_menu_handle_key(int key, int repeat);
+/* The footer's keys (arrows, X load, S save) for a key press the input word
+ * does not carry: player 1 plays on a pad, or bound its buttons elsewhere.
+ * Never call it for a key that is one of player 1's buttons. */
+void snes_savestate_menu_handle_nav_key(int key, int repeat);
 
 void snes_savestate_menu_close(void);
 
@@ -88,6 +96,15 @@ void snes_savestate_menu_note_slot_saved(int slot);
  * matching composed preview. Does not run the guest; failed saves keep the
  * prior preview. Internal/rollback snapshots continue to use RtlSaveSnapshot. */
 int snes_savestate_menu_write_slot(int slot);
+
+/* Save or load a slot for a player's shortcut, outside the menu, and say on
+ * screen how it went: "Slot 01 saved" / "loaded" / "empty" / "save failed" /
+ * "load failed". For scripts and automatic saves use the silent
+ * snes_savestate_menu_write_slot() and RtlSaveLoad() instead.
+ * Save returns 1 when the file was written. Load returns 1 when loaded, 0 when
+ * the slot is empty (the machine was not touched) and -1 when it failed. */
+int snes_savestate_menu_shortcut_save(int slot);
+int snes_savestate_menu_shortcut_load(int slot);
 
 /* Center a 4:3 panel in physical display pixels. */
 void snes_savestate_menu_viewport(int width, int height,

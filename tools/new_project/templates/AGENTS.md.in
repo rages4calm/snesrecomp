@@ -18,6 +18,12 @@ running and the order of porting work.
   setting while `RtlSpeculativeFrame()` is true. Run-ahead runs extra frames
   through those hooks and rewinds only the machine.
 
+## What the framework offers
+
+Before writing a tool, a widescreen helper or a host feature for this port,
+check [What this fork adds](snesrecomp/README.md#what-this-fork-adds). It lists
+each feature and tool with its guide, and which ones a new port already has on.
+
 ## Gates and scripted test runs
 
 Before writing or running a headless gate, or any batch of scripted runs,

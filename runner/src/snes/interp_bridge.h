@@ -214,6 +214,8 @@ typedef struct InterpIdleFfStats {
     uint64_t cycles;           /* their CPU cycles (also in g_cpu.cycles) */
     uint64_t master_clocks;    /* their master clocks, refresh included */
     uint64_t model_mismatches; /* table cost != interpreted cost: not skipped */
+    uint64_t scan_skips;       /* of `skips`, scan loops' (docs/IDLE_POLL.md) */
+    uint64_t scan_passes;      /* of `iterations`, scan loops' passes */
 } InterpIdleFfStats;
 void interp_bridge_idle_ff_stats(InterpIdleFfStats *out);
 /* Tests only: iterations of room kept before the limit (default 1). */
@@ -233,6 +235,10 @@ extern void (*g_interp_bridge_oracle_collect)(uint32_t key);
 uint32_t interp_bridge_oracle_key(const CpuState *cpu, uint32_t target);  /* pc24 << 3 | E M X */
 void interp_bridge_oracle_interp_only(int on);
 void interp_bridge_oracle_exclude(uint32_t key);
+/* While on, only the listed variants bounce compiled (SNESRECOMP_FUNCDIFF);
+ * the candidate hook sees every call that has a compiled variant. */
+void interp_bridge_oracle_allow(const uint32_t *keys, unsigned n, int on);
+extern void (*g_interp_bridge_oracle_candidate)(uint32_t key);
 int interp_bridge_oracle_paused(void);           /* compiled bodies paused for resume */
 void *interp_bridge_oracle_keep(void);           /* malloc'd; free() it */
 void interp_bridge_oracle_restore(const void *keep);
@@ -292,6 +298,11 @@ size_t interp_bridge_rb_state_size(void);
 bool   interp_bridge_rb_state_valid(const void *in, size_t size);
 void   interp_bridge_rb_state_save(void *out);
 void   interp_bridge_rb_state_load(const void *in);
+/* How many times interp_bridge_rb_state_load has run: every machine-state load
+ * (save slot, rewind, run-ahead and netplay rollbacks). g_cpu.cycles goes back
+ * with a load, so a consumer that tells executions apart by that counter
+ * (mod_hook.c) also compares this. Never saved or restored. */
+extern uint32_t g_interp_bridge_state_loads;
 
 /*
  * Host state for a rollback that returns to the snapshot it just took, in
@@ -368,10 +379,6 @@ void interp_bridge_set_irq_deadline(uint64_t (*next_latch)(void));
  * driver that delivers one calls interp_bridge_irq_poll_reset. */
 uint8 interp_bridge_irq_poll_i(const CpuState *cpu);
 void interp_bridge_irq_poll_reset(void);
-/* The delayed poll is part of the hardware interrupt rules and applies only
- * on the master-clock timeline (RtlApuUseMasterClock sets it), or when
- * SNESRECOMP_BEAM_EXACT says so. Off, the poll uses the live I. */
-void interp_bridge_set_irq_poll_delay(bool on);
 
 /* True only while a paired AOT bounce is executing inside an auto-quiescent
  * scheduler whose current frame deadline has been reached. Long,
@@ -457,15 +464,20 @@ typedef struct {
      *                               (docs/IDLE_POLL.md), table wait loops
      *                               fast-forwarded (same doc, "Table
      *                               loops") and a synthesized wait loop;
-     *   native_cycles               cpu_cycles - interp - replayed (compiled);
+     *   native_cycles               physical_cpu_cycles - interp - replayed (compiled remainder);
      *   native_resumes              compiled resumes taken from a record. */
     uint64_t interp_insns, interp_cycles, cpu_cycles, master_cycles;
     uint64_t scpu_replayed_cycles, native_cycles, native_resumes;
+    uint64_t physical_cpu_cycles, accounted_cpu_cycles, cycle_rounding_excess;
+    uint64_t clock_rebases, untracked_clock_rebases;
     /* SA-1 core's interpreted opcodes/cycles, on the SA-1 clock. */
     uint64_t sa1_interp_insns, sa1_interp_cycles;
     int frame;
-    double interp_cycle_pct, aot_cycle_pct;
+    double interp_cycle_pct, aot_cycle_pct, idle_cycle_pct;
 } InterpExecutionShare;
+/* Call before replacing a guest clock, then rebase immediately after. */
+void InterpExecutionObserveCpu(void);
+void InterpExecutionRebaseCpu(void);
 void InterpExecutionShareGet(InterpExecutionShare *out);
 /* Post-mortem section "execution_share", with the trailing comma the other
  * dump_*_json sections use. */

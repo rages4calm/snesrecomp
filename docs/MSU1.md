@@ -31,6 +31,28 @@ APU mutex through `RtlApuLock`. `msu1_mix()` runs inside
 `RtlRenderAudio()` while that mutex is already held, so it deliberately does
 not acquire it a second time.
 
+Track files are opened and read by a reader thread, which keeps about three
+seconds ready in memory. The audio callback only takes from there, so a slow or
+sleeping disk, a virus scanner or a synced folder stalls neither the sound nor
+the game (which waits for the APU mutex at every APU port access):
+
+- `$2005` answers at once from a look at the directory, without opening the file:
+  the error bit is right on the next read of `$2000`, so a game can probe all its
+  tracks at start. A file that is there but cannot be opened sets the bit a moment
+  later. A file under 12 bytes counts as missing.
+- `$2007` may start the track right away and the play bit shows. What is not read
+  yet is silence and does not move the position: the music starts late, it never
+  skips.
+- The position in bookmarks and save states is the position heard, not the one
+  read ahead.
+- The data port (`$2001`) needs its byte immediately, so there the game still
+  waits for the disk, but the sound does not.
+
+The shared desktop host turns this on when it opens a sound device. A title with
+its own host calls `msu1_set_background_reads(true)` at the same point. Without
+it, and in capture mode, tracks are read in the caller, so a recording is
+repeatable.
+
 ### Timing and resampling
 
 The runner renders one 60 Hz audio block at a time. MSU-1 therefore consumes
@@ -38,23 +60,30 @@ The runner renders one 60 Hz audio block at a time. MSU-1 therefore consumes
 the host block size. This keeps PCM playback on the same block clock as the
 S-DSP while allowing different host output rates.
 
-## Automatic enable
+## Enable selection
 
-With `SNESRECOMP_MSU1` unset and no pack selected in the mod catalog, the
-runner looks for `<rom base name>.msu` beside the ROM (for example
-`game.sfc` -> `game.msu`). If it exists, MSU-1 is enabled with that base, so
-`game-<N>.pcm` tracks and the data file are found with no configuration. The
-precedence is:
+Select an MSU pack through the Mods catalog. A file beside the ROM does not
+override a saved Off choice. Developer environment selections remain supported:
 
-1. `SNESRECOMP_MSU1=0|off|false|no|none`: disabled, no auto-detect.
+1. `SNESRECOMP_MSU1=0|off|false|no|none`: disabled.
 2. A selected pack (the catalog resource `snes.msu1.pack`) or an explicit
    `SNESRECOMP_MSU1=<path>`: that base, never the ROM's.
 3. `SNESRECOMP_MSU1=1|on|auto`: enabled, base from the ROM name, no `.msu`
    needed (PCM-only packs).
-4. Unset: enabled only if `<rom base name>.msu` exists.
+4. Unset with no selected pack: disabled.
 
 The mod runtime clears `SNESRECOMP_MSU1` at commit only when it set it itself
 for a pack that has since been deselected; a value the user exported survives.
+
+## Packs driven by the host
+
+A port can play a pack from its own code (`msu1_write` in a mod hook) for a
+game that has no MSU-1 driver. Such a game may read `$2000-$2007` as open bus
+and get the chip's registers instead: Breath of Fire II decodes 40 bytes of
+one map differently that way. Call `msu1_set_guest_port(false)` once at start.
+The guest then sees open bus there and its writes are ignored, while the
+host's own calls, the mix and save states work as before. The default is on,
+for games patched with a driver.
 
 ## Save states
 
@@ -63,15 +92,14 @@ optional trailer when MSU-1 is on: the 64-byte image described in `msu1.h`
 (status busy bits, data seek latch and read position, track, volume,
 play/repeat flags, error flag and the playback sample position), then its
 length and the tag `MSUT`. It sits after the game's own chunk, so the RTLS
-version stays 15 and earlier states load unchanged. Loading reopens the data
+version follows the current build. Loading reopens the data
 file and track and seeks to the saved position; a missing track shows the
 hardware's audio-error status with playback stopped. A state without the
 trailer stops MSU-1 playback.
 
 ## Default-off behavior
 
-With `SNESRECOMP_MSU1` unset, no `<rom base name>.msu` beside the ROM and no
-game-side launcher selection:
+With `SNESRECOMP_MSU1` unset and no selected pack:
 
 - `msu1_enabled()` is false;
 - reads from the MSU-1 range retain the runner's previous open-bus value of

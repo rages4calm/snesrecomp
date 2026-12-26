@@ -23,12 +23,15 @@ int main(void) {
   assert(RtlTryWriteSram());expect("sram-test/save.srm",1);
   memset(bytes,2,4);assert(RtlTryWriteSram());
   expect("sram-test/save.srm",2);expect("sram-test/save.srm.bak",1);
-  MKDIR("sram-test/save.srm.tmp");memset(bytes,3,4);
-  assert(!RtlTryWriteSram());expect("sram-test/save.srm",2);expect("sram-test/save.srm.bak",1);
+  /* Unchanged bytes keep the backup one revision behind. */
+  assert(RtlTryWriteSram());expect("sram-test/save.srm.bak",1);
+  /* A backup that cannot be replaced (a directory in its place) fails the write. */
+  remove("sram-test/save.srm.bak");MKDIR("sram-test/save.srm.bak");memset(bytes,3,4);
+  assert(!RtlTryWriteSram());expect("sram-test/save.srm",2);
   /* The public writer must report failure and preserve the last good save,
    * never bypass failed atomic publication with a direct overwrite. */
-  assert(!RtlWriteSram());expect("sram-test/save.srm",2);expect("sram-test/save.srm.bak",1);
-  RMDIR("sram-test/save.srm.tmp");
+  assert(!RtlWriteSram());expect("sram-test/save.srm",2);
+  RMDIR("sram-test/save.srm.bak");
   assert(RtlWriteSram());expect("sram-test/save.srm",3);expect("sram-test/save.srm.bak",2);
   /* The explicit writer cannot follow a changed global root or live SRAM.
    * Its immutable caller image and file path are the complete write inputs. */
@@ -40,14 +43,14 @@ int main(void) {
   memset(image,8,4);
   assert(RtlWriteSramImage("image-test/save.srm",image,sizeof(image)));
   expect("image-test/save.srm",8);expect("image-test/save.srm.bak",9);
-  MKDIR("image-test/save.srm.tmp");
+  remove("image-test/save.srm.bak");MKDIR("image-test/save.srm.bak");
   memset(image,7,4);
   assert(!RtlWriteSramImage("image-test/save.srm",image,sizeof(image)));
-  expect("image-test/save.srm",8);expect("image-test/save.srm.bak",9);
+  expect("image-test/save.srm",8);
   assert(!RtlWriteSramImage(NULL,image,sizeof(image)));
   assert(!RtlWriteSramImage("image-test/save.srm",NULL,4));
   expect("image-test/save.srm",8);
-  RMDIR("image-test/save.srm.tmp");
+  RMDIR("image-test/save.srm.bak");
   remove("image-test/save.srm");remove("image-test/save.srm.bak");RMDIR("image-test");
   remove("sram-test/save.srm");remove("sram-test/save.srm.bak");RMDIR("sram-test");
   puts("SRAM publication, backup and failed-write preservation passed");return 0;

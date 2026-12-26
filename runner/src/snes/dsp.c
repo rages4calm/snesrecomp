@@ -164,25 +164,44 @@ typedef struct DspOutputFilter {
   uint8_t ram[0x10000];
   uint8_t voices;
   bool suspended;
+  int owner;  /* guest SPC RAM byte of driver-owned voices, or -1 */
 } DspOutputFilter;
 
-bool dsp_set_output_voices(Dsp *dsp, uint8_t voices) {
+/* Routing is in effect (fixed voices other than all, or a driver byte). */
+static bool filter_routes(const DspOutputFilter *filter) {
+  return filter && !filter->suspended && (filter->voices != 0xff || filter->owner >= 0);
+}
+/* The voices audible for the sample being produced now. */
+static uint8_t filter_voices(const Dsp *dsp, const DspOutputFilter *filter) {
+  uint8_t voices = filter->voices;
+  if (filter->owner >= 0 && dsp->apu_ram) voices |= dsp->apu_ram[filter->owner];
+  return voices;
+}
+
+bool dsp_set_output_voices_owned(Dsp *dsp, uint8_t voices, int owner_address) {
   if (!dsp) return false;
+  if (owner_address < 0 || owner_address > 0xffff) owner_address = -1;
   DspOutputFilter *filter = dsp->output_filter;
-  if (!filter && voices == 0xff) return true;
+  if (!filter && voices == 0xff && owner_address < 0) return true;
   if (!filter) {
     filter = calloc(1, sizeof(*filter));
     if (!filter) return false;
     dsp->output_filter = filter;
     filter->voices = 0xff;
+    filter->owner = -1;
   }
-  if (filter->voices != voices) {
+  if (filter->voices != voices || filter->owner != owner_address) {
     memset(&filter->mirror, 0, sizeof(filter->mirror));
     memset(filter->ram, 0, sizeof(filter->ram));
     filter->mirror.apu_ram = filter->ram;
     filter->voices = voices;
+    filter->owner = owner_address;
   }
   return true;
+}
+
+bool dsp_set_output_voices(Dsp *dsp, uint8_t voices) {
+  return dsp_set_output_voices_owned(dsp, voices, -1);
 }
 
 void dsp_suspend_output_filter(Dsp *dsp, bool suspended) {
@@ -192,8 +211,8 @@ void dsp_suspend_output_filter(Dsp *dsp, bool suspended) {
 
 Dsp* dsp_clock_output_filter(Dsp *dsp, uint8_t *voices) {
   DspOutputFilter *filter = dsp->output_filter;
-  if (!filter || filter->voices == 0xff || filter->suspended) return NULL;
-  *voices = filter->voices;
+  if (!filter_routes(filter)) return NULL;
+  *voices = filter_voices(dsp, filter);
   memcpy(filter->mirror.clk.regs, dsp->clk.regs, sizeof(dsp->clk.regs));
   filter->mirror.clk.eon = dsp->clk.eon;
   return &filter->mirror;
@@ -201,7 +220,8 @@ Dsp* dsp_clock_output_filter(Dsp *dsp, uint8_t *voices) {
 
 static void output_voices(Dsp *dsp, int *left, int *right) {
   DspOutputFilter *filter = dsp->output_filter;
-  if (!filter || filter->voices == 0xff || filter->suspended) return;
+  if (!filter_routes(filter)) return;
+  const uint8_t voices = filter_voices(dsp, filter);
   Dsp *mirror = &filter->mirror;
   /* FIR sample history follows firValues; preserve it while importing the
    * canonical cursor, coefficients and complete current voice outputs. */
@@ -209,7 +229,7 @@ static void output_voices(Dsp *dsp, int *left, int *right) {
   int l = 0, r = 0, echoL = 0, echoR = 0;
   for (unsigned i = 0; i < 8; ++i) {
     DspChannel *channel = &mirror->channel[i];
-    if (!(filter->voices & (1u << i))) channel->sampleOut = 0;
+    if (!(voices & (1u << i))) channel->sampleOut = 0;
     int left = (channel->sampleOut * channel->volumeL) >> 6;
     int right = (channel->sampleOut * channel->volumeR) >> 6;
     l += left;
@@ -253,8 +273,9 @@ void dsp_reset(Dsp* dsp) {
   DspOutputFilter *filter = dsp->output_filter;
   if (filter) {
     uint8_t voices = filter->voices;
+    int owner = filter->owner;
     filter->voices = (uint8_t)~voices;
-    (void)dsp_set_output_voices(dsp, voices);
+    (void)dsp_set_output_voices_owned(dsp, voices, owner);
   }
   memset(dsp->ram, 0, sizeof(dsp->ram));
   dsp->ram[0x7c] = 0xff; // set ENDx
@@ -474,7 +495,7 @@ void dsp_cycle(Dsp* dsp) {
   output_voices(dsp, &routedL, &routedR);
   dsp_handleEcho(dsp, &totalL, &totalR, true, echoL, echoR);
   DspOutputFilter *filter = dsp->output_filter;
-  if (filter && filter->voices != 0xff && !filter->suspended) { totalL = routedL; totalR = routedR; }
+  if (filter_routes(filter)) { totalL = routedL; totalR = routedR; }
   if(dsp->mute) {
     totalL = 0;
     totalR = 0;
@@ -493,8 +514,9 @@ void dsp_cycle(Dsp* dsp) {
       dsp->sampleBuffer[w * 2 + 1] = totalR;
       dsp->sampleWrite++;
     }
-    audio_trace_on_sample((int16_t)totalL, (int16_t)totalR, dropped,
-                          dropped ? fill : fill + 1);
+    if (!dsp->noAudioTrace)
+      audio_trace_on_sample((int16_t)totalL, (int16_t)totalR, dropped,
+                            dropped ? fill : fill + 1);
   }
   dsp->evenCycle = !dsp->evenCycle;
   dsp_commitFallback(dsp);
@@ -529,7 +551,7 @@ static void dsp_handleEcho(Dsp* dsp, int* outputL, int* outputR, bool audit,
   sumL &= ~1;
   sumR &= ~1;
 #if SNESRECOMP_DSP_FORENSICS
-  if (audit) dsp_shadow_verify_echo(dsp->firBufferL, dsp->firBufferR, dsp->firValues,
+  if (audit && !dsp->noAudioTrace) dsp_shadow_verify_echo(dsp->firBufferL, dsp->firBufferR, dsp->firValues,
                          dsp->firBufferIndex, sumL, sumR);
 #else
   (void)audit;
@@ -597,6 +619,7 @@ static bool dsp_rateFires(const Dsp* dsp, int period) {
  * 0 restores immediate key-on playback. */
 static int dsp_endxAt(void) {
   static int at = -2;
+  /* SNESRECOMP_DSP_ENDX_AT=<n>: sample index within the end block at which the voice's ENDX bit is set (default 4); -1 sets it when the next block starts. */
   if (at == -2) { const char *e = getenv("SNESRECOMP_DSP_ENDX_AT"); at = e ? atoi(e) : 4; }
   /* The decoder works 4 samples at a time, 8 ahead of playback: it finishes
    * an end block when playback reaches its sample 4. -1: when the next block
@@ -846,7 +869,7 @@ static void dsp_decodeBrr(Dsp* dsp, int ch) {
   dsp_decodeBrrTail(dsp, (unsigned)ch, block, 0, header);
   dsp->channel[ch].decodeOffset = (uint16_t)(block + 9);
 #if SNESRECOMP_DSP_FORENSICS
-  dsp_shadow_verify_brr(dsp->apu_ram, _brr_blk, _brr_old, _brr_older,
+  if (!dsp->noAudioTrace) dsp_shadow_verify_brr(dsp->apu_ram, _brr_blk, _brr_old, _brr_older,
                         &dsp->channel[ch].decodeBuffer[3]);
 #endif
 }
@@ -903,7 +926,7 @@ void dsp_write(Dsp* dsp, uint8_t adr, uint8_t val) {
   /* Native writes maintain its canonical controls. The clock state is
    * imported only on a miss, then receives every subsequent register write. */
   const uint8_t written = val;
-  audio_trace_on_reg_write(adr, val);
+  if (!dsp->noAudioTrace) audio_trace_on_reg_write(adr, val);
   int ch = adr >> 4;
   switch(adr) {
     case 0x00: case 0x10: case 0x20: case 0x30: case 0x40: case 0x50: case 0x60: case 0x70: {
@@ -1048,7 +1071,8 @@ void dsp_advance(Dsp* dsp, uint32_t natives) {
   if (natives == 0) return;
   uint32_t base = dsp->sampleRead;
   dsp->sampleRead += natives;
-  audio_trace_on_consume(base, natives, dsp->sampleWrite - dsp->sampleRead);
+  if (!dsp->noAudioTrace)
+    audio_trace_on_consume(base, natives, dsp->sampleWrite - dsp->sampleRead);
 }
 
 uint32_t dsp_getSamples(Dsp* dsp, int16_t* sampleData, int frames) {
@@ -1066,7 +1090,8 @@ uint32_t dsp_getSamples(Dsp* dsp, int16_t* sampleData, int frames) {
   }
   if (n != 0) {
     dsp->sampleRead += n;
-    audio_trace_on_consume(base, n, dsp->sampleWrite - dsp->sampleRead);
+    if (!dsp->noAudioTrace)
+      audio_trace_on_consume(base, n, dsp->sampleWrite - dsp->sampleRead);
   }
   return n;
 }

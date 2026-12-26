@@ -29,10 +29,16 @@ def test_rejected_snapshot_preserves_machine_and_host(tmp_path):
     parts.append(function(replay, 'SnesReplaySessionStateLoaded('))
     for file, name in [('cpu','cpu'),('apu','apu'),('dsp','dsp'),('spc','spc'),('dma','dma'),('ppu','ppu')]:
         parts.append(function((RUNTIME / f'snes/{file}.c').read_text(encoding='utf-8'), f'{name}_saveload('))
+    # The production Super FX progress validator guards the snapshot walk.
+    parts.append(function((RUNTIME / 'snes/superfx.c').read_text(encoding='utf-8'),
+                          'bool superfx_semantic_progress_valid('))
     dsp = (RUNTIME / 'snes/dsp.c').read_text(encoding='utf-8')
     for name in ('dsp_output_ring_save(', 'dsp_output_ring_restore('):
         parts.append(function(dsp, name))
+    ppu = (RUNTIME / 'snes/ppu.c').read_text(encoding='utf-8')
+    parts.append(ppu[ppu.index('#define PPU_PORT_FIELDS'):ppu.index('#undef PPU_PORT_FIELDS') + len('#undef PPU_PORT_FIELDS')])
     parts.append(snes[snes.index('static uint32_t s_saveload_version'):snes.index('void snes_reset(')])
+    parts.append(function(snes, 'snes_rebase_master_clock('))
     parts.append(rtl[rtl.index('#define RTL_SAV_MAGIC'):rtl.index('/* Host-side state that paces')])
     # From the MSU-1 trailer helpers: the save and load paths call them, and the
     # forward declarations of the shared save/load bodies sit just after them.

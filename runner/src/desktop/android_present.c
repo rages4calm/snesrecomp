@@ -6,3 +6,5 @@ void OpenGLRenderer_Create(struct RendererFuncs *funcs) { memset(funcs,0,sizeof(
 void snesrecomp_opengl_set_vsync(int interval) { (void)interval; }
 void snesrecomp_opengl_set_viewport(void (*compute)(int,int,int,int,SnesDisplayViewport *)) { (void)compute; }
 void OpenGLRenderer_RequestScreenshot(void) { }
+int snesrecomp_opengl_swap_interval(void) { return -2; }
+void snesrecomp_opengl_set_hard_sync(int enabled) { (void)enabled; }

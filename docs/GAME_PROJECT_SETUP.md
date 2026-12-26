@@ -125,6 +125,8 @@ with the title's identity and hooks, and one call to
 `snesrecomp_desktop_main()`. Launcher, ROM resolution, config, presenters,
 audio, gamepads, overlays, pacing and crash reporting all improve on a
 submodule pull rather than needing a per-port edit.
+A title that adds its own interface (a mouse in its menus, an accessibility
+filter) uses the opt-in hooks in [TITLE_UI_HOOKS.md](TITLE_UI_HOOKS.md).
 
 ### Include directories: never the repo root
 
@@ -178,7 +180,12 @@ decision rather than a surprise.
 3. **Resolve dispatch misses after every run, before anything else.** An
    unresolved indirect target is the reason a port diverges, and it is cheap
    to fix early and expensive to fix late.
-4. **Never edit `src/gen/` by hand,** and never synthesise a result to get
+4. **Compile what the game really runs.** A first build interprets nearly
+   everything, correctly but slowly. `python tools/grow_native.py --project .
+   --rom game.sfc --script route.txt` plays input scripts, captures what was
+   interpreted, regenerates and rebuilds
+   ([COVERAGE_FEEDBACK.md](COVERAGE_FEEDBACK.md)).
+5. **Never edit `src/gen/` by hand,** and never synthesise a result to get
    past uncovered code. Fix the config, the analyzer, or the runtime, and
    regenerate. An invented value turns a loud failure into a silent wrong one.
 

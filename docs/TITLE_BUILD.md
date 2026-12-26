@@ -29,11 +29,23 @@ original ROM and a separate build directory. Metadata declares `cfg_dir`,
 `executable` and optionally `generated_dir`; the same build and packager
 commands handle them.
 
-`quick` is the default engine profile, with `-O1`. The driver selects Debug
-for local/review builds. `release` uses `-O3` and Release. Debug histories
+`quick` is the default engine profile, with `-O1` and Debug, for agent engineering.
+Every human review and player build uses `release`, with `-O3` and Release. Debug histories
 follow the actual configuration: on in Debug/development and qa-stop, off
 in player Release builds. Functional counters, mods and input recording
 remain available independently. Do not set engine profiles in a title.
+
+For an optimized native QA selector, use `--profile release --purpose developer`.
+Developer builds provide the shared review endpoint described in
+[STANDARD_REVIEW.md](STANDARD_REVIEW.md). Player builds exclude it and diagnostic
+listeners regardless of optimization level. Developer artifacts cannot be
+packaged as player releases.
+
+For the older gameplay TCP client, additionally use
+`--define=-DSNESRECOMP_GAMEPLAY_CONTROL=ON`. This retains
+the existing TCP input, RAM, current-build state, screenshot and runtime
+pause/resume/quit commands. Forensic histories and their hot-path callbacks
+remain disabled. The option does not bypass the normal launcher's Play action.
 
 The native HLE path is the default. Every build links the counted fallback
 interpreter. `--engine-path lle` selects the reference build;
@@ -130,6 +142,10 @@ checks the executable's version and local source/build paths, then reads the
 archive back and compares every member's hash. It never publishes a release.
 Dependency notices come from the engine, recomp-ui, ImGui and the dependency
 source directories recorded by that build's CMake cache, under `licenses/`.
+Linux release packaging also requires `dpkg-query` and the installed Debian-family
+package notices for bundled runtime libraries. It includes their referenced
+common-license texts and records package versions and hashes. Missing ownership
+or notice data stops packaging before an archive is written.
 Title-specific extra data is a `payload` array of objects with `source`
 (`title` only), `path` and optional `destination`. Build-tree payloads are
 refused. Files and directories must match tracked title files exactly, with
@@ -186,7 +202,8 @@ after machine registration and mod activation. A visible title diagnostics mod
 may request the common `coverage_bundle_enabled` capture hook.
 
 `ConfigSetBindings` registers persistent title settings with the shared INI
-parser/writer. The title supplies data, defaults and optional enum codecs.
+parser/writer. The title supplies data, defaults and optional enum codecs, for
+as many settings as it has.
 `SnesSettingsMod` supplies common Mods-page feature/option routing, including
 player-supplied resource pickers; a title supplies resource validation.
 
@@ -195,6 +212,19 @@ for PresentationDebug (Ctrl+F5), PresentationStepForward (Ctrl+F6) and
 PresentationStepBack (Ctrl+F7). These controls freeze pictures and do not
 rewind the simulation. They are unavailable during netplay and compile to
 no-ops in player builds. Save states and rewind are separate controls.
+
+Every title has the same state keys: F1-F4 load slots 1-4, Shift+F1-F4 save
+them, F7 opens the save-state panel and F8 opens rewind. Slots 5 and up have no
+hotkeys, on the keyboard or a pad; the panel loads and saves every slot. States in
+slots 14 to 20, saved with keys a player once added by hand, are listed too. F5, F6
+and F9-F12 have no default; leave F12 free, Steam takes its screenshots with it.
+Players can rebind these keys in the `[KeyMap]` section of `config.ini`.
+
+An older file is read like this: entries after the fourth on its `Load` and
+`Save` lines are ignored, with one log line. A panel or rewind key that an earlier
+version shipped (F11, F12, Backspace, and the title's own `old_rewind_key`) becomes F7 or F8,
+once; the host then writes `KeyMapVersion = 2`, and any key set after that stays.
+Every other key in the file is the player's and stays.
 
 Declared `content_helpers` entries in `title.json` name a Python content extractor
 (`name`, `entry`, optional `exclude` and `notices` arrays). The shared build freezes
@@ -241,3 +271,26 @@ declares `run_ahead_unsupported` or `frame_blend_unsupported`; the host hides
 those controls and applies the capability without overwriting saved choices.
 Foreign-controller trace storage follows `SNESRECOMP_DEBUG_RINGS` and is absent
 from release player builds.
+
+### Plain ExHiROM cartridges
+
+Use a linear image in cartridge order. For modes $25 and $35 the extended
+header and the reset vector are in the second ROM chip at file offsets
+$40FFC0 and $40FFFC, respectively, after removing any copier prefix.
+System banks $00–$3F and full banks $40–$7D select this chip. System
+banks $80–$BF and full banks $C0–$FF select the first chip. System
+banks expose ROM from $8000 and banks $7E–$7F remain WRAM.
+
+The mode byte identifies the ROM layout. Two boards with that layout
+decode different SRAM windows. When SRAM is populated, the default board
+maps $6000–$7FFF in banks $20–$3F and $A0–$BF. A title adapter for a
+verified SHVC-LJ3M-01 PCB can set the following field in its existing
+initialize callback, after cartridge loading and before reset.
+
+```c
+g_snes->cart->exhiromBoard = EXHIROM_BOARD_LJ3M_01;
+```
+
+This PCB decodes $6000–$7FFF in banks $80–$BF. Loading another cartridge
+restores the default. Cartridge types $00–$02 are covered by this plain
+mapper. Boards with a Sharp RTC need an additional peripheral.

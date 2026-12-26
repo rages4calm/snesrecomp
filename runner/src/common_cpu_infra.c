@@ -1,3 +1,7 @@
+#include "snes/cx4.h"
+#include "snes/superfx.h"
+#include "snes/spc.h"
+#include "snes/dsp1.h"
 #include "common_cpu_infra.h"
 #include "diagnostics/replay_session.h"
 #include "audio_trace.h"
@@ -14,6 +18,7 @@
 #include "snes/tier2_capture.h"
 #include "sha256.h"
 #include "program_module.h"
+#include "program_sources.h"
 #include "util.h"
 #include "cpu_trace.h"
 #include "debug_server.h"
@@ -66,6 +71,20 @@ const char *rtl_game_title(void) {
                                                      : "unknown";
 }
 
+void snes_program_sources_require_hook(uint32_t pc,
+    void (*hook)(CpuState *, uint32_t), const char *entry) {
+  interp_bridge_set_pre_opcode_hook(pc, hook);
+  if (!hook) return;
+  uint8_t *at = g_snes && g_snes->cart
+      ? cart_getRomPtr(g_snes->cart, pc >> 16, (uint16_t)pc) : NULL;
+  if (!at || at < g_snes->cart->rom ||
+      (size_t)(at - g_snes->cart->rom) >= g_snes->cart->romImageSize) {
+    snes_program_sources_interpreter_only("interpreter callback has no mapped image footprint");
+    return;
+  }
+  (void)snes_program_sources_require_interpreter((uint32_t)(at - g_snes->cart->rom), entry);
+}
+
 static void rtl_snes_charge_master_cycles(Snes *snes, uint64_t clocks) {
   g_cpu.master_cycles += clocks;
   snes_sync_master_clock(snes, g_cpu.master_cycles);
@@ -73,9 +92,48 @@ static void rtl_snes_charge_master_cycles(Snes *snes, uint64_t clocks) {
 
 /* Every host registers its game here, including custom presentation loops.
  * Use the existing functional counters; no trace history or listener is needed. */
+static void rtl_report_interpreted_processor(FILE *stream, const char *processor,
+                                              const char *unit, uint64_t work) {
+  fprintf(stream, "{\"snesrecomp_processor\":{\"processor\":\"%s\","
+      "\"unit\":\"%s\",\"native\":0,\"interpreted\":%llu,"
+      "\"native_percent\":0,\"interpreted_percent\":%.4f,"
+      "\"observed\":%s,\"scope\":\"physical work including speculation/replays; native hook jobs are separate\"}}\n",
+      processor, unit, (unsigned long long)work, work ? 100.0 : 0.0, work ? "true" : "false");
+}
+
+static void rtl_report_processors(FILE *stream, const InterpExecutionShare *s) {
+  fprintf(stream, "{\"snesrecomp_processor\":{\"processor\":\"S-CPU\","
+      "\"unit\":\"modeled S-CPU bus cycles\",\"native\":%llu,"
+      "\"interpreted\":%llu,\"idle_replayed\":%llu,"
+      "\"native_percent\":%.4f,\"interpreted_percent\":%.4f,\"idle_percent\":%.4f,"
+      "\"physical_clock_cycles\":%llu,\"accounted_cycles\":%llu,\"guest_position_cycles\":%llu,"
+      "\"rounding_excess\":%llu,\"clock_rebases\":%llu,\"untracked_clock_rebases\":%llu,"
+      "\"observed\":%s,\"native_basis\":\"physical S-CPU cycles minus S-CPU interpreted and idle-replayed cycles; not host time\"}}\n",
+      (unsigned long long)s->native_cycles, (unsigned long long)s->interp_cycles,
+      (unsigned long long)s->scpu_replayed_cycles, s->aot_cycle_pct, s->interp_cycle_pct, s->idle_cycle_pct,
+      (unsigned long long)s->physical_cpu_cycles, (unsigned long long)s->accounted_cpu_cycles,
+      (unsigned long long)s->cpu_cycles, (unsigned long long)s->cycle_rounding_excess,
+      (unsigned long long)s->clock_rebases, (unsigned long long)s->untracked_clock_rebases,
+      s->accounted_cpu_cycles ? "true" : "false");
+  rtl_report_interpreted_processor(stream, "SA-1", "modeled SA-1 cycles", s->sa1_interp_cycles);
+  rtl_report_interpreted_processor(stream, "SPC700", "instructions",
+      spc_interpreted_instructions() + spc_interpreted_probe_instructions());
+  rtl_report_interpreted_processor(stream, "Super FX", "instructions", superfx_interpreted_instructions());
+  rtl_report_interpreted_processor(stream, "Cx4", "instructions", cx4_interpreted_instructions());
+  fprintf(stream, "{\"snesrecomp_processor_work_detail\":{\"spc700_primary_instructions\":%llu,"
+      "\"spc700_port_probe_instructions\":%llu,\"superfx_native_hook_handled_entries\":%llu,"
+      "\"scope\":\"hook entries are not guest instructions or a time share\"}}\n",
+      (unsigned long long)spc_interpreted_instructions(),
+      (unsigned long long)spc_interpreted_probe_instructions(),
+      (unsigned long long)superfx_native_hook_entries());
+}
+
 static void rtl_report_execution_at_exit(void) {
+  snes_program_sources_report(stderr);
   PpuReportFrameServices(stderr);
   dsp_reportServices(stderr, dsp_referenceClocks());
+  dsp1_report_unsupported(stderr);
+  cx4_report_services(stderr);
   InterpExecutionShare share;
   uint64_t native_dispatches, misses;
   InterpExecutionShareGet(&share);
@@ -113,11 +171,13 @@ static void rtl_report_execution_at_exit(void) {
   interp_bridge_idle_ff_stats(&ff);
   fprintf(stderr, "{\"snesrecomp_idle_ff\":{\"skips\":%llu,\"iterations\":%llu,"
       "\"instructions\":%llu,\"cycles\":%llu,\"master_clocks\":%llu,"
-      "\"model_mismatches\":%llu}}\n",
+      "\"model_mismatches\":%llu,\"scan_skips\":%llu,\"scan_passes\":%llu}}\n",
       (unsigned long long)ff.skips, (unsigned long long)ff.iterations,
       (unsigned long long)ff.steps, (unsigned long long)ff.cycles,
       (unsigned long long)ff.master_clocks,
-      (unsigned long long)ff.model_mismatches);
+      (unsigned long long)ff.model_mismatches,
+      (unsigned long long)ff.scan_skips, (unsigned long long)ff.scan_passes);
+  rtl_report_processors(stderr, &share);
 }
 
 void RtlRegisterGame(const RtlGameInfo *info) {
@@ -496,6 +556,7 @@ int cpu_resolve_ancestor_skip(uint16_t ret_s) {
     static int s_lo = 0, s_hi = 0;
     if (s_ta == (const char *)-1) {
       s_ta = getenv("SNESRECOMP_TRAP_ANCESTOR");
+      /* SNESRECOMP_TRAP_ANCESTOR_FRAMES=<lo>-<hi>: limit SNESRECOMP_TRAP_ANCESTOR frame-array dumps to this inclusive frame range; unset or malformed = every frame. */
       const char *r = getenv("SNESRECOMP_TRAP_ANCESTOR_FRAMES");
       if (r && sscanf(r, "%d-%d", &s_lo, &s_hi) != 2) s_lo = s_hi = 0;
     }
@@ -639,6 +700,7 @@ static void aotprof_latch_env(void) {
   g_aotprof_on = (e && e[0] && e[0] != '0') ? 1 : 0;
   const char *f = getenv("SNESRECOMP_AOT_PROF_FROM");
   g_aotprof_from = f ? atol(f) : 0;
+  /* SNESRECOMP_AOT_PROF_TO=<n>: last frame (inclusive) the AOT profiler counts; default 100000000. */
   const char *t = getenv("SNESRECOMP_AOT_PROF_TO");
   g_aotprof_to = t ? atol(t) : 100000000L;
   g_aotprof_last_t = clock();
@@ -1388,6 +1450,7 @@ SNESRECOMP_NOINLINE void WatchdogCheck(void) {
       const char *e = getenv("SNESRECOMP_WRAM_WATCH");
       watch = (e && e[0]) ? (int)strtol(e, NULL, 0) : -1;
       if (watch >= 0) {
+        /* SNESRECOMP_WRAM_WATCH_LOG=<path>: output file for the SNESRECOMP_WRAM_WATCH log (co-sim builds); default wramwatch.log. */
         const char *lp = getenv("SNESRECOMP_WRAM_WATCH_LOG");
         wlog = fopen(lp && lp[0] ? lp : "wramwatch.log", "w");
         if (wlog) { fprintf(wlog, "[wramwatch] armed on $%04x\n", watch); fflush(wlog); }
@@ -1453,8 +1516,12 @@ Snes *SnesInit(const uint8 *data, int data_size) {
       "ROM; the rebuilt executable in build/ is the playable one.");
   return NULL;
 #else
+  snes_program_sources_begin();
   g_snes = snes_init(g_ram);
   snes_timing_horizon_init();
+  g_snes->cpuMdr = &g_cpu.open_bus;
+  g_snes->cpuDmaRequest = &g_cpu_dma_pending;
+  g_snes->grantDma = snes_grant_dma;
   snes_set_master_clock_charge_hook(rtl_snes_charge_master_cycles);
   snes_set_wram_write_log_hook(wlog_addr_note_direct);
   /* The CpuState's WRAM pointer is host state, not simulation state: no reset
@@ -1466,7 +1533,9 @@ Snes *SnesInit(const uint8 *data, int data_size) {
    * with rax = 0). The machine is being built here; the pointer belongs here.
    * A port's own cpu_state_init() in its initialize hook, below, is harmless
    * -- same call, same moment, before snes_reset(). */
+  InterpExecutionObserveCpu();
   cpu_state_init(&g_cpu, g_ram);
+  InterpExecutionRebaseCpu();
   cart_set_master_clock_source(g_snes->cart,
                                &g_cpu.coprocessor_master_cycles);
   g_snes_cpu = g_snes->cpu;
@@ -1495,7 +1564,7 @@ Snes *SnesInit(const uint8 *data, int data_size) {
       const SnesProgramModule *module = snes_program_module_active();
       if (!module) module = snes_program_module_find("main");
       static const char *mappers[] = {"unknown","lorom","hirom","superfx","cx4",
-                                     "dsp1","dsp1_hirom","sa1","sdd1"};
+                                     "dsp1","dsp1_hirom","sa1","sdd1","exhirom"};
       unsigned type = g_snes->cart->type;
       tier2_capture_set_identity(hex, module ? module->id : "main",
           module ? module->program_digest : "",
@@ -1527,8 +1596,7 @@ Snes *SnesInit(const uint8 *data, int data_size) {
      * other way into a fresh machine and has to agree with it: two entry
      * points must not disagree about what "cold boot" means. */
     rtl_reset_host_pacing();
-    g_snes->beamMasterLast = g_cpu.master_cycles;
-    g_snes->irqMatchMaster = 0; /* host timing: a pending match counts as long past */
+    snes_rebase_master_clock(g_snes, g_cpu.master_cycles);
     SnesEnterNativeMode();
   } else {
     g_snes->cart->ramSize = 2048;
@@ -1540,8 +1608,17 @@ Snes *SnesInit(const uint8 *data, int data_size) {
     dma_reset(g_snes->dma);
   }
 
+  if (data_size) (void)snes_program_sources_apply(snes_program_module_active(),
+          g_snes->cart->rom, g_snes->cart->romImageSize, "initial mod plan");
   g_sram = g_snes->cart->ram;
   g_sram_size = g_snes->cart->ramSize;
   return g_snes;
 #endif /* SNESRECOMP_SETUP_HOST */
+}
+
+/* cpu_state.h, cpu_aot_fetch. */
+void cpu_aot_fetch_dma(CpuState *cpu, uint16 pc) {
+    const uint64_t before = g_snes_dma_charged;
+    (void)cpu_read8(cpu, cpu->PB, pc);
+    g_cpu_aot_fetch_dma = g_snes_dma_charged - before;
 }

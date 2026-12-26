@@ -32,6 +32,54 @@ echo "=== bounded audio report windows ==="
     -lm -o "$OUT/audio_report_test"
 "$OUT/audio_report_test"
 
+echo "=== mod audio clips and streaming voices ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 \
+    -I "$ROOT/runner/src" \
+    "$ROOT/tests/mod_audio/mod_audio_test.c" "$ROOT/runner/src/mod_audio.c" \
+    -lm -o "$OUT/mod_audio_test"
+"$OUT/mod_audio_test"
+
+echo "=== slang preset selection and parameters (no GPU, no librashader) ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 \
+    -I "$ROOT/runner/src/desktop" \
+    "$ROOT/tests/host/slang_preset_test.c" "$ROOT/runner/src/desktop/slang_preset.c" \
+    -lm -o "$OUT/slang_preset_test"
+"$OUT/slang_preset_test"
+
+echo "=== window-to-field pointer mapping (no SDL) ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 \
+    -I "$ROOT/runner/src/desktop" \
+    "$ROOT/tests/host/pointer_map_test.c" -o "$OUT/pointer_map_test"
+"$OUT/pointer_map_test"
+
+echo "=== title-registered modal panels (no SDL) ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 \
+    -I "$ROOT/runner/src" \
+    "$ROOT/tests/host/overlay_panel_test.c" "$ROOT/runner/src/snes_overlay_panel.c" \
+    "$ROOT/runner/src/snes_overlay_draw.c" -o "$OUT/overlay_panel_test"
+"$OUT/overlay_panel_test"
+
+echo "=== title HUD layer: anchors, dirty clearing, blit matches the panel blit ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 \
+    -I "$ROOT/runner/src" \
+    "$ROOT/tests/host/hud_test.c" "$ROOT/runner/src/snes_hud.c" \
+    "$ROOT/runner/src/snes_overlay_draw.c" -o "$OUT/hud_test"
+"$OUT/hud_test"
+
+echo "=== overlay title font, Latin-1 fallback font and 9-slice (no SDL) ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 \
+    -I "$ROOT/runner/src" \
+    "$ROOT/tests/host/overlay_font_test.c" "$ROOT/runner/src/snes_overlay_draw.c" \
+    -o "$OUT/overlay_font_test"
+"$OUT/overlay_font_test"
+
+echo "=== present-time colour LUT: vision filters, none is identity ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 \
+    -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/host/color_lut_test.c" "$ROOT/runner/src/snes/color_lut.c" \
+    -lm -o "$OUT/color_lut_test"
+"$OUT/color_lut_test"
+
 echo "=== launcher ==="
 "$CC" -std=c11 -Wall -Wextra -Werror -O1 \
     -D_POSIX_C_SOURCE=200809L -I "$ROOT/runner/src" -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
@@ -94,22 +142,28 @@ echo "=== MSU soundtrack routing ==="
 "$CC" -std=c11 -Wall -Wextra -O1 \
     -D_POSIX_C_SOURCE=200809L -I "$ROOT/runner/src" \
     "$ROOT/tests/audio/msu_track_resolver_test.c" \
-    "$ROOT/runner/src/snes/msu1.c" -lm -o "$OUT/msu_track_resolver_test"
+    "$ROOT/runner/src/snes/msu1.c" -lpthread -lm -o "$OUT/msu_track_resolver_test"
 (cd "$OUT" && ./msu_track_resolver_test)
 
 echo "=== MSU-1 auto-detect and save state ==="
 "$CC" -std=c11 -Wall -Wextra -O1 \
     -D_POSIX_C_SOURCE=200809L -I "$ROOT/runner/src" \
     "$ROOT/tests/audio/msu_auto_state_test.c" \
-    "$ROOT/runner/src/snes/msu1.c" -lm -o "$OUT/msu_auto_state_test"
+    "$ROOT/runner/src/snes/msu1.c" -lpthread -lm -o "$OUT/msu_auto_state_test"
 (cd "$OUT" && ./msu_auto_state_test)
+
+echo "=== MSU-1 on a slow disk ==="
+"$CC" -std=c11 -Wall -Wextra -O1 \
+    -I "$ROOT/runner/src" "$ROOT/tests/audio/msu_slow_disk_test.c" \
+    -lpthread -lm -o "$OUT/msu_slow_disk_test"
+(cd "$OUT" && ./msu_slow_disk_test)
 
 echo "=== PPU sprite limits ==="
 "$CC" -std=c11 -Wall -Wextra -O1 \
     -DSNESRECOMP_REVERSE_DEBUG=0 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
     "$ROOT/tests/ppu/ppu_sprite_limit_test.c" \
-    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
     "$ROOT/runner/src/snes/ppu_legacy.c" \
     -lm -o "$OUT/ppu_sprite_limit_test"
 "$OUT/ppu_sprite_limit_test"
@@ -119,13 +173,65 @@ echo "=== PPU sprite geometry (rectangular sizes, X=-256) ==="
     -DSNESRECOMP_REVERSE_DEBUG=0 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
     "$ROOT/tests/ppu/ppu_sprite_geometry_test.c" \
+    "$ROOT/runner/src/execution_mode.c" \
     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
     "$ROOT/runner/src/snes/ppu_legacy.c" \
     -lm -o "$OUT/ppu_sprite_geometry_test"
 "$OUT/ppu_sprite_geometry_test"
 
+echo "=== Smooth motion record and transformed render ==="
+"$CC" -std=c11 -Wall -Wextra -O1 \
+    -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ppu_motion_test.c" "$ROOT/runner/src/snes_motion.c" \
+    "$ROOT/runner/src/render_workers.c" "$ROOT/runner/src/snes/ws_shadow.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
+    "$ROOT/runner/src/snes/ppu_legacy.c" \
+    -lpthread -lm -o "$OUT/ppu_motion_test"
+"$OUT/ppu_motion_test"
+
+echo "=== Widescreen: side art from a finite picture's own tiles ==="
+"$CC" -std=c11 -Wall -Wextra -O1 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ws_picture_extend_test.c" \
+    "$ROOT/runner/src/snes/ws_picture_extend.c" \
+    -lm -o "$OUT/ws_picture_extend_test"
+"$OUT/ws_picture_extend_test"
+
+echo "=== Widescreen: margin source checked against the screen ==="
+"$CC" -std=c11 -Wall -Wextra -O1 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ws_guard_test.c" "$ROOT/runner/src/snes/ws_guard.c" \
+    -o "$OUT/ws_guard_test"
+"$OUT/ws_guard_test"
+
+echo "=== Widescreen: margins show a source or nothing ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ws_require_source_test.c" "$ROOT/runner/src/snes/ws_shadow.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
+    "$ROOT/runner/src/snes/ppu_legacy.c" \
+    -lm -o "$OUT/ws_require_source_test"
+"$OUT/ws_require_source_test"
+
+echo "=== Widescreen: the middle of a wide line is the 4:3 line ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ppu_center_check_test.c" "$ROOT/runner/src/snes/ws_shadow.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
+    "$ROOT/runner/src/snes/ppu_legacy.c" \
+    -lm -o "$OUT/ppu_center_check_test"
+"$OUT/ppu_center_check_test"
+
+echo "=== Widescreen: rooms that share a map sheet ==="
+"$CC" -std=c11 -Wall -Wextra -O1 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ws_region_test.c" "$ROOT/runner/src/snes/ws_region.c" \
+    -o "$OUT/ws_region_test"
+"$OUT/ws_region_test"
+
 echo "=== PPU modes 4-6 fall back to the compatibility renderer ==="
-"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_hires_mode_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_hires_mode_test"
+"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_hires_mode_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_hires_mode_test"
 "$OUT/ppu_hires_mode_test"
 
 echo "=== PPU hi-res surface (sub-screen column of modes 5/6 and pseudo hi-res) ==="
@@ -133,7 +239,7 @@ echo "=== PPU hi-res surface (sub-screen column of modes 5/6 and pseudo hi-res) 
     -DSNESRECOMP_REVERSE_DEBUG=0 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
     "$ROOT/tests/ppu/ppu_hires_surface_test.c" \
-    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
     "$ROOT/runner/src/snes/ppu_legacy.c" \
     -lm -o "$OUT/ppu_hires_surface_test"
 "$OUT/ppu_hires_surface_test"
@@ -143,7 +249,7 @@ echo "=== PPU hi-res surface (native Mode7 line) ==="
     -DSNESRECOMP_REVERSE_DEBUG=0 -DSNESRECOMP_LEGACY_MODE7_NATIVE=1 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
     "$ROOT/tests/ppu/ppu_hires_surface_test.c" \
-    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
     "$ROOT/runner/src/snes/ppu_legacy.c" \
     -lm -o "$OUT/ppu_hires_surface_native_mode7_test"
 "$OUT/ppu_hires_surface_native_mode7_test"
@@ -153,30 +259,40 @@ echo "=== PPU mosaic source grid at clipped window edges ==="
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
     "$ROOT/tests/ppu/ppu_mosaic_window_test.c" \
     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu_legacy.c" \
+    "$ROOT/runner/src/execution_mode.c" \
     -lm -o "$OUT/ppu_mosaic_window_test"
 "$OUT/ppu_mosaic_window_test"
 
+echo "=== PPU vertical mosaic counter (both renderers, copied registers) ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ppu_mosaic_vertical_test.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu_legacy.c" \
+    "$ROOT/runner/src/execution_mode.c" \
+    -lm -o "$OUT/ppu_mosaic_vertical_test"
+"$OUT/ppu_mosaic_vertical_test"
+
 echo "=== PPU sprite priority against BG1/BG2 in modes 1-3 ==="
-"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_obj_priority_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_obj_priority_test"
+"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_obj_priority_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_obj_priority_test"
 "$OUT/ppu_obj_priority_test"
 
 echo "=== PPU brightness rounds in the 5-bit domain ==="
-"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_brightness_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_brightness_test"
+"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_brightness_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_brightness_test"
 "$OUT/ppu_brightness_test"
 
 echo "=== PPU widescreen world-mirror band ==="
-"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_world_mirror_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_world_mirror_test"
+"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_world_mirror_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_world_mirror_test"
 "$OUT/ppu_world_mirror_test"
 
 echo "=== PPU widescreen elastic anchor band ==="
-"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_elastic_band_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_elastic_band_test"
+"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_elastic_band_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_elastic_band_test"
 "$OUT/ppu_elastic_band_test"
 
 echo "=== PPU bounded view anchoring ==="
 "$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
     "$ROOT/tests/ppu/ppu_view_anchor_test.c" \
-    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
     "$ROOT/runner/src/snes/ppu_legacy.c" \
     -lm -o "$OUT/ppu_view_anchor_test"
 "$OUT/ppu_view_anchor_test"
@@ -185,7 +301,7 @@ echo "=== PPU widescreen window scaling ==="
 "$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
     "$ROOT/tests/ppu/ppu_window_scale_test.c" \
-    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
     "$ROOT/runner/src/snes/ppu_legacy.c" \
     -lm -o "$OUT/ppu_window_scale_test"
 "$OUT/ppu_window_scale_test"
@@ -195,13 +311,13 @@ echo "=== HD Mode 7 sampling and composition ==="
     -DSNESRECOMP_REVERSE_DEBUG=0 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
     "$ROOT/tests/ppu/ppu_mode7_hd_test.c" \
-    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
     "$ROOT/runner/src/snes/ppu_legacy.c" \
     -lm -o "$OUT/ppu_mode7_hd_test"
 "$OUT/ppu_mode7_hd_test"
 
 echo "=== PPU raster journal ==="
-"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_raster_journal_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_raster_journal_test"
+"$CC" -std=c11 -Wall -Wextra -O1     -DSNESRECOMP_REVERSE_DEBUG=0     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes"     "$ROOT/tests/ppu/ppu_raster_journal_test.c"     "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c"     "$ROOT/runner/src/snes/ppu_legacy.c"     -lm -o "$OUT/ppu_raster_journal_test"
 
 "$OUT/ppu_raster_journal_test"
 
@@ -209,9 +325,32 @@ echo "=== complete beam picture memory and port replay ==="
 "$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
     "$ROOT/tests/ppu/ppu_picture_journal_test.c" \
-    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/execution_mode.c" \
     "$ROOT/runner/src/snes/ppu_legacy.c" -lm -o "$OUT/ppu_picture_journal_test"
 "$OUT/ppu_picture_journal_test"
+
+echo "=== PPU register fidelity (CGRAM 15 bits, PPU2 open bus, render-time writes) ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ppu_register_fidelity_test.c" \
+    "$ROOT/runner/src/execution_mode.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/ppu_legacy.c" -lm -o "$OUT/ppu_register_fidelity_test"
+# Every switch on, then each one off by itself.
+for off in "" cgram15 ppu2bus vramwrites; do
+    env SNESRECOMP_CGRAM_15BIT=$([ "$off" = cgram15 ] && echo 0 || echo 1) \
+        SNESRECOMP_PPU2_OPEN_BUS=$([ "$off" = ppu2bus ] && echo 0 || echo 1) \
+        SNESRECOMP_PPU_RENDER_VRAM_WRITES=$([ "$off" = vramwrites ] && echo 0 || echo 1) \
+        "$OUT/ppu_register_fidelity_test" ${off:+"$off"}
+done
+echo "=== PPU VRAM access while drawing ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ppu_active_display_access_test.c" \
+    "$ROOT/runner/src/execution_mode.c" \
+    "$ROOT/runner/src/snes/hd_jobs.c" "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/ppu_legacy.c" -lm -o "$OUT/ppu_active_display_access_test"
+"$OUT/ppu_active_display_access_test"
 
 echo "=== DMA / HDMA ==="
 # sdd1.c is upstream's vendored S-DD1 decoder and is not -Werror clean here:
@@ -253,17 +392,57 @@ echo "=== live HDMA CPU stalls and mid-field channel/table changes ==="
     $GC_SECTIONS_LINKER -o "$OUT/hdma_cpu_stall_test"
 "$OUT/hdma_cpu_stall_test"
 
-echo "=== last bus cycle of an instruction (widths, straddles, branches, stack) ==="
+echo "=== multiply/divide latency at the access clock ==="
 "$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
     -ffunction-sections -fdata-sections \
     -I "$ROOT/tests/dma" -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
-    "$ROOT/tests/dma/last_cycle_test.c" "$ROOT/runner/src/snes/last_cycle.c" \
+    "$ROOT/tests/dma/muldiv_latency_test.c" \
     "$ROOT/runner/src/snes/dma.c" "$ROOT/runner/src/snes/snes.c" \
     "$ROOT/runner/src/snes/sdd1.c" \
-    $GC_SECTIONS_LINKER -o "$OUT/last_cycle_test"
-"$OUT/last_cycle_test"
-echo "=== beam frame driver: interrupt entry cost and poll timing ==="
-for t in interrupt_entry_test exact_rules_test irq_approach_test irq_halt_test \
+    $GC_SECTIONS_LINKER -o "$OUT/muldiv_latency_test"
+"$OUT/muldiv_latency_test"
+echo "=== general DMA halt from the write's bus cycles (fast/slow ROM, one-byte next, word store) ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -ffunction-sections -fdata-sections \
+    -I "$ROOT/tests/dma" -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/dma/dma_edge_test.c" \
+    "$ROOT/runner/src/snes/dma.c" "$ROOT/runner/src/snes/snes.c" \
+    "$ROOT/runner/src/snes/sdd1.c" \
+    $GC_SECTIONS_LINKER -o "$OUT/dma_edge_test"
+"$OUT/dma_edge_test"
+echo "=== \$4212 open bus and beam events ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -ffunction-sections -fdata-sections \
+    -I "$ROOT/tests/dma" -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/dma/beam_events_test.c" \
+    "$ROOT/runner/src/snes/snes.c" "$ROOT/runner/src/snes/dma.c" \
+    "$ROOT/runner/src/snes/sdd1.c" \
+    $GC_SECTIONS_LINKER -lm -o "$OUT/beam_events_test"
+for mode in on off default; do "$OUT/beam_events_test" "$mode"; done
+
+echo "=== timed DMA beam per byte across a refresh point ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -ffunction-sections -fdata-sections \
+    -I "$ROOT/tests/dma" -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/dma/dma_beam_refresh_test.c" \
+    "$ROOT/runner/src/snes/snes.c" "$ROOT/runner/src/snes/dma.c" \
+    "$ROOT/runner/src/snes/sdd1.c" \
+    $GC_SECTIONS_LINKER -lm -o "$OUT/dma_beam_refresh_test"
+SNESRECOMP_DMA_BEAM=1 "$OUT/dma_beam_refresh_test" on
+SNESRECOMP_DMA_BEAM=0 "$OUT/dma_beam_refresh_test" off
+
+echo "=== \$4212 at the access, the automatic joypad read's decision, refresh points ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -ffunction-sections -fdata-sections \
+    -I "$ROOT/tests/dma" -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/dma/hvbjoy_refresh_test.c" \
+    "$ROOT/runner/src/snes/snes.c" "$ROOT/runner/src/snes/dma.c" \
+    "$ROOT/runner/src/snes/sdd1.c" \
+    $GC_SECTIONS_LINKER -lm -o "$OUT/hvbjoy_refresh_test"
+"$OUT/hvbjoy_refresh_test"
+
+echo "=== beam frame driver: IRQ approach and DMA subtraction ==="
+for t in irq_approach_test irq_halt_test interrupt_entry_test exact_rules_test \
          event_deadline_test late_nmi_event_test; do
 "$CC" -std=c11 -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
     -ffunction-sections -fdata-sections \
@@ -293,6 +472,25 @@ echo "=== WAI wake clock (6-clock idle grid, IRQ and NMI phases) ==="
 "$OUT/wai_wake_test" exact
 "$OUT/wai_wake_test" plain
 "$OUT/wai_wake_test" refresh
+echo "=== Native Pace: hold to the main loop's wait, cap, off unchanged ==="
+"$CC" -std=c11 -O1 -DSNESRECOMP_REVERSE_DEBUG=0 -ffunction-sections -fdata-sections \
+    -I "$ROOT/tests/dma" -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/frame_driver/native_pace_test.c" \
+    "$ROOT/runner/src/snes/dma.c" "$ROOT/runner/src/snes/snes.c" \
+    "$ROOT/runner/src/snes/sdd1.c" \
+    $GC_SECTIONS_LINKER -lm -o "$OUT/native_pace_test"
+for m in off hostoff env0 on wai flag noflag cap plain lagpc lagnopc; do
+  "$OUT/native_pace_test" "$m"
+done
+echo "=== last bus cycle of an instruction (widths, straddles, branches, stack) ==="
+"$CC" -std=c11 -Wall -Wextra -O1 -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -ffunction-sections -fdata-sections \
+    -I "$ROOT/tests/dma" -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/dma/last_cycle_test.c" "$ROOT/runner/src/snes/last_cycle.c" \
+    "$ROOT/runner/src/snes/dma.c" "$ROOT/runner/src/snes/snes.c" \
+    "$ROOT/runner/src/snes/sdd1.c" \
+    $GC_SECTIONS_LINKER -o "$OUT/last_cycle_test"
+"$OUT/last_cycle_test"
 
 echo "=== fiber snapshot (rewindable execution position) ==="
 # Darwin exposes the POSIX context API but marks it deprecated.
@@ -339,6 +537,24 @@ echo "=== interpreter and bridge ==="
     "$ROOT/runner/src/snes/cx4.c" \
     -lm -o "$OUT/bridge_test"
 "$OUT/bridge_test"
+# Frameless entry (build option SNESRECOMP_AOT_FRAMELESS): one resumable variant, on and off.
+for frameless in 1 0; do
+"$CC" -std=c11 -Wall -Wextra -Wno-unused-parameter -O1 \
+    -D_POSIX_C_SOURCE=200809L -DSNESRECOMP_TIER2_TEST=1 -DBRIDGE_TEST_FRAMELESS=1 \
+    -DSNESRECOMP_AOT_FRAMELESS=$frameless \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/interp816/bridge_test.c" \
+    "$ROOT/runner/src/snes/interp816.c" \
+    -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
+    "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_sha256.c" \
+    "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
+    "$OUT/mod_core_runtime.o" $MOD_CXX_LIB \
+    "$ROOT/runner/src/sha256.c" "$ROOT/runner/src/snes/tier2_capture.c" \
+    "$ROOT/runner/src/snes/interp_bridge.c" \
+    "$ROOT/runner/src/snes/cx4.c" \
+    -lm -o "$OUT/bridge_test_frameless_$frameless"
+"$OUT/bridge_test_frameless_$frameless" --frameless
+done
 
 echo "=== DSP-1 bus/core shell ==="
 "$CC" -std=c11 -Wall -Wextra -Werror -O1 \
@@ -368,6 +584,7 @@ echo "=== DSP-1 bus/core shell ==="
 
 "$CC" -std=c11 -Wall -Wextra -Werror -O1 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    -DSNESRECOMP_DSP1_HLE=0 \
     "$ROOT/tests/dsp1/dsp1_test.c" \
     "$ROOT/runner/src/snes/dsp1.c" \
     "$ROOT/runner/src/snes/dsp1_hle.c" \
@@ -394,6 +611,7 @@ echo "=== DSP-1 bus/core shell ==="
 
 "$CC" -std=c11 -Wall -Wextra -Werror -O1 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    -DSNESRECOMP_DSP1_HLE=0 \
     "$ROOT/tests/dsp1/dsp1_firmware_test.c" \
     "$ROOT/runner/src/snes/dsp1.c" \
     "$ROOT/runner/src/snes/dsp1_hle.c" \
@@ -471,6 +689,22 @@ echo "=== SA-1 CPU, mapping and peripherals ==="
     -o "$OUT/sa1_timer_span_test"
 "$OUT/sa1_timer_span_test"
 
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/sa1/sa1_timing_test.c" \
+    -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
+    "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_sha256.c" \
+    "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
+    "$OUT/mod_core_runtime.o" $MOD_CXX_LIB \
+    "$ROOT/runner/src/sha256.c" "$ROOT/runner/src/snes/tier2_capture.c" \
+    "$ROOT/runner/src/snes/interp816.c" \
+    -o "$OUT/sa1_timing_test"
+SNESRECOMP_SA1_TIMING=accurate "$OUT/sa1_timing_test"
+SNESRECOMP_SA1_TIMING=fast "$OUT/sa1_timing_test"
+for mode in fast hybrid; do
+  SNESRECOMP_SA1_TIMING=$mode "$OUT/sa1_test"
+done
+
 echo "=== manual joypad serial protocol ==="
 "$CC" -std=c11 -Wall -Wextra -Werror -O1 \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
@@ -511,11 +745,17 @@ echo "=== header SRAM size decoding ==="
     -o "$OUT/sram_size_header_test"
 "$OUT/sram_size_header_test"
 
+echo "=== when the battery save is written ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 -I "$ROOT/runner/src" \
+    "$ROOT/tests/sram/sram_watch_test.c" -o "$OUT/sram_watch_test"
+"$OUT/sram_watch_test"
+
 echo "=== unmapped cartridge reads return open bus ==="
 "$CC" -std=c11 -Wall -Wextra -Wno-unused-parameter -O1 \
     -ffunction-sections -fdata-sections \
     -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" -I "$ROOT/tests/cart" \
     "$ROOT/tests/cart/cart_unmapped_read_test.c" \
+    "$ROOT/runner/src/snes/snes_other.c" \
     "$ROOT/runner/src/cpu_state.c" \
     "$ROOT/runner/src/snes/cart.c" \
     $GC_SECTIONS_LINKER -o "$OUT/cart_unmapped_read_test"
@@ -565,6 +805,21 @@ echo "=== rollback state digest ==="
     -o "$OUT/rb_state_digest_test"
 "$OUT/rb_state_digest_test"
 
+echo "=== Per-clock S-DSP voice state before key-on ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 -DSNESRECOMP_TRACE=0 -DSNESRECOMP_DSP_NATIVE_MIX=0 \
+    -Wno-error=unknown-pragmas -Wno-error=comment \
+    -ffunction-sections -fdata-sections \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/audio/dsp_clock_voice_test.c" \
+    "$ROOT/runner/src/execution_mode.c" \
+    "$ROOT/runner/src/snes/dsp.c" \
+    "$ROOT/runner/src/snes/dsp_clock.c" \
+    "$ROOT/runner/src/snes/dsp_shadow.c" \
+    "$ROOT/runner/src/snes/audio_shadow.c" \
+    "$ROOT/runner/src/audio_trace.c" \
+    $GC_SECTIONS_LINKER -lm -o "$OUT/dsp_clock_voice_test"
+"$OUT/dsp_clock_voice_test"
+
 echo "=== APU guest-time pacing ==="
 "$CC" -std=c11 -Wall -Wextra -Werror \
     -Wno-error=unknown-pragmas -Wno-error=comment \
@@ -579,6 +834,19 @@ echo "=== APU guest-time pacing ==="
     $GC_SECTIONS_LINKER -o "$OUT/apu_port_guest_time_test"
 "$OUT/apu_port_guest_time_test"
 
+echo "=== SPC700 / S-DSP shared RAM at the access cycle ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 -DSNESRECOMP_DSP_NATIVE_MIX=0 \
+    -Wno-error=unknown-pragmas -Wno-error=comment \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/audio/apu_ram_dsp_timing_test.c" \
+    "$ROOT/runner/src/execution_mode.c" \
+    "$ROOT/runner/src/snes/apu.c" \
+    "$ROOT/runner/src/snes/spc.c" \
+    "$ROOT/runner/src/snes/dsp.c" \
+    "$ROOT/runner/src/snes/dsp_clock.c" \
+    -o "$OUT/apu_ram_dsp_timing_test"
+"$OUT/apu_ram_dsp_timing_test"
+
 echo "=== SPC700 DIV and ADDW ==="
 "$CC" -std=c11 -Wall -Wextra -Werror -O1 \
     -Wno-error=unknown-pragmas -Wno-error=comment \
@@ -591,6 +859,22 @@ echo "=== SPC700 DIV and ADDW ==="
     "$ROOT/runner/src/snes/dsp_clock.c" \
     -o "$OUT/spc_div_addw_test"
 "$OUT/spc_div_addw_test"
+
+echo "=== SPC700 recompiler against the interpreter ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 \
+    -Wno-error=unknown-pragmas -Wno-error=comment \
+    -DSNESRECOMP_SPC_RECOMP=1 -DSNESRECOMP_SPC_RECOMP_GEN=1 -DSNESRECOMP_DSP_NATIVE_MIX=1 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/spc/spc_recomp_test.c" \
+    "$ROOT/tests/spc/spc_recomp_test_gen.c" \
+    "$ROOT/runner/src/snes/spc_recomp.c" \
+    "$ROOT/runner/src/snes/apu.c" \
+    "$ROOT/runner/src/snes/spc.c" \
+    "$ROOT/runner/src/snes/dsp.c" \
+    "$ROOT/runner/src/execution_mode.c" \
+    "$ROOT/runner/src/snes/dsp_clock.c" \
+    -o "$OUT/spc_recomp_test"
+"$OUT/spc_recomp_test"
 
 echo "=== benchmark helper ==="
 "$CC" -std=c11 -Wall -Wextra -Werror -O1 \
@@ -707,6 +991,50 @@ else
     echo "  (skipped: no SDL headers)"
 fi
 
+echo "=== desktop pacing clock (refresh lock, vsync estimate, automatic frame delay) ==="
+# A simulated clock and display: no window, no real waiting.
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 -UNDEBUG \
+    -I "$ROOT/runner/src/desktop" \
+    -I "$ROOT/external/shared-cores/recomp-presentation-core/include" \
+    "$ROOT/tests/host/host_clock_test.c" \
+    "$ROOT/runner/src/desktop/host_clock.c" \
+    -lm -o "$OUT/host_clock_test"
+"$OUT/host_clock_test"
+
+echo "=== frame-time panel numbers ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 -UNDEBUG \
+    -I "$ROOT/runner/src/desktop" \
+    "$ROOT/tests/host/frame_times_test.c" \
+    -lm -o "$OUT/frame_times_test"
+"$OUT/frame_times_test"
+
+echo "=== save-state panel: every slot, by pad and by keyboard ==="
+if [ -n "$KB_SDL_LIBS" ]; then
+    "$CC" -std=c11 -Wall -Wextra -O1 -DSDL_MAIN_HANDLED $KB_SDL_DEF $KB_SDL_CFLAGS \
+        -I "$ROOT/runner/src" -I "$ROOT/recompiler/runtime" \
+        "$ROOT/tests/host/savestate_menu_test.c" \
+        "$ROOT/runner/src/snes_savestate_menu.c" \
+        "$ROOT/runner/src/snes_overlay_draw.c" \
+        $KB_SDL_LIBS -o "$OUT/savestate_menu_test"
+    ( cd "$OUT" && ./savestate_menu_test )
+else
+    echo "  (skipped: no SDL headers)"
+fi
+
+echo "=== battery save: a failed write is tried again ==="
+if [ -n "$KB_SDL_LIBS" ]; then
+    "$CC" -std=c11 -Wall -Wextra -O1 -DSDL_MAIN_HANDLED $KB_SDL_DEF $KB_SDL_CFLAGS \
+        -I "$ROOT/runner/src" -I "$ROOT/runner/src/desktop" \
+        -I "$ROOT/external/shared-cores/recomp-persistence-core/include" \
+        "$ROOT/tests/sram/sram_autosave_test.c" \
+        "$ROOT/runner/src/desktop/sram_autosave.c" \
+        "$ROOT/external/shared-cores/recomp-persistence-core/src/atomic_file.c" \
+        $KB_SDL_LIBS -o "$OUT/sram_autosave_test"
+    ( cd "$OUT" && ./sram_autosave_test )
+else
+    echo "  (skipped: no SDL headers)"
+fi
+
 echo "=== config.ini round trip (launcher-editable settings) ==="
 # Needs SDL headers for the keycode names config.c resolves [KeyMap] through
 # (no window, no device). Skipped rather than failed where they are absent.
@@ -722,6 +1050,28 @@ if [ -n "$KB_SDL_LIBS" ]; then
         "$ROOT/runner/src/util.c" \
         $KB_SDL_LIBS -o "$OUT/config_roundtrip_test"
     ( cd "$OUT" && ./config_roundtrip_test )
+else
+    echo "  (skipped: no SDL headers)"
+fi
+
+echo "=== settings menu pages (sub-lists) ==="
+# SDL headers for the keycode names only. Without pkg-config,
+# SNESRECOMP_TEST_SDL3_INCLUDE=<dir holding SDL3/> supplies them.
+MENU_SDL_FLAGS=""
+if [ -n "$KB_SDL_LIBS" ]; then
+    MENU_SDL_FLAGS="$KB_SDL_DEF $KB_SDL_CFLAGS"
+elif [ -n "${SNESRECOMP_TEST_SDL3_INCLUDE:-}" ]; then
+    MENU_SDL_FLAGS="-DSNESRECOMP_SDL3=1 -I$SNESRECOMP_TEST_SDL3_INCLUDE"
+fi
+if [ -n "$MENU_SDL_FLAGS" ]; then
+    # shellcheck disable=SC2086
+    "$CC" -std=c11 -Wall -Wextra -Werror -O1 -DSDL_MAIN_HANDLED $MENU_SDL_FLAGS \
+        -I "$ROOT/runner/src" \
+        "$ROOT/tests/host/settings_menu_test.c" \
+        "$ROOT/runner/src/snes_settings_menu.c" \
+        "$ROOT/runner/src/snes_overlay_draw.c" \
+        -o "$OUT/settings_menu_test"
+    "$OUT/settings_menu_test"
 else
     echo "  (skipped: no SDL headers)"
 fi
@@ -748,6 +1098,7 @@ echo "=== mod runtime: presentation_only is not compared by netplay ==="
     -I "$ROOT/runner/src" \
     -x c++ "$ROOT/tests/netplay/mod_presentation_only_test.c" \
     "$ROOT/runner/src/mod_runtime.cpp" \
+    "$ROOT/tests/mod_resources/no_native_program.cpp" \
     -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/runtime.cpp" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
@@ -771,6 +1122,7 @@ echo "=== mod runtime: exceptions stay inside the C boundary ==="
     -I "$ROOT/runner/src" \
     "$ROOT/tests/mod_resources/c_boundary_test.cpp" \
     -x c++ "$ROOT/runner/src/mod_runtime.cpp" \
+    "$ROOT/tests/mod_resources/no_native_program.cpp" \
     -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/runtime.cpp" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
@@ -786,6 +1138,7 @@ echo "=== mod runtime: input transforms ==="
     -I "$ROOT/runner/src" \
     "$ROOT/tests/mod_resources/input_transform_test.cpp" \
     -x c++ "$ROOT/runner/src/mod_runtime.cpp" \
+    "$ROOT/tests/mod_resources/no_native_program.cpp" \
     -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/runtime.cpp" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
@@ -801,6 +1154,7 @@ echo "=== mod runtime: long and UTF-8 catalog paths ==="
     -I "$ROOT/runner/src" \
     "$ROOT/tests/mod_resources/long_path_test.cpp" \
     -x c++ "$ROOT/runner/src/mod_runtime.cpp" \
+    "$ROOT/tests/mod_resources/no_native_program.cpp" \
     -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/runtime.cpp" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
@@ -816,6 +1170,7 @@ echo "=== mod runtime: shipped catalog beside a --data-dir root ==="
     -I "$ROOT/runner/src" \
     "$ROOT/tests/mod_resources/shipped_root_test.cpp" \
     -x c++ "$ROOT/runner/src/mod_runtime.cpp" \
+    "$ROOT/tests/mod_resources/no_native_program.cpp" \
     -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/runtime.cpp" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
@@ -835,6 +1190,7 @@ if [ -f "$RECOMP_UI_SRC/recomp_launcher.h" ]; then
         -I "$ROOT/runner/src" -I "$RECOMP_UI_SRC" \
         "$ROOT/tests/mod_resources/feature_requires_test.cpp" \
         -x c++ "$ROOT/runner/src/mod_runtime.cpp" \
+    "$ROOT/tests/mod_resources/no_native_program.cpp" \
     -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/runtime.cpp" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
@@ -848,6 +1204,7 @@ if [ -f "$RECOMP_UI_SRC/recomp_launcher.h" ]; then
         -I "$ROOT/runner/src" -I "$RECOMP_UI_SRC" \
         "$ROOT/tests/mod_resources/exclusive_plugin_test.cpp" \
         -x c++ "$ROOT/runner/src/mod_runtime.cpp" \
+    "$ROOT/tests/mod_resources/no_native_program.cpp" \
     -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/runtime.cpp" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
@@ -861,6 +1218,7 @@ if [ -f "$RECOMP_UI_SRC/recomp_launcher.h" ]; then
         -I "$ROOT/runner/src" -I "$RECOMP_UI_SRC" \
         "$ROOT/tests/mod_resources/distinct_options_test.cpp" \
         -x c++ "$ROOT/runner/src/mod_runtime.cpp" \
+    "$ROOT/tests/mod_resources/no_native_program.cpp" \
         -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_sha256.c" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/runtime.cpp" \
@@ -875,6 +1233,7 @@ if [ -f "$RECOMP_UI_SRC/recomp_launcher.h" ]; then
         -I "$ROOT/runner/src" -I "$RECOMP_UI_SRC" \
         "$ROOT/tests/mod_resources/msu_file_selection_test.cpp" \
         -x c++ "$ROOT/runner/src/mod_runtime.cpp" \
+    "$ROOT/tests/mod_resources/no_native_program.cpp" \
     -I "$ROOT/external/shared-cores/recomp-mod-core/include" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/runtime.cpp" \
     "$ROOT/external/shared-cores/recomp-mod-core/src/rmod_crc32.c" \
@@ -1021,38 +1380,74 @@ echo "=== Super FX PC hooks ==="
 # Skipped rather than failed where SDL headers are absent, like the keybinds
 # test above.
 if pkg-config --exists sdl2 2>/dev/null; then
-    RTL_UNIT_FLAGS="$(pkg-config --cflags sdl2) -Umain -DSDL_MAIN_HANDLED -std=c11 -O2 -flto -fwhole-program -ffunction-sections -fdata-sections -DSNESRECOMP_TRACE=0 -D_POSIX_C_SOURCE=200809L -I $ROOT/runner/src/desktop -I $ROOT/runner/src -I $ROOT/external/shared-cores/recomp-persistence-core/include"
+    RTL_UNIT_FLAGS="$(pkg-config --cflags sdl2) -Umain -DSDL_MAIN_HANDLED -std=c11 -O2 -flto -fwhole-program -ffunction-sections -fdata-sections -DSNESRECOMP_TRACE=0 -D_POSIX_C_SOURCE=200809L -I $ROOT/runner/src/desktop -I $ROOT/runner/src -I $ROOT/external/shared-cores/recomp-persistence-core/include -I $ROOT/external/shared-cores/recomp-audio-core/include"
+    # common_rtl.c delivers host audio through recomp-audio-core.
+    RTL_AUDIO_CORE="$ROOT/external/shared-cores/recomp-audio-core/src/recomp_audio.c"
 
     echo "=== audio delivery + console reset ==="
-    "$CC" $RTL_UNIT_FLAGS "$ROOT/tests/audio_delivery_test.c" \
+    "$CC" $RTL_UNIT_FLAGS "$RTL_AUDIO_CORE" "$ROOT/tests/audio_delivery_test.c" \
         "$ROOT/runner/src/snes/dsp.c" "$ROOT/runner/src/snes/dsp_clock.c" "$ROOT/runner/src/audio_trace.c" \
         "$ROOT/runner/src/execution_mode.c" \
         -Wl,--gc-sections -lm -o "$OUT/audio_delivery_test"
     "$OUT/audio_delivery_test"
 
+    echo "=== SA-1 window access after a DRAM refresh stall ==="
+    "$CC" $RTL_UNIT_FLAGS "$RTL_AUDIO_CORE" -I "$ROOT/runner/src/snes" -I "$ROOT/tests/dma" \
+        "$ROOT/tests/sa1/sa1_access_refresh_test.c" \
+        "$ROOT/runner/src/snes/snes.c" "$ROOT/runner/src/snes/dma.c" "$ROOT/runner/src/snes/sdd1.c" \
+        "$ROOT/runner/src/snes/dsp.c" "$ROOT/runner/src/snes/dsp_clock.c" "$ROOT/runner/src/audio_trace.c" \
+        -Wl,--gc-sections -lm -o "$OUT/sa1_access_refresh_test"
+    "$OUT/sa1_access_refresh_test"
+
     echo "=== APU port word writes on the master-clock timeline ==="
-    "$CC" $RTL_UNIT_FLAGS "$ROOT/tests/audio_apu_word_write_test.c" \
+    "$CC" $RTL_UNIT_FLAGS "$RTL_AUDIO_CORE" "$ROOT/tests/audio_apu_word_write_test.c" \
+        "$ROOT/runner/src/execution_mode.c" \
         "$ROOT/runner/src/snes/dsp.c" "$ROOT/runner/src/snes/dsp_clock.c" "$ROOT/runner/src/audio_trace.c" \
         "$ROOT/runner/src/snes/apu.c" "$ROOT/runner/src/snes/spc.c" \
         -Wl,--gc-sections -lm -o "$OUT/audio_apu_word_write_test"
     "$OUT/audio_apu_word_write_test"
 
+    echo "=== master-clock APU timeline default and opt-out ==="
+    "$CC" $RTL_UNIT_FLAGS "$RTL_AUDIO_CORE" "$ROOT/tests/apu_master_clock_default_test.c" \
+        "$ROOT/runner/src/snes/dsp.c" "$ROOT/runner/src/snes/dsp_clock.c" "$ROOT/runner/src/audio_trace.c" \
+        -Wl,--gc-sections -lm -o "$OUT/apu_master_clock_default_test"
+    for mode in default env0 env1 envempty api_false api_over_env; do
+        "$OUT/apu_master_clock_default_test" "$mode"
+    done
+
     echo "=== DMA snapshot layouts ==="
-    "$CC" $RTL_UNIT_FLAGS "$ROOT/tests/dma_snapshot_test.c" \
+    "$CC" $RTL_UNIT_FLAGS "$RTL_AUDIO_CORE" "$ROOT/tests/dma_snapshot_test.c" \
         "$ROOT/runner/src/snes/dma.c" \
         -Wl,--gc-sections -lm -o "$OUT/dma_snapshot_test"
     "$OUT/dma_snapshot_test"
 
+    echo "=== a state slot keeps the in-game saves (opt-in) ==="
+    "$CC" $RTL_UNIT_FLAGS "$RTL_AUDIO_CORE" "$ROOT/tests/battery_keep_test.c" \
+        "$ROOT/runner/src/snes/dma.c" \
+        -Wl,--gc-sections -lm -o "$OUT/battery_keep_test"
+    "$OUT/battery_keep_test"
+
+    echo "=== a failed state save leaves the slot's old state ==="
+    "$CC" $RTL_UNIT_FLAGS "$RTL_AUDIO_CORE" "$ROOT/tests/state_file_replace_test.c" \
+        "$ROOT/runner/src/snes/dma.c" \
+        -Wl,--gc-sections -lm -o "$OUT/state_file_replace_test"
+    ( cd "$OUT" && ./state_file_replace_test )
+
     echo "=== 16-bit VRAM stores reach the raster journal ==="
-    "$CC" $RTL_UNIT_FLAGS "$ROOT/tests/ppu/vram_word_store_test.c" \
+    "$CC" $RTL_UNIT_FLAGS "$RTL_AUDIO_CORE" "$ROOT/tests/ppu/vram_word_store_test.c" \
         "$ROOT/runner/src/snes/ppu.c" "$ROOT/runner/src/snes/ppu_legacy.c" \
         "$ROOT/runner/src/snes/hd_jobs.c" \
         -Wl,--gc-sections -lm -o "$OUT/vram_word_store_test"
     "$OUT/vram_word_store_test"
 else
     for t in "audio delivery + console reset" \
+             "SA-1 window access after a DRAM refresh stall" \
              "APU port word writes on the master-clock timeline" \
-             "DMA snapshot layouts" "16-bit VRAM stores reach the raster journal"; do
+             "master-clock APU timeline default and opt-out" \
+             "DMA snapshot layouts" \
+             "a state slot keeps the in-game saves (opt-in)" \
+             "a failed state save leaves the slot's old state" \
+             "16-bit VRAM stores reach the raster journal"; do
         echo "=== $t ==="
         echo "  (skipped: no SDL headers)"
     done

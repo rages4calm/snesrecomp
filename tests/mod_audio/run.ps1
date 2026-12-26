@@ -7,7 +7,7 @@ $args = @(
     "-I$root\runner\src",
     "$root\tests\mod_audio\mod_audio_test.c",
     "$root\runner\src\mod_audio.c",
-    "-o", $out
+    "-lm", "-o", $out
 )
 New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
 Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue

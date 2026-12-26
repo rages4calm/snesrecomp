@@ -1,2 +1,9 @@
 schema = 1
 identity_file = "rom_identity.txt"
+# Compiled code charges time per instruction block, stops where the frame
+# stops and is resumed there. Without these three a new port interprets code it
+# has already compiled, and the game drifts from the original's timing
+# (docs/GAP_BRACKET.md, docs/REGION_PACED_TIMING.md).
+instruction_blocks = true
+region_paced = true
+aot_resume = true

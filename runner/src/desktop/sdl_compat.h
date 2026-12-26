@@ -332,6 +332,20 @@ static inline void snesrecomp_sdl_set_fullscreen(
 #endif
 }
 
+/* Typed text (SDL_TEXTINPUT events) on or off; on a phone it also shows and
+ * hides the system keyboard. */
+static inline void snesrecomp_sdl_text_input(SDL_Window *window, bool on) {
+#if SNESRECOMP_SDL3
+  if (!window) return;
+  if (on) SDL_StartTextInput(window);
+  else SDL_StopTextInput(window);
+#else
+  (void)window;
+  if (on) SDL_StartTextInput();
+  else SDL_StopTextInput();
+#endif
+}
+
 static inline void snesrecomp_sdl_show_cursor(bool visible) {
 #if SNESRECOMP_SDL3
   if (visible) SDL_ShowCursor();

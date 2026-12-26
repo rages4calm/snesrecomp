@@ -4,7 +4,11 @@
  * INI lives next to the exe as keybinds.ini. Auto-generated with sane
  * defaults when missing. Edit and restart to apply.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE /* readlink, realpath */
+#endif
 #include "keybinds.h"
+#include "appimage_path.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -159,9 +163,9 @@ static char s_ini_path[512] = {0};
 static void derive_ini_path(const char *exe_path) {
 #if defined(__linux__)
     /* Match host_paths.c: argv[0] names the read-only AppImage payload,
-     * while APPIMAGE names the file beside the launcher's writable settings. */
-    const char *appimage = getenv("APPIMAGE");
-    if (appimage && *appimage) exe_path = appimage;
+     * while the .AppImage file is beside the launcher's writable settings. */
+    const char *appimage = snesrecomp_appimage_path();
+    if (appimage) exe_path = appimage;
 #endif
     if (!exe_path || !*exe_path) {
         strcpy(s_ini_path, "keybinds.ini");

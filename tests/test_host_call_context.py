@@ -38,6 +38,8 @@ class HostContext(unittest.TestCase):
         source+=function(bridge,'void interp_bridge_with_host_context(')
         source+='static int aot_resume_on(void) { return 1; }\n'
         source+='int cpu_dispatch_pc_matches(uint32 a,uint32 b) { return a==b; }\n'
+        source+='static int aotr_on(uint32_t pc24) { (void)pc24; return 0; }\n'
+        source+='static void aotr_log(uint32_t pc24,uint16_t s,const char *fmt,...) { (void)pc24;(void)s;(void)fmt; }\n'
         source+=function(bridge,'static void aot_resume_note_handback(')
         source+=function(bridge,'static int aot_resume_take_handback(')
         source+=r'''

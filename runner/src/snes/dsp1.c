@@ -16,6 +16,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Physical unsupported-command events survive guest reset/rewind. */
+static uint64_t s_dsp1_unsupported[256];
+
+void dsp1_report_unsupported(FILE *stream) {
+  uint64_t total = 0;
+  for (unsigned op = 0; op < 256; ++op) total += s_dsp1_unsupported[op];
+  fprintf(stream, "{\"snesrecomp_dsp1\":{\"compiled_backend\":\"%s\","
+      "\"unsupported_commands\":%llu,\"by_opcode\":{",
+      dsp1_build_implementation(), (unsigned long long)total);
+  int comma = 0;
+  for (unsigned op = 0; op < 256; ++op) if (s_dsp1_unsupported[op]) {
+    fprintf(stream, "%s\"%02x\":%llu", comma ? "," : "", op,
+        (unsigned long long)s_dsp1_unsupported[op]);
+    comma = 1;
+  }
+  fputs("},\"scope\":\"physical command refusals; all instances and speculative work\"}}\n", stream);
+}
+
 enum {
   kSnesMasterHz = 21477272,
   kDsp1Hz = 7600000,
@@ -371,6 +389,7 @@ static int dsp1_timing_trace_enabled(void) {
   static int initialized;
   static int enabled;
   if (!initialized) {
+    /* SNESRECOMP_DSP1_TIMING_TRACE=1: log DSP-1 LLE cycles per command stage ([dsp1-timing]) and per full command with its inputs ([dsp1-compute]). */
     const char *value = getenv("SNESRECOMP_DSP1_TIMING_TRACE");
     enabled = value && value[0] == '1';
     initialized = 1;
@@ -537,11 +556,13 @@ static void dsp1_hle_fail(Dsp1 *d, uint8_t command) {
   d->r.sr.drc = 1;
   d->r.sr.drs = 0;
   d->r.sr.rqm = 0;
-  dsp1_hle_dump_host_trace(d);
-  fprintf(stderr,
-          "[dsp1] HLE stopped on unsupported or invalid command %02x; "
-          "rebuild with SNESRECOMP_DSP1_IMPL=LLE and provide firmware\n",
-          command);
+  if (++s_dsp1_unsupported[command] == 1) {
+    dsp1_hle_dump_host_trace(d);
+    fprintf(stderr,
+            "[dsp1] unsupported or invalid command %02x; counted, "
+            "protocol stopped (no original firmware fallback in this HLE build)\n",
+            command);
+  }
 }
 
 static int dsp1_hle_run_command(Dsp1 *d) {
@@ -936,6 +957,7 @@ int dsp1_load_variant_firmware(Dsp1 *d, int variant, const char *rom_path) {
 
   char env_name[24], file[16], bin[16], alt[24];
   snprintf(env_name, sizeof env_name, "SNESRECOMP_DSP%d_ROM", variant);
+  /* SNESRECOMP_DSP<n>_ROM=<path> (n = 1-4, e.g. SNESRECOMP_DSP1_ROM): firmware file for DSP-n, tried before the default dsp<n>.rom/.bin names. LLE only. */
   const char *env = getenv(env_name);
   if (env && env[0] && dsp1_load_firmware_file(d, env)) return 1;
 

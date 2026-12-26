@@ -64,9 +64,11 @@ _UNRESOLVED_CALL_TARGETS: set = set()
 # JSR/JSL target addresses against the LoROM mapping. Targets that
 # resolve to RAM (pc < $8000) or beyond the ROM extent arise from the
 # decoder following unreachable bytes past an RTS (the bytes happen to
-# look like a JSL with garbage operands) — they would crash on real
-# hardware too. Skipping the call emit avoids the need for hand-written
-# stub functions in cfg.
+# look like a JSL with garbage operands; they would crash on real
+# hardware too) or from a game that runs code it copied to RAM. Neither has
+# a body to compile, so the site hands the target to the interpreter.
+from v2.source_reads import recorded_length
+
 _ROM_SIZE: int = 0
 _REJECTED_CALL_TARGETS: set = set()
 
@@ -84,6 +86,11 @@ def set_rom_size(size: int) -> None:
 # and hardcodes the single variant for the bound (m, x). Diagnostic
 # only; see cfg_loader.BankCfg.force_variant_at for use rationale.
 _FORCE_VARIANT_AT: Dict[int, Tuple[int, int]] = {}
+
+# Callees whose return widths a cfg declared (`exit_mx_at`, `exit_mx_variant`,
+# `exit_mx_set`, `func ... exit_mx:`) instead of the analyzer proving them.
+# emit_function checks the live widths after a call to one of these.
+_DECLARED_EXITS: frozenset = frozenset()
 
 # Source PC for the IR op currently being emitted. IR ops intentionally
 # stay small and do not carry instruction addresses; emit_function passes
@@ -165,6 +172,32 @@ def set_force_variant_at(d: Dict[int, Tuple[int, int]]) -> None:
     _FORCE_VARIANT_AT = dict(d) if d else {}
 
 
+def set_declared_exits(cfgs) -> None:
+    """Collect the callees whose return widths `cfgs` declare.
+
+    A replaced routine (`hle_func`) is left out: its widths are part of the
+    host function's own contract, which need not keep the live P."""
+    global _DECLARED_EXITS
+    declared = set()
+    for cfg in cfgs:
+        replaced = {pc & 0xFFFF for pc in (getattr(cfg, 'hle_func', None) or ())}
+        for field in ('exit_mx_at', 'declared_exit_mx_at_per_variant', 'exit_mx_set'):
+            for bank, pc, *_ in getattr(cfg, field, None) or ():
+                if (pc & 0xFFFF) not in replaced:
+                    declared.add(((bank & 0xFF) << 16) | (pc & 0xFFFF))
+    _DECLARED_EXITS = frozenset(declared)
+
+
+def has_declared_exit(pc24: int) -> bool:
+    return (pc24 & 0xFFFFFF) in _DECLARED_EXITS or _mirror_of(pc24) in _DECLARED_EXITS
+
+
+def _mirror_of(pc24: int):
+    from snes65816 import rom_bank_mirror
+    mirror = rom_bank_mirror((pc24 >> 16) & 0xFF)
+    return None if mirror is None else (mirror << 16) | (pc24 & 0xFFFF)
+
+
 def take_rejected_call_targets() -> set:
     """Return + clear the set of Call targets rejected as out-of-ROM.
     Diagnostic for v2_regen + tests."""
@@ -192,7 +225,7 @@ def _is_invalid_lorom_call_target(addr_24: int) -> bool:
     if _ROM_SIZE > 0:
         canon_bank = (addr_24 >> 16) & 0x7F
         offset = canon_bank * 0x8000 + (pc - 0x8000)
-        if offset >= _ROM_SIZE:
+        if offset >= recorded_length(_ROM_SIZE, "buffer"):
             return True
     return False
 
@@ -305,6 +338,19 @@ def has_exact_variant(addr_24: int, m: int, x: int) -> bool:
         # must not authorize a symbol that was never emitted at this PC.
         return ((m & 1), (x & 1)) in _VALID_VARIANTS.get(addr_24 & 0xFFFFFF, ())
     return ((m & 1), (x & 1)) in set(valid_variant_list(addr_24))
+
+
+def _propagate_status_lines(indent: str, var: str) -> List[str]:
+    """A call's non-NORMAL status leaves this function as SKIP-(N-1), the
+    same as pb_save_restore_envelope's propagation (the per-line scanner adds
+    RecompStackPop() before the `return`)."""
+    return [
+        f"{indent}if ({var} != RECOMP_RETURN_NORMAL) {{",
+        f"{indent}  cpu_trace_event(cpu, 0, CPU_TR_NLR_PROPAGATE, (uint8){var}, 0);",
+        f"{indent}  cpu_trace_mark_nlr_exit(BD_EXIT_KIND_SKIP_PROPAGATION);",
+        f"{indent}  return (RecompReturn)((int){var} - 1);",
+        f"{indent}}}",
+    ]
 
 
 def variant_dispatch_case_lines(addr_24: int, base_name: str,
@@ -598,23 +644,14 @@ def _segref_addr_expr(seg: SegRef, pointer_expr: Optional[str] = None) -> tuple:
         eff24 = f"(((uint32)cpu->DB << 16) + (uint32){pointer}{idx})"
         return (f"(uint8)({eff24} >> 16)", f"(uint16){eff24}")
     if k == SegKind.DP_INDIRECT_LONG:
-        # ((D + dp) long) (+ Y).  The indexed form adds Y to the full
-        # 24-bit pointer, including carry into the bank.  Keeping the pointer's
-        # bank byte while truncating only (word + Y) misreads every exact bank
-        # crossing.  DKC2's decompressor exposed this with [$34],Y where
-        # $DF:D537 + $2AC9 must read $E0:0000, not $DF:0000.
-        ptr_addr = f"(uint16)(cpu->D + {seg.offset:#06x})"
-        bank_expr = f"cpu_read8(cpu, 0x00, (uint16)({ptr_addr} + 2))"
-        if seg.index is None:
-            return (bank_expr, f"cpu_read16(cpu, 0x00, {ptr_addr})")
-        idx_reg = "cpu->X" if seg.index == Reg.X else "cpu->Y"
-        base24 = (f"(((uint32){bank_expr} << 16) | "
-                  f"(uint32)cpu_read16(cpu, 0x00, {ptr_addr}))")
-        eff24 = f"({base24} + (uint32){idx_reg})"
-        return (f"(uint8)(({eff24}) >> 16)", f"(uint16)({eff24})")
+        # The pointer bytes are fetched in order by _cached_segref_addr;
+        # adding Y and splitting the effective address must not reread them.
+        assert pointer_expr is not None
+        effective = f"({pointer_expr}{idx})"
+        return (f"(uint8)({effective} >> 16)", f"(uint16){effective}")
     if k == SegKind.ABS_INDIRECT:
         return ("cpu->PB",
-                f"cpu_read16(cpu, cpu->PB, (uint16){seg.offset:#06x})")
+                f"cpu_read16(cpu, 0x00, (uint16){seg.offset:#06x})")
     if k == SegKind.ABS_INDIRECT_X:
         return ("cpu->PB",
                 f"cpu_read16(cpu, cpu->PB, (uint16)({seg.offset:#06x} + cpu->X))")
@@ -643,32 +680,41 @@ def _cached_segref_addr(seg: SegRef, name: str) -> tuple:
         prefix = [f"uint16 {name} = cpu_read16(cpu, 0x00, "
                   f"(uint16)({base} + {seg.offset:#06x}));"]
         return prefix, *_segref_addr_expr(seg, name)
+    if seg.kind == SegKind.DP_INDIRECT_LONG:
+        ptr_addr = f"(uint16)(cpu->D + {seg.offset:#06x})"
+        prefix = [f"uint32 {name} = cpu_read16(cpu, 0x00, {ptr_addr});",
+                  f"{name} |= (uint32)cpu_read8(cpu, 0x00, (uint16)({ptr_addr} + 2)) << 16;"]
+        return prefix, *_segref_addr_expr(seg, name)
     return [], *_segref_addr_expr(seg)
+
+
+def _linear_data_word(seg: SegRef, width: int) -> bool:
+    if width != 2:
+        return False
+    if seg.kind in (SegKind.LONG, SegKind.ABS_BANK):
+        return seg.index is not None or seg.offset == 0xffff
+    return seg.kind in (SegKind.DP_INDIRECT, SegKind.DP_INDIRECT_X,
+                        SegKind.DP_INDIRECT_LONG, SegKind.STACK_REL_INDIRECT_Y)
+
+
+def _data_read_fn(seg: SegRef, width: int) -> str:
+    return "cpu_read16_linear" if _linear_data_word(seg, width) else widths.read_fn(width)
+
+
+def _data_write_fn(seg: SegRef, width: int) -> str:
+    return "cpu_write16_linear" if _linear_data_word(seg, width) else widths.write_fn(width)
 
 
 def _emit_read(op: Read) -> List[str]:
     prefix, bank, addr = _cached_segref_addr(op.seg, f"_ptr{op.out.vid}")
-    if prefix and op.width == 2:
-        # The high data byte also carries at xx:FFFF. cpu_read16's generic
-        # API intentionally wraps within a bank, as required by pointer reads.
-        return prefix + [f"uint16 {_v(op.out)};", f"if ({addr} == 0xffff) {{",
-            f"  uint8 _lo = cpu_read8(cpu, {bank}, 0xffff);",
-            f"  {_v(op.out)} = (uint16)(_lo | ((uint16)cpu_read8(cpu, "
-            f"(uint8)({bank} + 1), 0) << 8));", "} else {",
-            f"  {_v(op.out)} = cpu_read16(cpu, {bank}, {addr});", "}"]
-    return prefix + [f"{widths.ctype(op.width)} {_v(op.out)} = "
-            f"{widths.read_fn(op.width)}(cpu, {bank}, {addr});"]
+    fn = _data_read_fn(op.seg, op.width)
+    return prefix + [f"{widths.ctype(op.width)} {_v(op.out)} = {fn}(cpu, {bank}, {addr});"]
 
 
 def _emit_write(op: Write) -> List[str]:
     prefix, bank, addr = _cached_segref_addr(op.seg, "_ptr")
-    line = f"{widths.write_fn(op.width)}(cpu, {bank}, {addr}, {_v(op.src)});"
-    if prefix and op.width == 2:
-        return ["{"] + ["  " + s for s in prefix] + [
-            f"  if ({addr} == 0xffff) {{",
-            f"    cpu_write8(cpu, {bank}, 0xffff, (uint8){_v(op.src)});",
-            f"    cpu_write8(cpu, (uint8)({bank} + 1), 0, (uint8)({_v(op.src)} >> 8));",
-            "  } else {", "    " + line, "  }", "}"]
+    fn = _data_write_fn(op.seg, op.width)
+    line = f"{fn}(cpu, {bank}, {addr}, {_v(op.src)});"
     if prefix:
         return ["{"] + ["  " + s for s in prefix + [line]] + ["}"]
     return [line]
@@ -959,9 +1005,9 @@ def _emit_incmem(op: IncMem) -> List[str]:
     ctype = widths.ctype(op.width)
     lines = [
         "{",
-        f"  {ctype} _im = {widths.read_fn(op.width)}(cpu, {bank}, {addr});",
+        f"  {ctype} _im = {_data_read_fn(op.seg, op.width)}(cpu, {bank}, {addr});",
         f"  _im = ({ctype})(_im {delta});",
-        f"  {widths.write_fn(op.width)}(cpu, {bank}, {addr}, _im);",
+        f"  {_data_write_fn(op.seg, op.width)}(cpu, {bank}, {addr}, _im);",
     ]
     lines.extend(f"  {s}" for s in widths.set_nz_no_p("_im", op.width))
     lines.append("}")
@@ -1000,9 +1046,9 @@ def _emit_bitsetmem(op: BitSetMem) -> List[str]:
     ctype = widths.ctype(op.width)
     return [
         "{",
-        f"  {ctype} _m = {widths.read_fn(op.width)}(cpu, {bank}, {addr});",
+        f"  {ctype} _m = {_data_read_fn(op.seg, op.width)}(cpu, {bank}, {addr});",
         f"  cpu->_flag_Z = ((_m & cpu->A) == 0) ? 1 : 0;",
-        f"  {widths.write_fn(op.width)}(cpu, {bank}, {addr}, ({ctype})(_m | cpu->A));",
+        f"  {_data_write_fn(op.seg, op.width)}(cpu, {bank}, {addr}, ({ctype})(_m | cpu->A));",
         "}",
     ]
 
@@ -1012,9 +1058,9 @@ def _emit_bitclearmem(op: BitClearMem) -> List[str]:
     ctype = widths.ctype(op.width)
     return [
         "{",
-        f"  {ctype} _m = {widths.read_fn(op.width)}(cpu, {bank}, {addr});",
+        f"  {ctype} _m = {_data_read_fn(op.seg, op.width)}(cpu, {bank}, {addr});",
         f"  cpu->_flag_Z = ((_m & cpu->A) == 0) ? 1 : 0;",
-        f"  {widths.write_fn(op.width)}(cpu, {bank}, {addr}, ({ctype})(_m & ~cpu->A));",
+        f"  {_data_write_fn(op.seg, op.width)}(cpu, {bank}, {addr}, ({ctype})(_m & ~cpu->A));",
         "}",
     ]
 
@@ -1053,6 +1099,8 @@ def _emit_sepflags(op: SepFlags) -> List[str]:
 
 
 def _emit_xce(op: XCE) -> List[str]:
+    # Entering emulation forces M=X=1, clears the index high bytes and pins
+    # the stack to page 1 (S high = $01). W65C816S datasheet, emulation mode.
     return [
         "{",
         "  uint8 _old_p = cpu->P;",
@@ -1060,6 +1108,7 @@ def _emit_xce(op: XCE) -> List[str]:
         "  cpu->emulation = cpu->_flag_C;",
         "  cpu->_flag_C = _t;",
         "  if (cpu->emulation) { cpu->m_flag = 1; cpu->x_flag = 1; cpu->X &= 0xFFu; cpu->Y &= 0xFFu;",
+        "                        cpu->S = (uint16)(0x0100u | (cpu->S & 0xFFu));",
         "                        cpu_mirrors_to_p(cpu); }",
         "  cpu_trace_px_record(cpu, 0, 7 /*XCE*/, _old_p, cpu->P);",
         "}",
@@ -1302,13 +1351,13 @@ def _emit_transfer(op: Transfer) -> List[str]:
     Everything else does."""
     src = _reg(op.src)
     dst = _reg(op.dst)
-    # TXS, TCS: no flag update, no width check (S is always 16-bit native).
-    # TXS only transfers low byte of X (S high stays); TCS transfers all 16
-    # bits. v1 emit didn't distinguish. Trace S changes for hunt-the-bug.
+    # TXS, TCS: no flag update, no width check. Native mode copies all 16 bits;
+    # emulation mode (boot code before XCE) keeps S in page 1.
+    # Trace S changes for hunt-the-bug.
     if op.dst == Reg.S:
         return [
             "{ uint16 _old_s = cpu->S;",
-            f"  {dst} = {src};",
+            f"  {dst} = cpu->emulation ? (uint16)(0x0100u | ({src} & 0xFFu)) : {src};",
             "  /* trace_event uses extra0/extra1 for old/new S high bytes */",
             "  cpu_trace_event(cpu, 0, CPU_TR_DB_WRITE,",
             "                  (uint8)(_old_s >> 8), cpu->S); }",
@@ -1582,7 +1631,7 @@ def _emit_indirect_dispatch(insn) -> List[str]:
                 "  /* PEI(dp); RTS consumes target-1 as an internal goto */")
         else:
             lines.append(
-                f"  uint16 _target = cpu_read16(cpu, cpu->PB, (uint16)0x{ptr:04x});"
+                f"  uint16 _target = cpu_read16(cpu, 0x00, (uint16)0x{ptr:04x});"
                 "  /* absolute indirect dispatch: switch on the loaded pointer */")
         lines.append("  switch (_target) {")
         seen_cases = set()
@@ -1680,7 +1729,7 @@ def _emit_indirect_dispatch(insn) -> List[str]:
                 "  /* switch on the loaded pointer */")
         else:
             lines.append(
-                f"  uint16 _target = cpu_read16(cpu, cpu->PB, (uint16)0x{ptr:04x});"
+                f"  uint16 _target = cpu_read16(cpu, 0x00, (uint16)0x{ptr:04x});"
                 "  /* absolute indirect dispatch: switch on the loaded pointer */"
             )
         if is_rts_stack_dispatch:
@@ -1805,12 +1854,23 @@ def _emit_indirect_dispatch(insn) -> List[str]:
             # form pushed it above; the PEA+JMP form's PEA pushed it) so
             # the fall-through resumes balanced — as if the unreached
             # handler had returned immediately.
-            lines.append("    default:")
+            # The loaded pointer is concrete, so run it on the interpreter
+            # tier (as the indexed form's out-of-range arm does) instead of
+            # unpopping the frame and silently skipping the handler; its
+            # status propagates like an in-range LLE handler's.
+            unknown_target = (
+                "_target" if kind == 'long'
+                else "((uint32)cpu->PB << 16) | _target")
+            lines.append("    default: {")
             lines.append(
                 f"      (void)cpu_trace_dispatch_oob(cpu, 0x{site_pc24:06x}, _target);")
             lines.append(
-                f"      cpu->S = (uint16)(cpu->S + {miss_cleanup_size});  /* unpop unconsumed call frame */")
+                f"      RecompReturn _r_oob = interp_tier_run_call_frame(cpu, {unknown_target}, "
+                f"0x{site_pc24:06x}u, {2 if is_jsr else call_frame_size}, NULL);"
+                "  /* unknown pointer: run it on the interpreter tier */")
+            lines.extend(_propagate_status_lines("      ", "_r_oob"))
             lines.append("      break;")
+            lines.append("    }")
         else:
             lines.append("    default: break;")
         lines.append("  }")
@@ -1878,10 +1938,17 @@ def _emit_indirect_dispatch(insn) -> List[str]:
         out = [f"{indent}(void)cpu_trace_dispatch_oob(cpu, 0x{site_pc24:06x}, _idx);"]
         if is_jsr or is_call:
             if live_target:
+                # The handler can yield (a frame wait unwinds through here) or
+                # return non-locally, exactly like an in-range LLE handler, so
+                # its status propagates the same way. Discarding it ran the
+                # post-JSR code while the handler was still suspended
+                # (Breath of Fire $8A:C400 map-event dispatcher hang).
                 out.append(
-                    f"{indent}(void)interp_tier_run_call_frame(cpu, {live_target}, "
+                    f"{indent}{{ RecompReturn _r_oob = interp_tier_run_call_frame(cpu, {live_target}, "
                     f"0x{site_pc24:06x}u, {call_frame_size}, NULL);"
                     f"  /* {reason}: run the live pointer on the interpreter tier */")
+                out.extend(_propagate_status_lines(f"{indent}  ", "_r_oob"))
+                out.append(f"{indent}}}")
             else:
                 out.append(
                     f"{indent}cpu->S = (uint16)(cpu->S + {miss_cleanup_size});"
@@ -1900,8 +1967,9 @@ def _emit_indirect_dispatch(insn) -> List[str]:
 
     lines.append(f"  static const uint16 _disp_n = {n};")
     lines.append("  if (_idx >= _disp_n) {")
-    # CALL-form: run the live pointer, then fall through to the post-dispatch
-    # block (interp_tier_run_call_frame is always balanced and always NORMAL).
+    # CALL-form: run the live pointer, propagate a non-NORMAL status (a yield
+    # or non-local return) like the in-range arms, else fall through to the
+    # post-dispatch block.
     # With no recoverable pointer it degrades to the historical behavior —
     # unpop the unconsumed call frame, as if the handler returned immediately.
     # Terminal form: tail-transfer to the live pointer, else abandon balanced.
@@ -2274,21 +2342,25 @@ def _emit_call(op: Call) -> List[str]:
     if op.target is None:
         return ["/* Call: target unknown — caller dispatches */"]
     addr = op.target & 0xFFFFFF
-    # Reject Calls whose target is structurally out of LoROM AND has no
-    # cfg name. With a cfg name the user has explicitly declared an HLE
-    # or hand-written backing (e.g. SmwRunDecompressFromWRAM at $7F:8000
-    # is implemented in src/gen_stubs.c). Without a name, the JSL was
-    # emitted because the decoder followed unreachable bytes past an
-    # RTS and the operand bytes happened to look like a JSL — skipping
-    # the emit avoids generating a trap stub for code that will never
-    # actually run. To clean up the cfg `name`+`void` stub blocks for
-    # similar dead-code targets, delete the cfg entries and re-regen —
-    # this gate then rejects them in subsequent runs.
-    if _is_invalid_lorom_call_target(addr) and addr not in _NAME_RESOLVER:
+    # A target outside the ROM with no cfg name has no body to call: it is
+    # code the game copied to RAM, or an operand decoded from data past an
+    # RTS, which never runs. The interpreter runs it. With a cfg name the
+    # user has declared an HLE or hand-written backing (e.g.
+    # SmwRunDecompressFromWRAM at $7F:8000 in src/gen_stubs.c).
+    outside_rom = (_is_invalid_lorom_call_target(addr)
+                   and addr not in _NAME_RESOLVER)
+    if outside_rom:
         _REJECTED_CALL_TARGETS.add(addr)
-        return [f"/* Call: target ${addr:06X} not a valid LoROM code "
-                f"address and no cfg name — skipped (decoder followed "
-                f"garbage operand past an RTS) */"]
+
+    def dispatch_lines(indent, lle_fallback, pre_call=None):
+        if outside_rom:
+            return [f"{indent}_r = {lle_fallback};  "
+                    f"/* ${addr:06X}, outside the ROM -> interpreter */"]
+        return [f"{indent}switch (((cpu->m_flag & 1) << 1) | (cpu->x_flag & 1)) {{",
+                *variant_dispatch_case_lines(
+                    addr, base_name, indent=indent + "  ", pre_call=pre_call,
+                    lle_fallback=lle_fallback),
+                f"{indent}}}"]
     base_name = _NAME_RESOLVER.get(addr)
     if base_name is None:
         bank = (addr >> 16) & 0xFF
@@ -2326,8 +2398,9 @@ def _emit_call(op: Call) -> List[str]:
             "}",
         ]
         return lines
-    for em, ex in valid_variant_list(addr):
-        _UNRESOLVED_CALL_TARGETS.add((addr, em, ex))
+    if not outside_rom:
+        for em, ex in valid_variant_list(addr):
+            _UNRESOLVED_CALL_TARGETS.add((addr, em, ex))
     if op.terminal:
         if op.long:
             raise ValueError("terminal call contract is only valid for direct JSR")
@@ -2342,18 +2415,15 @@ def _emit_call(op: Call) -> List[str]:
         lines += [
             "  cpu->host_return_valid = _hrv;",
             "  RecompReturn _r;",
-            "  switch (((cpu->m_flag & 1) << 1) | (cpu->x_flag & 1)) {",
         ]
-        lines += variant_dispatch_case_lines(
-            addr, base_name,
+        lines += dispatch_lines(
+            "  ",
+            f"interp_tier_dispatch_tail(cpu, {_transfer_target_expr(addr, op.long)}, "
+            f"{call_trace_pc}, _entry_s, _hrv)",
             pre_call=[
                 "cpu_tailcall_inherit_return_context(_entry_s, _hrv);"
-            ],
-            lle_fallback=(
-                f"interp_tier_dispatch_tail(cpu, {_transfer_target_expr(addr, op.long)}, "
-                f"{call_trace_pc}, _entry_s, _hrv)"))
+            ])
         lines.extend([
-            "  }",
             "  return _r;  /* terminal JSR transfers outer return ownership */",
             "}",
         ])
@@ -2401,16 +2471,11 @@ def _emit_call(op: Call) -> List[str]:
         # correct on the SKIP_N return path.
         lines = ["{"]
         lines += _emit_return_frame_push(op)
-        body = [
-            "RecompReturn _r;",
-            "switch (((cpu->m_flag & 1) << 1) | (cpu->x_flag & 1)) {",
-        ]
-        body += variant_dispatch_case_lines(
-            addr, base_name, indent="  ",
-            lle_fallback=(
-                f"interp_tier_run_call_frame(cpu, {_transfer_target_expr(addr, op.long)}, "
-                f"{call_trace_pc}, 3, NULL)"))
-        body.append("}")
+        body = ["RecompReturn _r;"]
+        body += dispatch_lines(
+            "",
+            f"interp_tier_run_call_frame(cpu, {_transfer_target_expr(addr, op.long)}, "
+            f"{call_trace_pc}, 3, NULL)")
         env = emitter_helpers.pb_save_restore_envelope(
             target_bank, body, trace_pc24=op.source_pc24 or 0)
         lines += [f"  {stmt}" for stmt in env]
@@ -2422,17 +2487,12 @@ def _emit_call(op: Call) -> List[str]:
     # "return" — that includes the SKIP propagation `return` below.
     lines = ["{"]
     lines += _emit_return_frame_push(op)
-    lines += [
-        "  RecompReturn _r;",
-        "  switch (((cpu->m_flag & 1) << 1) | (cpu->x_flag & 1)) {",
-    ]
-    lines += variant_dispatch_case_lines(
-        addr, base_name,
-        lle_fallback=(
-            f"interp_tier_run_call_frame(cpu, {_transfer_target_expr(addr, op.long)}, "
-            f"{call_trace_pc}, 2, NULL)"))
+    lines.append("  RecompReturn _r;")
+    lines += dispatch_lines(
+        "  ",
+        f"interp_tier_run_call_frame(cpu, {_transfer_target_expr(addr, op.long)}, "
+        f"{call_trace_pc}, 2, NULL)")
     lines.extend([
-        "  }",
         "  if (_r != RECOMP_RETURN_NORMAL) {",
         "    cpu_trace_event(cpu, 0, CPU_TR_NLR_PROPAGATE, (uint8)_r, 0);",
         # Mark this exit as SKIP-PROPAGATION so the stack-drift
