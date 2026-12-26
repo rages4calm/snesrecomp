@@ -420,6 +420,11 @@ static uint32 g_seat_instance[kSnesHostPadSeats], g_pad_buttons;
 static uint16 g_seat_pad[kSnesHostPadSeats], g_pad_tap;
 static SDL_Joystick *g_selftest_pad;
 static bool g_overlay_modal;
+static SDL_Window *g_window;
+/* test_host_pad_after_sleep.py runs the real ones. */
+static void GamepadsBackgrounded(void) {}
+static void GamepadsForegrounded(void) {}
+static void GamepadsRestoreSeats(void) {}
 void Die(const char *error) { fprintf(stderr,"%s\n",error); exit(2); }
 static void HandleCommand(uint32 cmd, bool pressed) {}
 static int HostConfiguredSeats(void) { return 2; }
