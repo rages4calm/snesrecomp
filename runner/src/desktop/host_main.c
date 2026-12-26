@@ -10245,6 +10245,7 @@ static void HandleCommand(uint32 j, bool pressed) {
     case kKeys_DisplayPerf:
       snes_osd_toggle_fps();
       g_config.display_perf_title = snes_osd_fps_visible() != 0;
+      g_config_dirty = true;
       break;
     case kKeys_SaveStateMenu: g_savestate_menu_hotkey = 1; break;
     case kKeys_Rewind: g_rewind_hotkey = 1; break;
@@ -10275,7 +10276,8 @@ static void HandleCommand(uint32 j, bool pressed) {
       snesrecomp_set_frame_blend(!snesrecomp_get_frame_blend());
       break;
     case kKeys_ToggleRunAhead:
-      snesrecomp_set_run_ahead(g_config.run_ahead + 1);
+      snesrecomp_set_run_ahead(
+          g_config.run_ahead < SNES_RUNAHEAD_MAX ? g_config.run_ahead + 1 : 0);
       break;
     case kKeys_VolumeUp:
     case kKeys_VolumeDown: HandleVolumeAdjustment(j == kKeys_VolumeUp ? 1 : -1); break;
