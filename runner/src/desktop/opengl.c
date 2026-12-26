@@ -786,7 +786,7 @@ static void DrawPreviewBaseline(const GlTextureWithSize *image, bool enhanced,
       if (glsl) {
         /* The last pass reads the filter setting; the baseline has its own. */
         g_config.linear_filtering = g_base.linear;
-        GlTextureWithSize input = *image;   /* history rotates the caller's copy */
+        GlTextureWithSize input = *image;
         GlslShader_RenderClipped(glsl, &input, vp->x, vp->y, w, h, clip);
         g_config.linear_filtering = live_linear;
       } else {
@@ -888,7 +888,7 @@ static void OpenGLRenderer_EndDraw(void) {
     glBindTexture(GL_TEXTURE_2D, image.gl_texture);
   }
 
-  const GlTextureWithSize preview_image = image;   /* the GLSL path may rotate `image` */
+  const GlTextureWithSize preview_image = image;
   if (SnesSlang_Active() &&
       SnesSlang_Render(image.gl_texture, image.width, image.height,
                        viewport.x, viewport.y, viewport.width, viewport.height)) {
