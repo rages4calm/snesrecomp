@@ -223,7 +223,7 @@ static void OpenOneGamepad(int i);
 static void OpenOneJoystick(int i);
 static void GamepadsBackgrounded(void);
 static void GamepadsForegrounded(void);
-static void GamepadsReconcileAfterEvent(bool removed);
+static void GamepadsRestoreSeats(void);
 static void UnseatRawJoystick(GamepadInfo *gi);
 static bool SeatHeldForOtherPad(int seat, uint32 joystick_id);
 static void RefreshGameCursor(bool force);
@@ -3520,10 +3520,8 @@ static bool HandleDeviceEvent(const SDL_Event *event) {
     GlesContextLost();
     return false;
 #endif
-  /* Background and foreground: pads can come and go while the app is
-   * backgrounded and their events with them, so the seats are reconciled
-   * on the way back (see GamepadsForegrounded). Not consumed: the game's
-   * own event hook still sees these, as it always has. */
+  /* Sleep can bring a pad back as a new device: see GamepadsRestoreSeats.
+   * Not consumed: the game's own event hook still sees these. */
   case SDL_APP_WILLENTERBACKGROUND:
   case SDL_APP_DIDENTERBACKGROUND:
     GamepadsBackgrounded();
@@ -3552,7 +3550,7 @@ static bool HandleDeviceEvent(const SDL_Event *event) {
 #endif
   case SDL_CONTROLLERDEVICEADDED:
     OpenOneGamepad(event->cdevice.which);
-    GamepadsReconcileAfterEvent(false);
+    GamepadsRestoreSeats();
     return true;
   case SDL_CONTROLLERDEVICEREMOVED:
     gi = GetGamepadInfo(SNESRECOMP_SDL_EVENT_DEVICE(*event));
@@ -3563,7 +3561,7 @@ static bool HandleDeviceEvent(const SDL_Event *event) {
       memset(gi, 0, sizeof(GamepadInfo));
       gi->joystick_id = -1;
     }
-    GamepadsReconcileAfterEvent(true);
+    GamepadsRestoreSeats();
     return true;
   case SDL_CONTROLLERAXISMOTION:
     gi = GetGamepadInfo(SNESRECOMP_SDL_EVENT_AXIS_DEVICE(*event));
@@ -3584,7 +3582,7 @@ static bool HandleDeviceEvent(const SDL_Event *event) {
    * virtual gamepad layout is the standard Xbox button order. */
   case SDL_JOYDEVICEADDED:
     OpenOneJoystick(event->jdevice.which);
-    GamepadsReconcileAfterEvent(false);
+    GamepadsRestoreSeats();
     return true;
   case SDL_JOYDEVICEREMOVED:
     gi = GetGamepadInfo(event->jdevice.which);
@@ -3593,7 +3591,7 @@ static bool HandleDeviceEvent(const SDL_Event *event) {
       UnseatRawJoystick(gi);
       if (joystick) SDL_JoystickClose(joystick);
     }
-    GamepadsReconcileAfterEvent(true);
+    GamepadsRestoreSeats();
     return true;
   case SDL_JOYAXISMOTION:
     gi = GetGamepadInfo(event->jaxis.which);
@@ -7181,146 +7179,104 @@ static void ReassignGamepads(void) {
   OpenAllGamepads();
 }
 
-/* Sleep takes some controllers away and brings them back as new devices:
- * a handheld's built-in pad is a USB device, gone while the machine
- * sleeps and enumerated again when it wakes. While the app is in the
- * background its event thread is stopped (on Android SDL stops it), so
- * the removed and added events for that cycle can both be lost: a seat
- * keeps a pad that no longer exists, and the pad that came back is never
- * opened, so the controls are dead until the game is restarted. Coming
- * back to the foreground always happens, so reconcile there. If SDL's
- * list still matches the seats there is nothing to do and nothing is
- * logged; if it differs, every seat is released (held buttons first, as
- * on a removal) and what is connected now is seated from scratch, by
- * OpenAllGamepads' usual rules. */
-static bool g_gamepads_backgrounded;
-/* Set when the app comes back from the background: the seats are checked
- * again as the device events for the wake settle (see below). */
-static bool g_gamepads_reconcile_pending;
+/* Sleep takes some controllers away and brings them back as new devices: a
+ * handheld's built-in pad is a USB device, gone while the machine sleeps and
+ * enumerated again when it wakes. SDL can report the new one before the old
+ * one is removed. It then lands in the next player's seat, the removal frees
+ * its own, and player 1 has no pad until a restart.
+ *
+ * So the seats are noted as the app leaves the foreground. After its return a
+ * pad that was not there before takes the seat of one that is gone. Nobody
+ * else moves: a second player's pad is never made player 1. */
+enum { kPadWakeMs = 15000 };   /* SDL looks for new pads every few seconds */
+static struct { SDL_JoystickID id; bool raw; } g_pad_before[kSnesHostPadSeats];
+static bool g_pads_backgrounded, g_pads_returning;
+static uint32 g_pads_returned_ms;
+
+static bool GamepadsWakeWindow(void) {
+  if (g_pads_returning && (uint32)SDL_GetTicks() - g_pads_returned_ms > kPadWakeMs)
+    g_pads_returning = false;
+  return g_pads_returning;
+}
 
 static void GamepadsBackgrounded(void) {
-  g_gamepads_backgrounded = true;
-  g_gamepads_reconcile_pending = false;
-}
-
-/* Do the seats match the pads SDL says are connected? They do not when a
- * seated pad is gone from SDL's list, when the first seat is empty while
- * a later seat is taken (the wake's added event is handled before the
- * removed one, so the pad that came back lands in a later seat and the
- * removal then frees the first), or when nothing is seated although a
- * pad is connected. */
-static bool GamepadsSeatsConsistent(void) {
-  bool any_seated = false, stale = false;
-#if SNESRECOMP_SDL3
-  int n = 0;
-  SDL_JoystickID *ids = SDL_GetJoysticks(&n);
-  for (int i = 0; i < kSnesHostPadSeats && !stale; ++i) {
-    SDL_JoystickID id = g_gamepad[i].joystick_id;
-    if (id == -1) continue;
-    any_seated = true;
-    bool listed = false;
-    for (int j = 0; ids && j < n; ++j) listed |= ids[j] == id;
-    stale = !listed;
-  }
-  if (!stale && g_gamepad[0].joystick_id == -1 && any_seated) stale = true;
-  if (!stale && !any_seated && n > 0) stale = true;
-  SDL_free(ids);
-#else
-  const int n = SDL_NumJoysticks();
-  for (int i = 0; i < kSnesHostPadSeats && !stale; ++i) {
-    SDL_JoystickID id = g_gamepad[i].joystick_id;
-    if (id == -1) continue;
-    any_seated = true;
-    bool listed = false;
-    for (int j = 0; j < n; ++j)
-      listed |= SDL_JoystickGetDeviceInstanceID(j) == id;
-    stale = !listed;
-  }
-  if (!stale && g_gamepad[0].joystick_id == -1 && any_seated) stale = true;
-  if (!stale && !any_seated && n > 0) stale = true;
-#endif
-  return !stale;
-}
-
-static void GamepadsReseat(void) {
-  printf("[Gamepad] The pads changed while the app was in the background: "
-         "reseating.\n");
+  if (g_pads_backgrounded) return;
+  g_pads_backgrounded = true;
+  /* Asleep again before the last wake settled: the older note still holds. */
+  if (GamepadsWakeWindow()) return;
   for (int i = 0; i < kSnesHostPadSeats; ++i) {
-    GamepadInfo *gi = &g_gamepad[i];
-    if (gi->joystick_id == -1) continue;
-    if (gi->raw_joystick) {
-      SDL_Joystick *joystick = gi->joystick;
-      UnseatRawJoystick(gi);
-      if (joystick) SDL_JoystickClose(joystick);
-    } else {
-      for (int button = 0; button < kGamepadBtn_Count; ++button)
-        if ((gi->modifiers & (1u << button)) && gi->last_cmd[button])
-          HandleGamepadInput(gi, button, false);
-      memset(gi, 0, sizeof(GamepadInfo));
-      gi->joystick_id = -1;
-    }
+    g_pad_before[i].id = g_gamepad[i].joystick_id;
+    g_pad_before[i].raw = g_gamepad[i].raw_joystick;
   }
-  g_pad_buttons = 0;
-  memset(g_seat_pad, 0, sizeof(g_seat_pad));
-  g_state_menu_pad_hotkey = false;
-  g_state_menu_pad_armed = false;
-  g_state_menu_pad_was_held = false;
-  /* SDL keeps a pad's player index when the pad ahead of it goes away:
-   * the pad that comes back from a sleep keeps the index it was given
-   * while the old one was still listed, and the seat scan in
-   * OpenOneGamepad honours that index first, so it would land in the
-   * later seat every time and the first seat would stay empty. Number
-   * the connected gamepads again in list order, as a fresh start would,
-   * before seating them. */
-#if SNESRECOMP_SDL3
-  {
-    int n = 0, next = 0;
-    SDL_JoystickID *ids = SDL_GetJoysticks(&n);
-    for (int i = 0; ids && i < n; ++i) {
-      if (!SDL_IsGamepad(ids[i])) continue;
-      SDL_Joystick *joystick = SDL_JoystickOpen(ids[i]);
-      if (!joystick) continue;
-      SDL_JoystickSetPlayerIndex(joystick, next++);
-      SDL_JoystickClose(joystick);
-    }
-    SDL_free(ids);
-  }
-#else
-  {
-    const int n = SDL_NumJoysticks();
-    int next = 0;
-    for (int i = 0; i < n; ++i) {
-      if (!SDL_IsGameController(i)) continue;
-      SDL_Joystick *joystick = SDL_JoystickOpen(i);
-      if (!joystick) continue;
-      SDL_JoystickSetPlayerIndex(joystick, next++);
-      SDL_JoystickClose(joystick);
-    }
-  }
-#endif
-  OpenAllGamepads();
 }
 
 static void GamepadsForegrounded(void) {
-  if (!g_gamepads_backgrounded) return;
-  g_gamepads_backgrounded = false;
-  /* SDL polls for device changes on its own schedule (on Android every
-   * few seconds, and not while the app is paused), so the wake's added
-   * and removed events can reach the game after this check runs. The
-   * check therefore stays pending and runs again as those events land;
-   * it is settled once a removal has been handled and the seats match. */
-  g_gamepads_reconcile_pending = true;
-  if (!GamepadsSeatsConsistent()) GamepadsReseat();
+  if (!g_pads_backgrounded) return;
+  g_pads_backgrounded = false;
+  g_pads_returning = true;
+  g_pads_returned_ms = (uint32)SDL_GetTicks();
+  GamepadsRestoreSeats();
 }
 
-/* After a device added/removed event that belongs to the wake: check the
- * seats again. A removal settles the pending check when the seats match
- * afterwards. */
-static void GamepadsReconcileAfterEvent(bool removed) {
-  if (!g_gamepads_reconcile_pending) return;
-  if (!GamepadsSeatsConsistent()) GamepadsReseat();
-  if (removed && GamepadsSeatsConsistent())
-    g_gamepads_reconcile_pending = false;
+/* As when a pad is unplugged: held buttons are let go first. */
+static void GamepadReleaseSeat(GamepadInfo *gi) {
+  SDL_Joystick *raw = gi->raw_joystick ? gi->joystick : NULL;
+  UnseatRawJoystick(gi);
+  if (raw) SDL_JoystickClose(raw);
+}
+
+/* On the return to the foreground, and at each pad event for a while after. */
+static void GamepadsRestoreSeats(void) {
+  if (g_pads_backgrounded || !GamepadsWakeWindow()) return;
+#if SNESRECOMP_SDL3
+  int n = 0;
+  SDL_JoystickID *ids = SDL_GetJoysticks(&n);
+  if (!ids) return;
+#define PAD_ID(k) ids[k]
+#define PAD_DEVICE(k) ids[k]
+#else
+  const int n = SDL_NumJoysticks();
+#define PAD_ID(k) SDL_JoystickGetDeviceInstanceID(k)
+#define PAD_DEVICE(k) (k)
+#endif
+  for (int seat = 0; seat < kSnesHostPadSeats; ++seat) {
+    const SDL_JoystickID old = g_pad_before[seat].id;
+    GamepadInfo *gi = &g_gamepad[seat];
+    if (old == (SDL_JoystickID)-1) continue;
+    bool gone = true;
+    for (int k = 0; k < n; ++k) gone &= PAD_ID(k) != old;
+    if (!gone) continue;
+    int found = -1;
+    for (int k = 0; found < 0 && k < n; ++k) {
+      bool known = !SDL_IsGameController(PAD_DEVICE(k)) != g_pad_before[seat].raw;
+      for (int i = 0; i < kSnesHostPadSeats; ++i) known |= g_pad_before[i].id == PAD_ID(k);
+      if (!known) found = k;
+    }
+    if (found < 0) continue;
+    const SDL_JoystickID id = PAD_ID(found);
+    g_pad_before[seat].id = id;   /* tried once, also if the seat refuses it */
+    if (gi->joystick_id == id) continue;
+    if (gi->joystick_id == old) GamepadReleaseSeat(gi);
+    if (gi->joystick_id != -1) continue;   /* another pad has it by now */
+    GamepadInfo *landed = GetGamepadInfo(id);
+    if (landed) GamepadReleaseSeat(landed);
+    /* OpenOneGamepad tries SDL's player index first. */
+    SDL_Joystick *joystick = SDL_JoystickOpen(PAD_DEVICE(found));
+    if (joystick) {
+      SDL_JoystickSetPlayerIndex(joystick, seat);
+      SDL_JoystickClose(joystick);
+    }
+    printf("[Gamepad] Player %d's pad came back as a new device\n", seat + 1);
+    OpenOneGamepad(PAD_DEVICE(found));
+    g_state_menu_pad_hotkey = false;
+    g_state_menu_pad_armed = false;
+    g_state_menu_pad_was_held = false;
+  }
+#undef PAD_ID
+#undef PAD_DEVICE
+#if SNESRECOMP_SDL3
+  SDL_free(ids);
+#endif
 }
 
 #if defined(RECOMP_LAUNCHER) && defined(RECOMP_LAUNCHER_HAS_ROM_REVISIONS)
