@@ -95,6 +95,7 @@ RecompReturn cpu_dispatch_pc(CpuState *c, uint32 pc, uint16 mr) {
 int cpu_dispatch_has_entry(CpuState *c, uint32 pc) {
     (void)c; (void)pc; return 0;
 }
+int interp_tier_computed_return_comes_back(const CpuState *cpu, uint16_t s) { (void)cpu; (void)s; return 0; }
 RecompReturn interp_tier_dispatch_popped_return(
         CpuState *c, uint32 pc, uint32 site, uint16 miss_restore_s) {
     (void)c; (void)pc; (void)site; (void)miss_restore_s;

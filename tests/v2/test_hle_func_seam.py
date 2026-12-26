@@ -331,6 +331,7 @@ RecompReturn interp_tier_dispatch_rewritten_return(CpuState *cpu,
     uint32 pc24, uint32 site) {
   (void)cpu; (void)site; g_other_exits++; g_other_target = pc24; return 0;
 }
+int interp_tier_computed_return_comes_back(const CpuState *cpu, uint16_t s) { (void)cpu; (void)s; return 0; }
 RecompReturn interp_tier_dispatch_popped_return(CpuState *cpu, uint32 pc24,
     uint32 site, uint16 restore) {
   (void)site; g_other_exits++; g_other_target = pc24; cpu->S = restore;

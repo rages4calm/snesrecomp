@@ -923,6 +923,9 @@ RecompReturn interp_tier_dispatch_tail_ex(CpuState *cpu, uint32 target_pc24,
 /* RTS/RTL trampoline reached a known function row whose live M/X variant has
  * no AOT body.  The prior frame is already popped, so execution unwinds past
  * the current cpu->S; a bounded bail restores the ordinary dispatch-miss S. */
+/* Nonzero when the routine that just computed its return is not done: its own
+ * bytes are still on the stack (interp_bridge.c). */
+int interp_tier_computed_return_comes_back(const CpuState *cpu, uint16_t miss_restore_s);
 RecompReturn interp_tier_dispatch_popped_return(
     CpuState *cpu, uint32 target_pc24, uint32 site_pc24,
     uint16 miss_restore_s);

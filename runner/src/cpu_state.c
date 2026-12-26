@@ -1388,6 +1388,18 @@ RecompReturn cpu_dispatch_pc_from(CpuState *cpu, uint32 pc24,
         cpu->PB = (uint8)(pc24 >> 16);
         return RECOMP_RETURN_NORMAL;
     }
+    /* The dispatching routine still has work after the target: it pushed
+     * PHK / PEA back / PHA / PHY and RTLs into the target, which returns to
+     * `back`, mid-routine. Compiled, the target's return misses the dispatch
+     * below and reads as the whole routine's return, which skips its tail and
+     * leaves its bytes on the stack (Final Fantasy Mystic Quest $00:A83F, a
+     * BRK at $00:5552). The bridge runs it until S passes the routine's entry. */
+    if (interp_tier_computed_return_comes_back(cpu, entry_s_for_miss_restore)) {
+        cpu->host_return_valid = 0;
+        cpu->PB = (uint8)(pc24 >> 16);
+        return interp_tier_dispatch_popped_return(
+            cpu, pc24, source_pc24, entry_s_for_miss_restore);
+    }
     /* Option-1: a dispatched entry has no paired host-C caller. The target
      * runs with host_return_valid=0 so its RTS/RTL re-dispatches on the
      * popped PC rather than host-returning into this dispatch frame. The

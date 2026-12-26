@@ -123,6 +123,8 @@ uint32_t cpu_take_aot_resume(uint16_t *s, uint8_t *hrv) {
     (void)s; (void)hrv; return 0;
 }
 
+static int g_comes_back;   /* the dispatching routine left bytes of its own on the stack */
+int interp_tier_computed_return_comes_back(const CpuState *cpu, uint16_t s) { (void)cpu; (void)s; return g_comes_back; }
 RecompReturn interp_tier_dispatch_popped_return(
     CpuState *cpu, uint32 target_pc24, uint32 site_pc24,
     uint16 miss_restore_s) {
@@ -376,6 +378,17 @@ int main(void) {
     fails += check(cpu.S == 0x1FC && cpu.PB == 0,
                    "paired continuation keeps actual post-RTL stack and bank");
     g_paired_bridge = 0;
+
+    /* A compiled target whose dispatcher goes on after it: the bridge runs it,
+     * so its return into the middle of the dispatcher is followed. */
+    memset(&cpu, 0, sizeof cpu);
+    cpu.S = 0x1E0;
+    g_comes_back = 1;
+    fails += check(cpu_dispatch_pc_from(&cpu, 0x008100u, 0x1E7, 0x008030u)
+                   == RECOMP_RETURN_NORMAL, "returning dispatch");
+    fails += check(g_aot_calls == 1 && g_lle_calls == 2 && g_lle_target == 0x008100u,
+                   "a target that comes back runs on the bridge");
+    g_comes_back = 0;
 
     memset(&cpu, 0, sizeof cpu);
     cpu.S = 0x1C0;

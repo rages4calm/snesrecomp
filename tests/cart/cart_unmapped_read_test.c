@@ -64,6 +64,7 @@ void cpu_trace_wram_write_check(CpuState *cpu, uint8 bank, uint16 addr,
     (void)cpu; (void)bank; (void)addr; (void)off;
     (void)old_value; (void)new_value; (void)width;
 }
+int interp_tier_computed_return_comes_back(const CpuState *cpu, uint16_t s) { (void)cpu; (void)s; return 0; }
 RecompReturn interp_tier_dispatch_popped_return(
     CpuState *cpu, uint32 target_pc24, uint32 site_pc24,
     uint16 miss_restore_s) {

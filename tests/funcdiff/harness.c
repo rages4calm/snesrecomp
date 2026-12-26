@@ -125,6 +125,7 @@ static RecompReturn hand_off(void) { s_handed_off = 1; return RECOMP_RETURN_NORM
 RecompReturn cpu_dispatch_pc_from(CpuState *c, uint32 pc, uint16 r, uint32 s) { (void)c; (void)r; (void)s; return exit_to(pc); }
 RecompReturn cpu_dispatch_pc(CpuState *c, uint32 pc, uint16 r) { (void)c; (void)r; return exit_to(pc); }
 RecompReturn interp_tier_dispatch_rewritten_return(CpuState *c, uint32 pc, uint32 s) { (void)c; (void)s; return exit_to(pc); }
+int interp_tier_computed_return_comes_back(const CpuState *cpu, uint16_t s) { (void)cpu; (void)s; return 0; }
 RecompReturn interp_tier_dispatch_popped_return(CpuState *c, uint32 pc, uint32 s, uint16 r) { (void)c; (void)s; (void)r; return exit_to(pc); }
 RecompReturn interp_tier_dispatch_tail(CpuState *c, uint32 pc, uint32 s, uint16 e, uint8 h) { (void)c; (void)s; (void)e; (void)h; return exit_to(pc); }
 RecompReturn interp_bridge_aot_rti(CpuState *c, uint32 pc) { (void)c; return exit_to(pc); }

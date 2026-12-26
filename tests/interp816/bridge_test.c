@@ -4059,6 +4059,12 @@ int main(int argc, char **argv) {
       RAM[0x1F5]=0x07; RAM[0x1F6]=0x90; RAM[0x1F7]=0x03;
       RAM[0x1F8]=0x52; RAM[0x1F9]=0xC0;
       model_popped_routine_frame(0x01F7, 2);
+      CHECK(interp_tier_computed_return_comes_back(&g_c, 0x01F9),
+            "bytes below the entry S: the routine goes on after the target");
+      g_c.S = 0x01F7;
+      CHECK(!interp_tier_computed_return_comes_back(&g_c, 0x01F9),
+            "S at the entry: a tail transfer, the target returns for the routine");
+      g_c.S = 0x01F4;
       RecompReturn r = interp_tier_dispatch_popped_return(
           &g_c, 0x008159, 0x00F9E4, 0x01F9);
       printf("S11b computed return executes enclosing suffix before host return\n");

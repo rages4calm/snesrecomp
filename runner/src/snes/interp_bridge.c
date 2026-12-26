@@ -6611,6 +6611,14 @@ static int popped_return_routine_entry(const CpuState *cpu,
     return 1;
 }
 
+/* A computed RTS/RTL that leaves bytes of its own routine on the stack: the
+ * routine pushed a return address into itself below the target's, so it goes on
+ * after the target returns (cpu_dispatch_pc_from). */
+int interp_tier_computed_return_comes_back(const CpuState *cpu, uint16_t miss_restore_s) {
+    uint16_t entry_s;
+    return popped_return_routine_entry(cpu, miss_restore_s, &entry_s) && cpu->S != entry_s;
+}
+
 RecompReturn interp_tier_dispatch_popped_return(CpuState *cpu,
                                                 uint32_t target_pc24,
                                                 uint32_t site_pc24,
