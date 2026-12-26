@@ -14,6 +14,12 @@
 #include <stdio.h>
 #include <string.h>
 
+static uint64_t g_fake_us;
+static uint64_t fake_clock(void) { return g_fake_us; }
+static void fake_frames(int frames) {
+    while (frames--) { g_fake_us += 16667; snes_osd_note_frame(); }
+}
+
 static int failures;
 
 static void check(int ok, const char *what) {
@@ -129,6 +135,18 @@ int main(int argc, char **argv) {
     check(snes_osd_fps() == 0 && snes_osd_interpolated_fps() == 0 &&
           !strcmp(snes_osd_status_text(), "0 FPS (0 interp)"),
           "pause/reset drops both stale measurement windows");
+
+    /* The guest stands still behind a menu; the time in it is not a frame. */
+    snes_osd_set_clock(fake_clock);
+    g_fake_us = 1000000;
+    fake_frames(120);
+    check((int)(snes_osd_fps() + 0.5f) == 60, "steady 60 fps reads 60");
+    g_fake_us += 30 * 1000000ull;
+    fake_frames(10);
+    printf("  ..  ten frames after a 30 second menu: \"%s\"\n", snes_osd_status_text());
+    check((int)(snes_osd_fps() + 0.5f) == 60, "and still reads 60 after 30 seconds in a menu");
+    snes_osd_set_clock(NULL);
+    snes_osd_reset_fps();
 
     snes_osd_toggle_fps();
     check(!snes_osd_fps_visible(), "toggle hides it again");
