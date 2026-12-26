@@ -323,6 +323,9 @@ static uint64_t wai_resume_clock(uint64_t done, uint64_t rise) {
  * where hardware resumes; the beam and coprocessors run on with it. */
 static void wai_wake(uint64_t rise) {
   s_wai_halted = false;
+  /* WAI idles until the CPU sees the line, so the interrupt follows it with no
+   * instruction between (finish_irq_approach). */
+  s_last_pc = 0;
   if (s_wai_done < BFD_WAI_TAIL_CLOCKS) return;
   const uint64_t at = wai_resume_clock(s_wai_done, rise);
   if (at > g_cpu.master_cycles) advance_parked(at);
@@ -331,6 +334,10 @@ static void wai_wake(uint64_t rise) {
 /* The rise clock of the line that just asserted under a halted CPU. */
 static uint64_t wai_irq_rise(void) {
   if (s_wai_rise) return s_wai_rise;
+  /* Matched while the instructions up to the WAI ran: seen its delay later,
+   * which can still be inside the WAI. */
+  if (g_snes->inIrq && g_snes->irqMatchMaster && !cart_irq_pending())
+    return g_snes->irqMatchMaster + SNES_IRQ_SEEN_DELAY;
   /* No park step ran: it was up already. Otherwise a coprocessor line seen at
    * the park stop. */
   return g_cpu.master_cycles > s_wai_done ? g_cpu.master_cycles : 0;
@@ -378,7 +385,7 @@ static void run_interrupt(uint32_t vector, uint64_t deadline) {
    * IRQ, so the nested one then fired over the main thread and clobbered its
    * X. Halt until the line asserts, as the main-thread WAI path does. */
   if (interp_bridge_lle_took_wai()) {
-    s_wai_halted = true;
+    wai_halt();
     s_field_busy = false;
   }
 }
@@ -534,7 +541,7 @@ static void take_interrupt(uint64_t frame_end, bool nmi) {
   /* The handler stopped at a WAI (see run_interrupt): halt until the next
    * interrupt line asserts instead of running the handler's tail now. */
   if (interp_bridge_lle_took_wai()) {
-    s_wai_halted = true;
+    wai_halt();
     s_field_busy = false;
   }
 }

@@ -97,6 +97,7 @@ int interp_bridge_run_until_quiescent(CpuState *cpu, uint32_t entry_pc24) {
     s_wai = false;
     cpu->master_cycles += 8u * (uint64_t)s_pre + 8u;
     s_fetch_end = cpu->master_cycles;
+    if (g_interp_bridge_pc_hook) g_interp_bridge_pc_hook(s_pc, 1, 1);
     cpu->master_cycles += WAI_TAIL_CLOCKS;
     s_pc++;
     s_took_wai = true;
@@ -190,6 +191,34 @@ static void irq_case(uint16_t htime, bool i_flag) {
          (unsigned long long)want);
   fflush(stdout);
   assert(got == want);
+  s_clock += 357368;
+}
+
+/* The comparator matches while the WAI itself (or the instruction before it)
+ * runs, `past` clocks before the WAI's end: the CPU sees the line up to 14
+ * clocks later, still inside the WAI. No instruction runs between the WAI and
+ * the interrupt. Final Fantasy Mystic Quest's raster handler does CLI / WAI /
+ * REP #$30: with the REP run first, the nested handler started with a 16-bit A
+ * and reached a BRK. */
+static void irq_inside_wai_case(unsigned past) {
+  new_field(s_clock);
+  g_cpu._flag_I = false;
+  g_snes->hIrqEnabled = g_snes->vIrqEnabled = true;
+  g_snes->hTimer = 100; g_snes->vTimer = 226;
+  const uint64_t match = s_clock + snes_master_clocks_until_irq(g_snes);
+  s_pre = 200; s_wai = true;
+  /* Start the CPU so that the WAI ends `past` clocks after the match. */
+  const uint64_t start = match + past - WAI_TAIL_CLOCKS - 8u * 201u;
+  assert(start > s_clock);
+  g_cpu.master_cycles = start;
+  snes_sync_master_clock(g_snes, start);
+  snes_beam_frame_driver_run_frame();
+  const uint64_t want = reference_resume(s_fetch_end, match + BFD_WAI_IRQ_SEEN_CLOCKS);
+  printf("%s irq %u clocks before the WAI's end: enters %llu, hardware %llu\n", s_exact ? "exact" : "plain",
+         past, (unsigned long long)s_int_at, (unsigned long long)want);
+  fflush(stdout);
+  assert(!s_resume_at || s_resume_at > want);
+  assert(s_int_at == want);
   s_clock += 357368;
 }
 
@@ -338,6 +367,8 @@ int main(int argc, char **argv) {
   g_interp_apu_driving = 1;
   assert(snes_beam_frame_driver_exact() == s_exact);
   snes_beam_frame_driver_set_hooks(&s_test_hooks);
+  if (s_exact && !s_refresh)
+    for (unsigned past = 1; past <= 20; past++) irq_inside_wai_case(past);
 
   for (uint16_t h = 30; h < 34; h++) {
     irq_case(h, true);
