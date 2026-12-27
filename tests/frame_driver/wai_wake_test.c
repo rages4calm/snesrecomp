@@ -199,7 +199,8 @@ static void irq_case(uint16_t htime, bool i_flag) {
  * clocks later, still inside the WAI. No instruction runs between the WAI and
  * the interrupt. Final Fantasy Mystic Quest's raster handler does CLI / WAI /
  * REP #$30: with the REP run first, the nested handler started with a 16-bit A
- * and reached a BRK. */
+ * and reached a BRK. `past` 0: the WAI ends on the match clock itself, which the
+ * park step took for the next line's, waking a line late. */
 static void irq_inside_wai_case(unsigned past) {
   new_field(s_clock);
   g_cpu._flag_I = false;
@@ -368,7 +369,7 @@ int main(int argc, char **argv) {
   assert(snes_beam_frame_driver_exact() == s_exact);
   snes_beam_frame_driver_set_hooks(&s_test_hooks);
   if (s_exact && !s_refresh)
-    for (unsigned past = 1; past <= 20; past++) irq_inside_wai_case(past);
+    for (unsigned past = 0; past <= 20; past++) irq_inside_wai_case(past);
 
   for (uint16_t h = 30; h < 34; h++) {
     irq_case(h, true);

@@ -352,10 +352,22 @@ static uint64_t wai_irq_rise(void) {
 #define BFD_WAI_IRQ_SEEN_CLOCKS 0u
 #endif
 
+/* The comparator match a park step from here meets: true with the clocks to it
+ * in `to_match`. 0 clocks is a match at the beam's own position, which the walk
+ * latches on its next clock and snes_master_clocks_until_irq skips for the one
+ * after it. A CPU that parked on exactly that clock then slept a whole line
+ * past its H-IRQ (Final Fantasy Mystic Quest's display-on split). */
+static bool park_match(uint32_t *to_match) {
+  const bool now = snes_irq_match_at_beam(g_snes);
+  *to_match = now ? 0u : snes_master_clocks_until_irq(g_snes);
+  return now || *to_match != 0;
+}
+
 /* A park step from `from` to `next` passes the comparator match `to_match`
- * clocks ahead of `from` (0: none); the CPU sees the line that much later. */
-static void wai_note_rise(uint32_t to_match, uint64_t from, uint64_t next) {
-  if (s_wai_halted && to_match && from + to_match < next)
+ * clocks ahead of `from` (`matches`: there is one); the CPU sees the line that
+ * much later. */
+static void wai_note_rise(bool matches, uint32_t to_match, uint64_t from, uint64_t next) {
+  if (s_wai_halted && matches && from + to_match < next)
     s_wai_rise = from + to_match + BFD_WAI_IRQ_SEEN_CLOCKS;
 }
 
@@ -1024,16 +1036,17 @@ static void run_frame_exact(void) {
       cart_sync_coprocessors(g_snes->cart, g_cpu.master_cycles);
       continue;
     }
-    const uint32_t match = snes_master_clocks_until_irq(g_snes);
+    uint32_t match;
+    const bool matches = park_match(&match);
     uint32_t to_irq = match;
-    if (to_irq)
+    if (matches)
       to_irq += SNES_IRQ_SEEN_DELAY;
     if (to_irq == 0 || to_irq > BFD_MASTER_CYCLES_PER_LINE)
       to_irq = BFD_MASTER_CYCLES_PER_LINE;
     uint64_t next = g_cpu.master_cycles + to_irq;
     if (next > frame_end)
       next = frame_end;
-    wai_note_rise(match, g_cpu.master_cycles, next);
+    wai_note_rise(matches, match, g_cpu.master_cycles, next);
     advance_parked(next);
   }
 
@@ -1191,16 +1204,17 @@ static void run_frame_body(void) {
      * match when it is nearer than a line (+1: the comparator window excludes
      * its end), a line otherwise, so a raster IRQ or a GSU STOP is seen
      * within a line of hardware raising it. */
-    const uint32_t match = snes_master_clocks_until_irq(g_snes);
+    uint32_t match;
+    const bool matches = park_match(&match);
     to_irq = match;
-    if (to_irq)
+    if (matches)
       to_irq += 1;
     if (to_irq == 0 || to_irq > BFD_MASTER_CYCLES_PER_LINE)
       to_irq = BFD_MASTER_CYCLES_PER_LINE;
     next = g_cpu.master_cycles + to_irq;
     if (next > frame_end)
       next = frame_end;
-    wai_note_rise(match, g_cpu.master_cycles, next);
+    wai_note_rise(matches, match, g_cpu.master_cycles, next);
     advance_parked(next);
   }
 
