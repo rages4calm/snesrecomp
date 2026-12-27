@@ -46,5 +46,13 @@
     "gitBlob": "18abeb31023c5cddb9a17aae23fe60d39b87b2c3",
     "sha256": "f61d7396aa22b8b06cd5cd563771da7ea819fb6c6d9e2e420f965f4b2a1bef1d",
     "url": "https://github.com/libretro/glsl-shaders/blob/a35069864b4bf30f8c8e740d57206543fb7e745e/hqx/resources/hq4x.png"
+  },
+  {
+    "path": "_passes/crt-easymode.glsl",
+    "upstreamPath": "crt/shaders/crt-easymode.glsl",
+    "commit": "a35069864b4bf30f8c8e740d57206543fb7e745e",
+    "gitBlob": "8a61c6660faed672dd69efcd07ea2d5f81e7782c",
+    "sha256": "ed27bab460c53d98fcf727333210de0d746c957c86463028d8c0e4c15e29f3ab",
+    "url": "https://github.com/libretro/glsl-shaders/blob/a35069864b4bf30f8c8e740d57206543fb7e745e/crt/shaders/crt-easymode.glsl"
   }
 ]
