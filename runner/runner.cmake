@@ -105,6 +105,10 @@ set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/snes/superfx.c"
     APPEND PROPERTY COMPILE_DEFINITIONS
     SNESRECOMP_SUPERFX_IDLE_NATIVE=$<STREQUAL:${SNESRECOMP_SUPERFX_IDLE_IMPL},NATIVE>)
 message(STATUS "SNES Super FX halted clocks: ${SNESRECOMP_SUPERFX_IDLE_IMPL}")
+option(SNESRECOMP_ENABLE_MARKS "Marking keys for whoever tests the game (docs/PLAYTEST_MARKS.md); OFF leaves them out of the program" ON)
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/desktop/host_main.c"
+    APPEND PROPERTY COMPILE_DEFINITIONS
+    SNESRECOMP_ENABLE_MARKS=$<BOOL:${SNESRECOMP_ENABLE_MARKS}>)
 option(SNESRECOMP_EXPOSE_COVERAGE_MOD "Show the default-off Coverage Capture mod" OFF)
 add_compile_definitions(SNESRECOMP_EXPOSE_COVERAGE_MOD=$<BOOL:${SNESRECOMP_EXPOSE_COVERAGE_MOD}>)
 # A build folder configured while the horizon was opt-in cached OFF as the old

@@ -3834,6 +3834,10 @@ static uint32 OverlayFilterGuestInput(uint32 inputs) {
  * in the guest afterwards; and every controller event is handled exactly as
  * the main loop handles it. */
 static void PadPollerLatch(void);
+/* 0: a build without the marking keys (cmake -DSNESRECOMP_ENABLE_MARKS=OFF). */
+#ifndef SNESRECOMP_ENABLE_MARKS
+#define SNESRECOMP_ENABLE_MARKS 1
+#endif
 static bool MarkKey(const SDL_Event *event);
 /* A panel is taking typed text (SnesOverlayPanel.handle_text). */
 static void (*g_panel_text)(const char *utf8);
@@ -5753,7 +5757,9 @@ static int ReportSave(const char *note, char *path, size_t cap) {
  * For whoever tests a port: B keeps this moment as a report zip without
  * stopping play, N adds a note to it, comma copies a text for an agent. Off
  * unless "diagnostics/on.txt" lies beside the program. Nothing makes that
- * file, and tools/package_game.py refuses a release that has it. */
+ * file, and tools/package_game.py refuses a release that has it. A build with
+ * SNESRECOMP_ENABLE_MARKS=OFF has none of this. */
+#if SNESRECOMP_ENABLE_MARKS
 static struct {
   bool on;
   char dir[1100], name[64];   /* the last mark's, without an ending */
@@ -5761,6 +5767,7 @@ static struct {
   SDL_Thread *writer;         /* packs the last mark */
 } g_marks;
 static volatile int g_mark_failed;
+static bool MarksOn(void) { return g_marks.on; }
 
 static void MarksStart(void) {
   /* SNESRECOMP_MARKS=<folder>: switch the marking keys on and keep the marks there. */
@@ -5890,6 +5897,13 @@ static void MarksTick(unsigned frame) {
     snes_osd_push("The mark could not be written", 5000);
   }
 }
+#else
+static bool MarksOn(void) { return false; }
+static void MarksStart(void) {}
+static bool MarkKey(const SDL_Event *event) { (void)event; return false; }
+static void MarksTick(unsigned frame) { (void)frame; }
+static void MarksFinish(void) {}
+#endif
 
 #ifdef __ANDROID__
 void snesrecomp_android_share(const char *path);
@@ -5931,12 +5945,12 @@ static int SetReportsGet(void *ud) { (void)ud; return g_config.problem_reports; 
 static void SetReportsSet(void *ud, int v) {
   (void)ud;
   g_config.problem_reports = v != 0;
-  snes_report_enable(v || g_marks.on);
+  snes_report_enable(v || MarksOn());
 }
 
 static void ReportStart(void) {
   MarksStart();
-  if (!g_game->problem_report && !g_marks.on) return;
+  if (!g_game->problem_report && !MarksOn()) return;
   const SnesReportPanelHost host = {
     .save = ReportSave, .send_to = g_game->problem_report ? g_game->problem_report->send_to : NULL,
     .note = g_game->problem_report ? g_game->problem_report->note : NULL,
@@ -5947,7 +5961,7 @@ static void ReportStart(void) {
 #endif
   };
   g_report_panel = snes_report_panel_register(&host);
-  snes_report_enable(g_marks.on || (g_report_panel >= 0 && g_config.problem_reports));
+  snes_report_enable(MarksOn() || (g_report_panel >= 0 && g_config.problem_reports));
 }
 
 /* The buttons of the frame about to run, for the report's replay. */
@@ -9762,8 +9776,12 @@ error_reading:;
         ConsoleReset();
         break;
       case LUA_HOST_MARK:
+#if SNESRECOMP_ENABLE_MARKS
         if (!g_marks.on) lua_bridge_host_request_failed("client.mark: marking is off (docs/PLAYTEST_MARKS.md)");
         else { MarkNow(lua_path); MarkPrompt(false); }
+#else
+        lua_bridge_host_request_failed("client.mark: not in this build");
+#endif
         break;
       case LUA_HOST_EXIT:
         running = false;

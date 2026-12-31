@@ -33,6 +33,14 @@ marks there. `SNESRECOMP_MARK_AT=<frame>,<frame>` marks by itself, for headless
 runs. A [Lua script](LUA_TCP.md) marks with `client.mark("what is wrong")`, so a
 robot player leaves the same files a person does.
 
+### Leaving marks out of a build
+
+`-DSNESRECOMP_ENABLE_MARKS=OFF` builds a game without them: B, N and comma go to
+the game, and neither `diagnostics/on.txt` nor the variables above do anything.
+Players' problem reports stay. The default is `ON`. Use it for a game that must
+not carry the keys at all, or that has marks of its own. CMake remembers the
+choice per build folder, so a tester's copy with marks needs its own folder.
+
 ## Playing a mark again
 
 ```
